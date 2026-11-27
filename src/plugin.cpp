@@ -4,6 +4,9 @@
 #include "mcp_log.hpp"
 #include "tools.hpp"
 #include "dialogs.hpp"
+#ifdef XCMCP_WORKSPACE_NATIVE
+#include "workspace.hpp"
+#endif
 
 #include <windows.h>
 #include <string>
@@ -69,6 +72,7 @@ DWORD WINAPI bootThread(LPVOID) {
 BOOL initEntry(void* funSet, HWND hMainFrame, int ver, int rsv, const wchar_t* entry) {
     xi::g_funSet     = (xi::FunSet)funSet;
     xi::g_hMainFrame = hMainFrame;
+    tools::installUi();
     dialogs::install();
     mcp_log::install();
     xi::g_ver        = ver;
@@ -89,16 +93,24 @@ extern "C" __declspec(dllexport) BOOL OnPlugInit(void* funSet, HWND hMainFrame, 
 }
 
 extern "C" __declspec(dllexport) BOOL OnExitPlug() {
+    tools::shutdownUi();
     dialogs::shutdown();
     mcp_log::shutdown();
+#ifdef XCMCP_WORKSPACE_NATIVE
+    workspace::shutdown();
+#endif
     http::stop();
     xi::logLine(L"OnExitPlug");
     return TRUE;
 }
 
 extern "C" __declspec(dllexport) BOOL OnPlugExit() {
+    tools::shutdownUi();
     dialogs::shutdown();
     mcp_log::shutdown();
+#ifdef XCMCP_WORKSPACE_NATIVE
+    workspace::shutdown();
+#endif
     http::stop();
     xi::logLine(L"OnPlugExit");
     return TRUE;

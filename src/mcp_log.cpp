@@ -37,6 +37,7 @@ std::atomic<bool> g_closing{true};
 std::atomic<bool> g_postPending{false};
 std::atomic<bool> g_visible{false};
 std::atomic<int> g_rows{0};
+HWND g_mainHwnd = nullptr; // Cached on the UI thread while the IDE window is alive.
 bool g_showPane = false; // UI thread only: show after the host registers the pane.
 std::atomic<unsigned long long> g_exchanges{0};
 std::atomic<unsigned long long> g_lines{0};
@@ -204,6 +205,7 @@ std::string detail(const Exchange& exchange) {
 
 void install() {
     g_closing = false;
+    g_mainHwnd = xi::mainHwnd();
     xi::Data data;
     data.clear();
     data.type = xi::SET_BIND_EVENT;
@@ -216,8 +218,10 @@ void shutdown() {
     // A main-window close may already have destroyed the XCGUI handle. Do not
     // call back into it during teardown; its queued messages are gone as well.
     xi::logLine(L"mcp_log: shutdown");
-    if (xi::mainHwnd())
-        XWnd_RemoveEventC(xi::g_hMainFrame, XWM_WINDPROC, (void*)&onWindowMessage);
+    // Do not touch the XCGUI main window during teardown. XWnd_RemoveEventC
+    // internally resolves the already-destroyed handle via XWnd_GetHWND and
+    // its error hook shows a modal box. The host destroys the window anyway.
+    g_mainHwnd = nullptr;
     g_edit = nullptr;
     g_pane = nullptr;
     g_postPending = false;

@@ -57,6 +57,8 @@ HWND g_groupDialog = nullptr;
 HWND g_xmsgHwnd = nullptr;
 HWND g_tooltip = nullptr;
 HWND g_menuHwnd = nullptr;
+HANDLE g_auxiliaryStop = nullptr;
+std::thread g_auxiliaryThread;
 void* g_xmsg = nullptr;
 HMENU g_menu = nullptr;
 bool g_menuActive = false;
@@ -120,6 +122,11 @@ js::Value status() {
     value.set("projectName", instance::utf8(g_projectName.c_str()));
     value.set("projectDir", instance::utf8(g_projectDir.c_str()));
     value.set("mainHwnd", hwndText(g_mainHwnd));
+    wchar_t desktopName[256] = {};
+    DWORD desktopSize = 0;
+    GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_NAME,
+                             desktopName, sizeof(desktopName), &desktopSize);
+    value.set("desktop", instance::utf8(desktopName));
     wchar_t modulePath[MAX_PATH] = {};
     DWORD moduleLength = GetModuleFileNameW(g_xcg, modulePath, MAX_PATH);
     value.set("xcgui", instance::utf8(moduleLength ? modulePath : L""));
@@ -149,6 +156,14 @@ void finish(const CommandPtr& command, bool ok = true, HWND hwnd = nullptr,
     if (!error.empty()) value.set("error", error);
     command->reply = value.dump();
     SetEvent(command->event);
+}
+
+void closeAuxiliary() {
+    if (!g_auxiliaryThread.joinable()) return;
+    SetEvent(g_auxiliaryStop);
+    g_auxiliaryThread.join();
+    CloseHandle(g_auxiliaryStop);
+    g_auxiliaryStop = nullptr;
 }
 
 int WINAPI fakeAbi(xi::Data* data) {
@@ -357,6 +372,34 @@ void dispatch(const CommandPtr& command) {
     } else if (name == "close_tooltip") {
         closeTooltip();
         finish(command, true);
+    } else if (name == "create_overlay" || name == "create_thread_dialog") {
+        closeAuxiliary();
+        g_auxiliaryStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!g_auxiliaryStop) { finish(command, false, nullptr, "auxiliary_event_failed"); return; }
+        HDESK testDesktop = GetThreadDesktop(GetCurrentThreadId());
+        g_auxiliaryThread = std::thread([command, testDesktop]() {
+            if (!SetThreadDesktop(testDesktop)) {
+                finish(command, false, nullptr, "auxiliary_desktop_failed");
+                return;
+            }
+            const wchar_t* cls = command->name == "create_thread_dialog" ? L"#32770" : L"Static";
+            std::wstring title = instance::wide(command->title);
+            HWND window = CreateWindowExW(0, cls, title.c_str(), WS_POPUP | WS_VISIBLE | WS_CAPTION,
+                                           90, 90, 220, 120, nullptr, nullptr, xi::g_hSelf, nullptr);
+            finish(command, window != nullptr, window, window ? "" : "auxiliary_window_failed");
+            while (window && MsgWaitForMultipleObjects(1, &g_auxiliaryStop, FALSE, INFINITE,
+                                                       QS_ALLINPUT) == WAIT_OBJECT_0 + 1) {
+                MSG message;
+                while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+            if (window) DestroyWindow(window);
+        });
+    } else if (name == "close_auxiliary") {
+        closeAuxiliary();
+        finish(command);
     } else if (name == "create_group") {
         if (ownWindow(g_groupDialog)) { finish(command, false, nullptr, "group_exists"); return; }
         std::wstring title = instance::wide(command->title);
@@ -394,6 +437,7 @@ void dispatch(const CommandPtr& command) {
         }
         finish(command, ok, nullptr, ok ? "" : "timestamp_guard_failed");
     } else if (name == "quit") {
+        closeAuxiliary();
         if (ownWindow(g_groupDialog)) DestroyWindow(g_groupDialog);
         g_groupDialog = nullptr;
         closeNative();
@@ -496,6 +540,14 @@ bool loadXcg() {
 
 int wmain(int argc, wchar_t** argv) {
     if (argc < 4) return 2;
+    // CPython's STARTUPINFO does not pass lpDesktop. Join the explicitly
+    // test-created desktop before creating any GUI objects on this thread.
+    wchar_t desktopName[256] = {};
+    if (!GetEnvironmentVariableW(L"XCMCP_DIALOG_TEST_DESKTOP", desktopName, 256)) return 11;
+    HDESK desktop = OpenDesktopW(desktopName, 0, FALSE, DESKTOP_CREATEWINDOW |
+                                DESKTOP_CREATEMENU | DESKTOP_HOOKCONTROL |
+                                DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS);
+    if (!desktop || !SetThreadDesktop(desktop)) return 12;
     g_uiThread = GetCurrentThreadId();
     xi::g_hSelf = GetModuleHandleW(nullptr);
     xi::g_funSet = fakeAbi;
@@ -545,6 +597,7 @@ int wmain(int argc, wchar_t** argv) {
     pXRun();
 
     if (input.joinable()) input.join();
+    closeAuxiliary();
     // Required order: both calls on the installing UI thread would deadlock if
     // HTTP workers were joined while the private reader window still existed.
     dialogs::shutdown();

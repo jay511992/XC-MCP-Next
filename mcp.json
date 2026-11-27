@@ -1,9 +1,8 @@
 {
   "mcpServers": {
     "xc-ide": {
-      "type": "stdio",
-      "command": "python",
-      "args": ["I:\\xcide\\xc-plugin\\XC-MCP-Next\\bridge\\stdio_bridge.py"]
+      "type": "http",
+      "url": "http://127.0.0.1:18766/mcp"
     }
   }
 }

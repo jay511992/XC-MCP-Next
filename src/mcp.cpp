@@ -13,7 +13,11 @@ namespace {
 
 const char* kProtocolVersion = "2024-11-05";
 const char* kServerName = "xcide-mcp";
+#ifdef XCMCP_WORKSPACE_NATIVE
+const char* kServerVersion = "1.4.0";
+#else
 const char* kServerVersion = "1.2.0";
+#endif
 
 bool validUtf8(const std::string& in) {
     size_t i = 0;
@@ -120,6 +124,13 @@ js::Value buildInitialize() {
     r.set("protocolVersion", std::string(kProtocolVersion));
     r.set("capabilities", caps);
     r.set("serverInfo", info);
+#ifdef XCMCP_WORKSPACE_NATIVE
+    r.set("instructions", std::string(
+        "xc_* 操作当前 IDE；xcide_* 操作磁盘工程或私有后台 IDE。"
+        "工作区工具默认使用 workspace_session=default；首次选择前沿用当前 IDE 工程，随后保留选择。"
+        "多客户端请使用不同 workspace_session，每次调用携带同一名称，或显式传 workspace_project。"
+        "具名会话需先选择工程；关闭 IDE 后会话重置。编译验收使用 xcide_build diagnostics=true。"));
+#endif
     return r;
 }
 

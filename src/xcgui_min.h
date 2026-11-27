@@ -29,6 +29,11 @@ void __stdcall XWidget_SetID(HELE hObject, int id);
 BOOL __stdcall XWnd_RegEventC(HWINDOW hWindow, int event, void* callback);
 BOOL __stdcall XWnd_RemoveEventC(HWINDOW hWindow, int event, void* callback);
 BOOL __stdcall XC_PostMessage(HWINDOW hWindow, UINT message, WPARAM wParam, LPARAM lParam);
+int __stdcall XWnd_GetChildCount(HWINDOW hWindow);
+HELE __stdcall XWnd_GetChildByIndex(HWINDOW hWindow, int index);
+BOOL __stdcall XC_IsHELE(HELE hEle);
+int __stdcall XC_GetObjectType(HELE hObject);
+int __stdcall XEle_SendEvent(HELE hEle, int event, WPARAM wParam, LPARAM lParam);
 
 HWND __stdcall XWnd_GetHWND(HWINDOW hWindow);
 

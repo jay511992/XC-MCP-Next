@@ -6,6 +6,8 @@ The host links the production tools/HTTP/MCP/dialog code. No IDE is started and
 no production plugin is deployed. Build products and all evidence stay below
 PI_SCRATCH_DIR (or the permitted project Temp/tests fallback).
 """
+import ctypes
+from ctypes import wintypes
 import hashlib
 import http.client
 import json
@@ -19,6 +21,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMP_ROOT = Path(os.environ.get("PI_SCRATCH_DIR", ROOT / "Temp" / "tests"))
@@ -81,6 +84,7 @@ class NativeHost:
                    TMP=str(self.temp), TMPDIR=str(self.temp),
                    PYTHONPYCACHEPREFIX=str(root / "pycache"),
                    XC_MCP_PORT="0", XC_MCP_TOKEN="CaseSensitive-Dialog-" + name,
+                   XCMCP_DIALOG_TEST_DESKTOP=DialogAcceptanceTests.desktop_name,
                    XCMCP_NATIVE_LOG=str(root / (name + "-transport.log")))
         for key in ("XC_MCP_URL", "XC_MCP_INSTANCE", "XC_MCP_PROJECT", "XCMCP_TEST_GATE"):
             env.pop(key, None)
@@ -90,7 +94,8 @@ class NativeHost:
         self.proc = subprocess.Popen(
             [str(exe), self.marker, "0", self.project], env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
-            text=True, encoding="utf-8", errors="strict", bufsize=1)
+            text=True, encoding="utf-8", errors="strict", bufsize=1,
+            creationflags=subprocess.CREATE_NO_WINDOW)
         self.rows = queue.Queue()
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
@@ -224,6 +229,17 @@ class StdioBridge:
 class DialogAcceptanceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        user = ctypes.WinDLL("user32", use_last_error=True)
+        user.CreateDesktopW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p,
+                                       wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+        user.CreateDesktopW.restype = wintypes.HANDLE
+        user.CloseDesktop.argtypes = [wintypes.HANDLE]
+        user.CloseDesktop.restype = wintypes.BOOL
+        cls.desktop_name = "xc-dialog-test-" + uuid.uuid4().hex
+        desktop = user.CreateDesktopW(cls.desktop_name, None, None, 0, 0x1FF, None)
+        if not desktop:
+            raise ctypes.WinError(ctypes.get_last_error())
+        cls.addClassCleanup(user.CloseDesktop, desktop)
         TEMP_ROOT.mkdir(parents=True, exist_ok=True)
         cls.run_root = Path(tempfile.mkdtemp(prefix="dialogs-acceptance-", dir=TEMP_ROOT))
         os.environ["PYTHONPYCACHEPREFIX"] = str(cls.run_root / "pycache")
@@ -250,6 +266,7 @@ class DialogAcceptanceTests(unittest.TestCase):
         self.hosts.append(host)
         host.ready()
         self.assertEqual(Path(host.info["xcgui"]), self.dll)
+        self.assertEqual(host.info["desktop"], self.desktop_name)
         return host
 
     def bridge(self, host):
@@ -463,6 +480,20 @@ class DialogAcceptanceTests(unittest.TestCase):
                 self.assertEqual(value["dialogs"], [])
                 self.assertEqual(value["errors"][0]["code"], "invalid_arguments")
                 self.assertTrue(value["errors"][0]["message"])
+
+    def test_13_helper_thread_overlay_excluded_but_dialog_diagnosed(self):
+        host = self.host()
+        overlay = host.command("create_overlay", title="Input indicator", text="辅助提示")
+        self.assertTrue(overlay["visible"])
+        self.assertEmpty(host)
+        host.command("close_auxiliary")
+        dialog = host.command("create_thread_dialog", title="Other UI thread", text="真实提示框")
+        self.assertEqual(dialog["className"], "#32770")
+        value, is_error = self.dialogs(host)
+        self.assertTrue(is_error)
+        self.assertDiagnostic(value, "ui_thread_unavailable", dialog)
+        host.command("close_auxiliary")
+        self.assertEmpty(host)
 
     def test_07_native_static_gettext_failure_is_diagnostic(self):
         host = self.host()

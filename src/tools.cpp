@@ -4,6 +4,9 @@
 #include "http.hpp"
 #include "mcp_log.hpp"
 #include "dialogs.hpp"
+#ifdef XCMCP_WORKSPACE_NATIVE
+#include "workspace.hpp"
+#endif
 
 #include <windows.h>
 #include <string>
@@ -12,6 +15,8 @@
 #include <map>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <mutex>
 
 using xi::Data;
 using xi::HELEx;
@@ -306,7 +311,11 @@ js::Value list() {
         }
         arr.push(t);
     }
-    g_toolCount = (int)kDefCount;
+#ifdef XCMCP_WORKSPACE_NATIVE
+    js::Value workspaceTools = workspace::list();
+    for (const auto& tool : workspaceTools.items()) arr.push(tool);
+#endif
+    g_toolCount = static_cast<int>(arr.items().size());
     return arr;
 }
 
@@ -352,7 +361,12 @@ static std::string doStatus() {
     js::Value v = js::Value::obj();
     putBool(v, "ok", true);
     putStr(v, "server", "xc-mcp-next");
+#ifdef XCMCP_WORKSPACE_NATIVE
+    putStr(v, "version", "1.4.0");
+    putStr(v, "workspaceBackend", "native C++");
+#else
     putStr(v, "version", "1.2.0");
+#endif
     putInt(v, "ver", g_ver);
     putNum(v, "funSet", (double)(uintptr_t)g_funSet);
     putNum(v, "hMainFrame", (double)(uintptr_t)g_hMainFrame);
@@ -1288,13 +1302,33 @@ static HWND resolveMainHwnd() {
     return xi::mainHwnd();
 }
 
-static bool postKeyToIde(WORD vk, bool ctrl) {
+static bool postKeyToIde(WORD vk) {
     HWND hwnd = resolveMainHwnd();
     if (!hwnd) return false;
-    if (ctrl) PostMessageW(hwnd, WM_KEYDOWN, VK_CONTROL, 0x001D0001);
     PostMessageW(hwnd, WM_KEYDOWN, vk, 0x00000001);
     PostMessageW(hwnd, WM_KEYUP, vk, 0xC0000001);
-    if (ctrl) PostMessageW(hwnd, WM_KEYUP, VK_CONTROL, 0xC01D0001);
+    return true;
+}
+
+static bool sendMenuToIde(int menuId) {
+    HWND window = resolveMainHwnd();
+    if (!window || GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId()) return false;
+    // The IDE registers XE_MENU_SELECT on its menu bar, not on the window.
+    // Resolve that element through public XCGUI APIs on the owning UI thread.
+    int count = XWnd_GetChildCount((HWINDOW)g_hMainFrame);
+    if (count < 0 || count > 512) return false;
+    HELE menuBar = nullptr;
+    // CMainCaption creates its menu bar as a direct main-window child. Do not
+    // walk unrelated editor trees (which may contain thousands of elements).
+    for (int i = 0; i < count; ++i) {
+        HELE child = XWnd_GetChildByIndex((HWINDOW)g_hMainFrame, i);
+        if (child && XC_IsHELE(child) && XC_GetObjectType(child) == 31) { // XC_MENUBAR
+            if (menuBar) return false; // Never send to an ambiguous menu.
+            menuBar = child;
+        }
+    }
+    if (!menuBar) return false;
+    XEle_SendEvent(menuBar, 59, (WPARAM)menuId, 0); // XE_MENU_SELECT
     return true;
 }
 
@@ -1302,7 +1336,7 @@ static std::string doBuild(const js::Value& args) {
     (void)args;
     HWND hwnd = resolveMainHwnd();
     bool winOk = (hwnd != nullptr);
-    bool sent = postKeyToIde(VK_F7, false);
+    bool sent = postKeyToIde(VK_F7);
 
     js::Value v = js::Value::obj();
     putBool(v, "ok", sent);
@@ -1318,7 +1352,7 @@ static std::string doBuild(const js::Value& args) {
     } else {
         putStr(v, "note", "ok/status 只表示快捷键已投递，不代表编译成功。"
                          "必须用 xc_get_output 看输出里出现『错误列表』还是『跳过编译』。"
-                         "同一 IDE 生命周期只有第一次编译生效。");
+                         "源码未更改时 IDE 可能跳过编译；强制重建可用 xc_menu_cmd recompile。");
     }
     return v.dump();
 }
@@ -1341,11 +1375,11 @@ static std::string doMenuCmd(const js::Value& args) {
     bool ok = false;
     std::string key;
     if (command == "compile") {
-        ok = postKeyToIde(VK_F7, false);
+        ok = postKeyToIde(VK_F7);
         key = "F7";
     } else if (command == "recompile" || command == "compile_all") {
-        ok = postKeyToIde(VK_F5, true);
-        key = "Ctrl+F5";
+        menuId = command == "recompile" ? 0x174 : 0x172;
+        ok = sendMenuToIde(menuId);
     } else {
         return jsonErr("未知命令: " + command + "（可选 compile / recompile / compile_all）");
     }
@@ -1354,7 +1388,8 @@ static std::string doMenuCmd(const js::Value& args) {
     putBool(v, "ok", ok);
     putStr(v, "command", command);
     putStr(v, "key", key);
-    putStr(v, "channel", "PostMessage WM_KEYDOWN/UP");
+    putStr(v, "channel", key.empty() ? "XE_MENU_SELECT" : "PostMessage WM_KEYDOWN/UP");
+    if (key.empty()) putInt(v, "menu_id", menuId);
     if (ok) putStr(v, "note", "已投递，编译异步进行；用 xc_get_output 读结果");
     return v.dump();
 }
@@ -2585,12 +2620,13 @@ static std::string doModuleCreate(const js::Value& args) {
 
 static std::string doSaveAll(const js::Value& args) {
     (void)args;
-    bool ok = postKeyToIde('S', true);
+    bool ok = sendMenuToIde(0x16E);
     js::Value v = js::Value::obj();
     putBool(v, "ok", ok);
-    putStr(v, "channel", "PostMessage Ctrl+S");
-    if (!ok) putStr(v, "error", "主窗口句柄无效");
-    else putStr(v, "note", "已投递保存快捷键；IDE 内「保存全部」可能绑定其他快捷键，请核对一次");
+    putStr(v, "channel", "XE_MENU_SELECT");
+    putInt(v, "menu_id", 0x16E);
+    if (!ok) putStr(v, "error", "无法在 IDE 主线程唯一定位菜单栏");
+    else putStr(v, "note", "已在 IDE 主线程执行保存全部菜单事件；请回读目标文件确认保存结果");
     return v.dump();
 }
 
@@ -2715,6 +2751,9 @@ static std::string notImpl(const char* name) {
 
 static std::string callImpl(const std::string& name, const js::Value& args, bool& isError) {
     isError = false;
+#ifdef XCMCP_WORKSPACE_NATIVE
+    if (name.compare(0, 6, "xcide_") == 0) return workspace::call(name, args, isError);
+#endif
     if (name == "xc_status") return doStatus();
     if (name == "xc_get_project") return doGetProject();
     if (name == "xc_parse_status") return doParseStatus();
@@ -2773,9 +2812,148 @@ static std::string callImpl(const std::string& name, const js::Value& args, bool
     return notImpl(name.c_str());
 }
 
+namespace {
+constexpr wchar_t kToolUiClass[] = L"XC-MCP-Next.ToolDispatcher";
+constexpr UINT kToolUiMessage = WM_APP + 0x4D45;
+struct UiCall {
+    HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::mutex mutex;
+    std::string name, result;
+    js::Value args;
+    bool cancelled = false, error = true;
+    ~UiCall() { if (event) CloseHandle(event); }
+};
+std::mutex g_uiMutex;
+std::map<uintptr_t, std::shared_ptr<UiCall>> g_uiCalls;
+HWND g_toolWindow = nullptr;
+DWORD g_toolThread = 0;
+uintptr_t g_uiSequence = 0;
+
+LRESULT CALLBACK toolUiProc(HWND window, UINT message, WPARAM id, LPARAM param) {
+    if (message != kToolUiMessage) return DefWindowProcW(window, message, id, param);
+    std::shared_ptr<UiCall> task;
+    {
+        std::lock_guard<std::mutex> lock(g_uiMutex);
+        auto found = g_uiCalls.find((uintptr_t)id);
+        if (found == g_uiCalls.end()) return 0;
+        task = found->second;
+        g_uiCalls.erase(found);
+    }
+    {
+        std::lock_guard<std::mutex> lock(task->mutex);
+        if (task->cancelled) return 0;
+    }
+    bool error = false;
+    // call() owns exception containment; it detects this UI thread and executes
+    // directly. Keep all arguments alive even if a worker times out mid-call.
+    std::string result = call(task->name, task->args, error);
+    std::lock_guard<std::mutex> lock(task->mutex);
+    if (!task->cancelled) {
+        task->result = std::move(result);
+        task->error = error;
+        SetEvent(task->event);
+    }
+    return 0;
+}
+
+bool needsUi(const std::string& name) {
+    return name == "xc_open_in_ide" || name == "xc_add_file" ||
+           name == "xc_add_dir_files" || name == "xc_new_file" ||
+           name == "xc_save_all" || name == "xc_menu_cmd";
+}
+
+std::string dispatchUi(const std::string& name, const js::Value& args, bool& isError) {
+    auto task = std::make_shared<UiCall>();
+    task->name = name;
+    task->args = args;
+    HWND window;
+    uintptr_t id;
+    isError = true;
+    {
+        std::lock_guard<std::mutex> lock(g_uiMutex);
+        window = g_toolWindow;
+        if (!task->event || !window || g_uiCalls.size() >= 32)
+            return jsonErr("IDE UI dispatcher unavailable");
+        do { id = ++g_uiSequence; } while (!id || g_uiCalls.count(id));
+        g_uiCalls.emplace(id, task);
+    }
+    DWORD waited = WAIT_FAILED;
+    if (PostMessageW(window, kToolUiMessage, (WPARAM)id, 0))
+        waited = WaitForSingleObject(task->event, 10000);
+    std::string result;
+    {
+        std::lock_guard<std::mutex> lock(task->mutex);
+        if (waited == WAIT_OBJECT_0) {
+            result = task->result;
+            isError = task->error;
+        } else {
+            task->cancelled = true;
+            result = jsonErr(waited == WAIT_TIMEOUT
+                ? "IDE UI request timed out; an in-flight operation may have completed"
+                : "IDE UI dispatcher unavailable");
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_uiMutex);
+        g_uiCalls.erase(id);
+    }
+    return result;
+}
+} // namespace
+
+void installUi() {
+    std::lock_guard<std::mutex> lock(g_uiMutex);
+    if (g_toolWindow) return;
+    HWND main = xi::mainHwnd();
+    if (!main || GetWindowThreadProcessId(main, nullptr) != GetCurrentThreadId()) return;
+    WNDCLASSW cls = {};
+    cls.hInstance = xi::g_hSelf;
+    cls.lpfnWndProc = toolUiProc;
+    cls.lpszClassName = kToolUiClass;
+    if (!RegisterClassW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return;
+    g_toolWindow = CreateWindowExW(0, kToolUiClass, L"", 0, 0, 0, 0, 0,
+                                   HWND_MESSAGE, nullptr, cls.hInstance, nullptr);
+    if (g_toolWindow) g_toolThread = GetCurrentThreadId();
+}
+
+void shutdownUi() {
+    HWND window;
+    std::map<uintptr_t, std::shared_ptr<UiCall>> pending;
+    {
+        std::lock_guard<std::mutex> lock(g_uiMutex);
+        window = g_toolWindow;
+        g_toolWindow = nullptr;
+        g_toolThread = 0;
+        pending.swap(g_uiCalls);
+    }
+    for (auto& item : pending) {
+        std::lock_guard<std::mutex> lock(item.second->mutex);
+        item.second->cancelled = true;
+        item.second->result = jsonErr("IDE UI dispatcher shutting down");
+        SetEvent(item.second->event);
+    }
+    if (window) DestroyWindow(window);
+    UnregisterClassW(kToolUiClass, xi::g_hSelf);
+}
+
 std::string call(const std::string& name, const js::Value& args, bool& isError) {
     try {
-        return callImpl(name, args, isError);
+        if (needsUi(name)) {
+            DWORD thread;
+            { std::lock_guard<std::mutex> lock(g_uiMutex); thread = g_toolThread; }
+            if (GetCurrentThreadId() != thread) return dispatchUi(name, args, isError);
+        }
+        std::string result = callImpl(name, args, isError);
+        // Native handlers report business failures in their JSON. Propagate
+        // those through MCP too, so callers do not mistake a refusal for success.
+        if (!isError && name.compare(0, 3, "xc_") == 0) {
+            js::Value value;
+            if (js::parse(result, value) && value.isObj()) {
+                const js::Value* ok = value.find("ok");
+                if (ok && ok->type() == js::BOOL && !ok->asBool()) isError = true;
+            }
+        }
+        return result;
     } catch (const std::exception& e) {
         isError = true;
         return jsonErr(std::string("工具内部异常: ") + e.what());

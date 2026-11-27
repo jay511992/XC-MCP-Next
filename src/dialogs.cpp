@@ -507,6 +507,17 @@ BOOL CALLBACK enumWindow(HWND hwnd, LPARAM param) {
     std::wstring cls = windowClass(hwnd);
     if (cls == L"#32768" || cls == L"tooltips_class32") return TRUE;
     if (cls != L"#32770" && !(style & WS_POPUP)) return TRUE;
+    if (cls != L"#32770") {
+        // Same-process popup windows also include IME/input-indicator overlays
+        // on helper threads. Recognize the class's native XCGUI procedure before
+        // dispatching any control reads (or reporting an unavailable UI thread).
+        HMODULE owner = nullptr;
+        auto proc = GetClassLongPtrW(hwnd, GCLP_WNDPROC);
+        if (!proc || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                        reinterpret_cast<LPCWSTR>(proc), &owner) ||
+            owner != GetModuleHandleW(L"XCGUI.dll")) return TRUE;
+    }
     if (out.windows.size() == kMaxWindows) { out.error = "window_limit"; return FALSE; }
     out.windows.push_back({hwnd, thread, std::move(cls)});
     return TRUE;
@@ -577,7 +588,10 @@ js::Value read(const js::Value& args) {
         return failure({}, "reader_unavailable");
     Discovery discovery{main, GetTickCount64() + kWaitMs, {}, {}};
     SetLastError(ERROR_SUCCESS);
-    if (!EnumWindows(enumWindow, (LPARAM)&discovery) && discovery.error.empty())
+    // HTTP workers need not share the UI thread's desktop. Enumerate the
+    // registered IDE desktop explicitly so private-desktop dialogs are visible.
+    HDESK desktop = GetThreadDesktop(thread);
+    if ((!desktop || !EnumDesktopWindows(desktop, enumWindow, (LPARAM)&discovery)) && discovery.error.empty())
         discovery.error = "window_enumeration_failed";
     if (discovery.windows.empty()) {
         js::Value errors = js::Value::arr();

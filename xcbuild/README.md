@@ -1,8 +1,23 @@
 # xcbuild — 定向实例的无界面编译
 
-通过炫彩 IDE 原生 `.xc → C++ → MSVC` 工具链编译工程，返回结构化诊断。窗口可以隐藏，但 IDE 进程仍需存在；不修改 IDE exe 或重写翻译器。
+通过炫彩 IDE 原生 `.xc → C++ → MSVC` 工具链编译工程，返回结构化诊断。`build` 和 `watch` 将自启 IDE 放在独立 Windows 私有桌面，编译窗口及其弹窗不会显示在当前桌面，也不会切换桌面或抢焦点。IDE 进程仍需存在；不修改 IDE exe 或重写翻译器。
 
 1.1.0 起支持多 IDE 实例，**不再按进程名结束所有 IDE，也不再把 18766 在线当作目标就绪**。
+
+## 功能与适用场景
+
+| 功能 | 行为 |
+| --- | --- |
+| 单次编译 | `build` 加载指定磁盘工程，重启受控 IDE 以重置编译快照，投递编译命令并等待诊断 |
+| 后台桌面 | `build/watch` 每轮创建唯一私有桌面，IDE 后续主动显示的窗口和弹窗也留在该桌面 |
+| 变更监视 | `watch` 监视源码新增、删除和修改，变更稳定后自动重编译 |
+| 多实例选择 | 通过工程完整路径、实例 ID、URL 和登记目录交叉定位；歧义与身份变化明确报错 |
+| 结构化诊断 | 解析炫语言语法/语义错误、MSVC 错误/警告、行列号、失败码及编译耗时 |
+| 生命周期管理 | 核验 PID、创建时间、exe 和窗口后定向关闭；成功结束释放进程与桌面句柄 |
+| 交互保留 | `run` 在当前桌面发送 `compile_all`，成功后保留 IDE，并返回 ID/PID/URL |
+| 环境检查 | `doctor` 只读检查 IDE、插件握手、工程和输出目录，存在工具数量检查的历史版本限制 |
+
+本 CLI 读取磁盘工程，通过已部署的原生插件与 IDE 通信。它是独立的 Python 脚本，不属于发行 DLL 的运行依赖。需要纯原生 MCP 调用时使用 `xcide_build`；其专属 IDE 副本、新 EXE 和架构检查见[主 README](../README.md)。
 
 ## 依赖与安装
 
@@ -38,24 +53,78 @@ python -I -B xcbuild\xcbuild.py doctor --instance '<目标ID>'
 
 返回码：`0` 成功，`1` 编译失败，`2` 环境、参数、身份或安全关闭错误。stdout 的 JSON 和 stderr 的中文诊断均为 UTF-8，包括 `python -I` 模式。
 
+### 参数速查
+
+| 参数 | 适用命令 | 默认值与含义 |
+| --- | --- | --- |
+| `--project` / `-p` | 全部 | 指定 `.xcproj`；未传入时使用 `XC_MCP_PROJECT` 或向上查找 |
+| `--instance` | 全部 | 指定实例 ID；可由 `XC_MCP_INSTANCE` 提供，显式 ID 失效时报错 |
+| `--url` | 全部 | 指定实例 MCP URL；可由 `XC_MCP_URL` 提供，需与其他条件一致 |
+| `--instance-dir` | 全部 | 指定登记目录；可由 `XC_MCP_INSTANCE_DIR` 提供，默认使用当前用户登记目录 |
+| `--json` | `build`、`run` | 将结果 JSON 写入 stdout；进度和异常日志仍在 stderr |
+| `--verbose` / `-v` | `build` | 显示 IDE 启动用时及工程名称 |
+| `--interval` | `watch` | 默认 1.0 秒，必须非负；表示最后一次变更后等待多久才开始编译 |
+| `--help` / `-h` | 主命令与各子命令 | 查看对应入口支持的参数 |
+
+`XC_IDE_ROOT` 选择 IDE 安装根目录；需要包含 `炫彩IDE.exe` 和已部署的插件。当前没有 `--background` 开关：`build/watch` 默认后台，`run` 使用当前桌面。也没有命令行 `--timeout` 参数，默认等待预算如下：
+
+| 阶段 | 默认预算 |
+| --- | --- |
+| 自启 IDE 打开目标工程并登记就绪 | 90 秒 |
+| 就绪后的稳定等待 | 9 秒 |
+| 编译结果轮询 | 180 秒 |
+| 正常关闭目标 IDE | 30 秒 |
+
+实际总耗时包含启动、稳定、编译和清理；各接口调用也有自身的超时，不能把编译轮询预算视为整个命令的严格墙钟上限。
+
+### 变更监视
+
+`watch` 启动时记录源码快照，不立即编译。需要先编译一次时，先执行 `build`，再启动 `watch`。它每约 0.4 秒扫描 `.xc`、`.xh`、`.xcs` 文件的修改时间，忽略 `Debug64`、`Debug`、`Release`、`Release64`、`obj` 和 `.git` 目录。
+
+`--interval` 是连续编辑后的等待时间，不是扫描周期。布局 XML、资源和 `.xcproj` 的修改不会单独触发本版监视器。编译错误会打印诊断并继续等待下一次源码变更；连接、身份或启动异常则停止监视。Ctrl+C 退出时清理自己的 IDE，退出码取最近一次编译结果；尚未编译时返回 0。
+
+### 自动化读取结果
+
+以下示例同时保存结构化结果、诊断日志和退出码：
+
+```powershell
+python -I -B xcbuild\xcbuild.py build --project 'D:\work\Demo\Demo.xcproj' --json 1>build-result.json 2>build-stderr.log
+$buildExitCode = $LASTEXITCODE
+if ($buildExitCode -eq 2) {
+    Get-Content -LiteralPath build-stderr.log -Encoding utf8
+} else {
+    $result = Get-Content -LiteralPath build-result.json -Raw -Encoding utf8 | ConvertFrom-Json
+    $result | Select-Object ok, compiled, skipped, errorCount, failCode
+}
+```
+
+编译失败通常仍有 JSON；参数、启动、身份或清理异常可能只写 stderr。只有 `build/run` 支持 `--json`，不要给 `watch/doctor` 传入该参数。
+
 ## 目标选择和生命周期
 
 1. 按工程完整路径、可选 ID/URL 发现并验证目标，忽略失效登记。多个匹配报错，不取第一项。
 2. 若工程没有对应实例，且没有显式 ID/URL，则启动自己管理的新 IDE。显式 ID/URL 失效不会悄悄变成另起实例。
 3. 已有目标只通过已核对的 PID、进程创建时间、exe 路径和 Win32 HWND 定向关闭，并在关闭前复核工程。
 4. 只发送该窗口的 `WM_CLOSE`。保存对话框、窗口不符或关闭超时会停止，不强杀、不转而操作另一个同名进程。请提前保存目标 IDE 中的编辑。
-5. 新进程设 `XC_MCP_PORT=0`，就绪必须匹配 `Popen` 创建的确切 PID/创建时间、exe、目标工程和窗口。随后才触发 F7、读取该实例的输出。
+5. 新进程设 `XC_MCP_PORT=0`，就绪必须匹配 `CreateProcessW` 创建的确切 PID/创建时间、exe、目标工程和窗口。随后才触发 F7、读取该实例的输出。
+6. `build`/`watch` 每次启动前创建唯一私有桌面，通过原生 `STARTUPINFO.lpDesktop` 指定启动位置。窗口核验和定向关闭在该桌面的工作线程执行；正常退出后释放进程与桌面句柄。创建或选择私有桌面失败时直接报错。
 
 `XC_IDE_ROOT` 必须与目标 exe 的安装目录一致；不能借 A 安装的配置关闭 B 安装的 IDE。无身份信息的旧 HTTP 服务可用于兼容读取，但不能用于进程重启管理。
 
 | 命令 | 结束时行为 |
 | --- | --- |
-| `build` | 清理自己启动的编译 IDE；不恢复被替换的旧进程 PID |
-| `watch` | 持续复用同一受控会话，每轮定向重启；退出时清理；路由/启动异常则停止 |
-| `run` | 成功后有意保留用于调试的 IDE，并输出其 ID/PID/URL |
+| `build` | 在私有桌面编译，结束后关闭自启 IDE 并释放桌面；不恢复被替换的旧进程 PID |
+| `watch` | 持续复用同一受控会话，每轮在新的私有桌面定向重启并释放上一轮桌面；退出时清理；路由/启动异常则停止 |
+| `run` | 在当前桌面发送 `compile_all`，成功后有意保留用于交互调试的 IDE，并输出其 ID/PID/URL |
 | `doctor` | 只读检查安装及已选实例，不启动或结束进程 |
 
 独立 MCP 客户端绑定旧进程后，不会自动跳到新进程。需要继续使用重启后的 IDE 时，显式重新建立该客户端的 MCP 连接。
+
+仅设置 `SW_HIDE` 不能保证后台编译：IDE 后续显示窗口时仍可能出现在当前桌面。Python 的 `subprocess.STARTUPINFO` 不转发 `lpDesktop`，因此这里使用标准库 `ctypes` 调用 Win32 `CreateProcessW`。此改动只涉及独立 CLI，发行 DLL 仍为原生 C++ 实现。
+
+CLI 直接启动所选安装中的 IDE，不复制其配置和资源。后台保证适用于本命令创建的私有桌面进程；已有前台目标按上述规则正常关闭后，由新的后台进程完成编译。
+
+`run` 的返回结果来自编译输出，当前实现没有独立核验被调试 EXE 是否成功启动。需要自动验证程序输出、异常和退出码时，应使用原生 `xcide_runtime_run`；需要输入、点击与截图验收时，使用接入测试适配器后的 `xcide_runtime_test`。
 
 ## 为什么仍要重启目标 IDE
 
@@ -94,6 +163,20 @@ python -I -B xcbuild\xcbuild.py doctor --instance '<目标ID>'
 
 `build` 返回时该自启编译实例已经清理；其中 ID/URL 是本次编译的归属证据，不表示它仍在线。
 
+| 字段 | 含义 |
+| --- | --- |
+| `ok` | 发现编译完成，未跳过，且无失败码、解析出的错误或输出汇总错误 |
+| `compiled` / `skipped` | 是否发现编译完成标记 / 跳过编译标记 |
+| `failCode` | IDE 报告的编译失败码；未发现时为 `null` |
+| `reportedTotal` | 从 IDE 错误列表汇总解析的数量；未匹配到汇总时默认为 0，不宜单独判断成功 |
+| `errorCount` | 从诊断明细解析的错误数，不包含 MSVC 警告 |
+| `errors` | 诊断数组，可包含 `kind`、文件、行列号、消息、MSVC `code/severity` 与附加 `hints` |
+| `project` / `projectFile` | `build` 返回的工程名称和完整路径 |
+| `instanceId` / `pid` / `url` | 本轮实际执行编译的实例身份和地址 |
+| `bootSeconds` / `buildSeconds` / `totalSeconds` | IDE 就绪、编译与结果生成前总耗时；不包含随后清理用时；`run` 不返回 `buildSeconds` |
+
+CLI JSON 不包含原始输出 `raw`；作为 Python 模块调用 `build()` 时，返回字典保留该字段。CLI 的成功判断依据是编译输出，当前不额外检查 EXE 时间戳或 PE 架构；本仓库实机测试会独立核验这些产物。需要接口本身完成产物验收时使用 `xcide_build`。
+
 诊断保留源 `.xc` 行号：
 
 | kind | 原始信号 | 含义 |
@@ -102,10 +185,40 @@ python -I -B xcbuild\xcbuild.py doctor --instance '<目标ID>'
 | `check` | `检查错误: main.xc(行), 列(起-止)` | 语义检查错误 |
 | `cpp` | `main.xc(行): 错误 Cxxxx: ...` | MSVC 错误，可附 `hints` |
 
-C++ 编译失败时 IDE 仍可能打印 `错误列表: 错误(0)`，因此同时检查编译完成、失败码及诊断，避免误报成功。输出解析器及诊断正则本轮保持原有语义。
+C++ 编译失败时 IDE 仍可能打印 `错误列表: 错误(0)`，因此同时检查编译完成、失败码及诊断，避免误报成功。
+
+## 常见问题与限制
+
+| 情况 | 原因与处理 |
+| --- | --- |
+| 编译窗口仍在前台 | 确认运行的是当前脚本的 `build/watch`；`run` 和当前 IDE 的 `xc_build/xc_menu_cmd` 使用其现有桌面 |
+| 未保存的修改没有参与编译 | CLI 使用磁盘工程，先在目标 IDE 中保存；关闭时出现保存提示会阻止重启 |
+| 创建或选择私有桌面失败 | 命令直接报 Win32 错误；不会转为当前桌面启动。保留 stderr 排查桌面句柄与系统资源 |
+| 自启 IDE 提前退出或转交工程 | 命令拒绝绑定其他 PID，检查所选安装、插件是否加载以及该 IDE 的实例启动行为 |
+| 90 秒内没有目标登记 | 核对插件安装、工程路径和 `--instance-dir`；读取 stderr 中的自启 PID，不把其他实例的健康响应当作就绪 |
+| 关闭超时 | 可能存在未保存编辑、后台提示框或 IDE 无响应；报告错误并保留身份，不自动确认弹窗或强杀 |
+| `doctor` 提示工具数异常 | 当前该子命令仍按旧版 29 个工具检查；1.4.0 正确数量是 92，使用 `xc_status` 的版本、`toolCount` 和 `workspaceBackend` 复核 |
+| 编辑资源没有触发 watch | 本版只监视 `.xc/.xh/.xcs` 的磁盘修改时间；资源、布局和工程配置改变后手动执行 `build` |
+| 看到“跳过编译” | 该结果不算成功；保留结果检查所选实例与启动状态，不复用旧产物当作本次编译 |
+
+进程身份校验失败时不扩大清理范围。启动或关闭失败可能留下本命令的 IDE；后续处理应依据已记录的 PID、创建时间、安装路径和目标工程，不按进程名批量结束。
 
 ## 验证范围
 
-本轮完成真实双实例：定向重启并编译隔离工程 A，工程 B 的 PID、当前工程及测试源码 SHA-256 不变，持续响应检查正常。还覆盖进程身份不符、保存提示超时不强杀、启动转交到别的进程不冒认、自启清理及 watch 会话管理的离线回归。
+后台编译专项：
 
-详细命令、次数与实测数据见 [本轮验收记录](../doc/MULTI_INSTANCE_VERIFICATION.md)。历史业务工程的编译错误示例和 watch 实机测试没有在本轮重新运行，不将其计为本轮通过项。
+```powershell
+$env:PI_SCRATCH_DIR = Join-Path $PWD 'out\xcbuild-offline'
+New-Item -ItemType Directory -Force -Path $env:PI_SCRATCH_DIR | Out-Null
+python -I -B test\test_instances.py
+$env:XCIDE_XCBUILD_LIVE = '1'
+python -B test\test_xcbuild_background.py
+```
+
+离线测试覆盖身份校验、桌面创建/启动失败、跨桌面核验失败、关闭超时、连续重启和交互调试行为。实机专项使用隔离 IDE 副本，依赖开发机已安装的 `cli-anything-xcide` 创建测试夹具以及 `out/single-dll/plug_xcmcp.dll`（可由 `XCIDE_SINGLE_DLL` 指定）。覆盖真实 CLI JSON 编译、错误诊断、启动超时后的关闭及连续编译；核对新 x64 PE、私有桌面窗口归属、实例退出，并以 50 毫秒间隔监测当前桌面窗口和前台进程。证据保存在 `out/xcbuild-background/<运行时间>/`。
+
+2026-11-28 后台修复验收：**54 项离线测试、4 项实机测试通过**。最终实机运行目录为 `out/xcbuild-background/20261128-121505-5ae9b11f/`，共 1,301 次采样，前台占用、当前桌面窗口泄漏和监测错误均为 0；测试启动的 IDE 均已退出。该记录验证当前编译、连续重启和关闭逻辑，未做 `run` 的真实调试启动验收，也未执行完整 watch 文件监视实机场景；这两项的控制流程有离线回归。
+
+历史多实例验收完成真实双实例：定向重启并编译隔离工程 A，工程 B 的 PID、当前工程及测试源码 SHA-256 不变，持续响应检查正常。还覆盖进程身份不符、保存提示超时不强杀、启动转交到别的进程不冒认、自启清理及 watch 会话管理的离线回归。
+
+历史多实例命令、次数与实测数据见 [多实例验收记录](../doc/MULTI_INSTANCE_VERIFICATION.md)。原生 DLL 的独立验收见 [1.4.0 验证记录](../doc/FUNCTIONAL_VERIFICATION.md)。

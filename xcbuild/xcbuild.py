@@ -4,7 +4,7 @@
 
 原理：炫彩IDE 的 .xc -> .cpp 转译器内置于 炫彩IDE.exe（无 CLI、无导出），
 但 IDE 的「跳过无变化编译」判断依据是进程内「上次编译快照」标志，
-启动后首次 F7 必定真实编译。因此每次编译前重启 IDE（隐藏窗口）即可稳定编译。
+启动后首次 F7 必定真实编译。因此每次编译前在私有桌面重启 IDE 即可稳定编译。
 
 用法：
     xcbuild build   [--project X.xcproj] [--json] [-v]
@@ -13,12 +13,15 @@
     xcbuild doctor                                     自检环境
 """
 import argparse
+from concurrent.futures import Future
 import json
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
+import uuid
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "bridge")))
 import instances
@@ -104,7 +107,7 @@ class IdeClient(object):
 
 
 class WindowsProcessApi:
-    """Minimal Win32 API: query/wait handles and a PID-verified WM_CLOSE only."""
+    """Owned desktop/process handles and a PID-verified WM_CLOSE only."""
     def __init__(self):
         if os.name != "nt":
             raise RuntimeError("IDE process management requires Windows")
@@ -113,6 +116,26 @@ class WindowsProcessApi:
         self.ctypes, self.w = ctypes, wintypes
         self.k = ctypes.WinDLL("kernel32", use_last_error=True)
         self.u = ctypes.WinDLL("user32", use_last_error=True)
+
+        class StartupInfo(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("lpReserved", wintypes.LPWSTR),
+                        ("lpDesktop", wintypes.LPWSTR), ("lpTitle", wintypes.LPWSTR),
+                        ("dwX", wintypes.DWORD), ("dwY", wintypes.DWORD),
+                        ("dwXSize", wintypes.DWORD), ("dwYSize", wintypes.DWORD),
+                        ("dwXCountChars", wintypes.DWORD), ("dwYCountChars", wintypes.DWORD),
+                        ("dwFillAttribute", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                        ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD),
+                        ("lpReserved2", ctypes.c_void_p), ("hStdInput", wintypes.HANDLE),
+                        ("hStdOutput", wintypes.HANDLE), ("hStdError", wintypes.HANDLE)]
+
+        class StartupInfoEx(ctypes.Structure):
+            _fields_ = [("info", StartupInfo), ("attributes", ctypes.c_void_p)]
+
+        class ProcessInfo(ctypes.Structure):
+            _fields_ = [("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE),
+                        ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD)]
+
+        self.StartupInfoEx, self.ProcessInfo = StartupInfoEx, ProcessInfo
         signatures = (
             (self.k.OpenProcess, [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE),
             (self.k.CloseHandle, [wintypes.HANDLE], wintypes.BOOL),
@@ -121,6 +144,23 @@ class WindowsProcessApi:
             (self.k.QueryFullProcessImageNameW, [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
                                                 ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
             (self.k.WaitForSingleObject, [wintypes.HANDLE, wintypes.DWORD], wintypes.DWORD),
+            (self.k.GetExitCodeProcess, [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
+            (self.k.GetCurrentThreadId, [], wintypes.DWORD),
+            (self.k.InitializeProcThreadAttributeList,
+             [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.c_size_t)], wintypes.BOOL),
+            (self.k.UpdateProcThreadAttribute,
+             [ctypes.c_void_p, wintypes.DWORD, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
+              ctypes.c_void_p, ctypes.c_void_p], wintypes.BOOL),
+            (self.k.DeleteProcThreadAttributeList, [ctypes.c_void_p], None),
+            (self.k.CreateProcessW,
+             [wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, wintypes.BOOL,
+              wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(StartupInfoEx),
+              ctypes.POINTER(ProcessInfo)], wintypes.BOOL),
+            (self.u.CreateDesktopW, [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p,
+                                    wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p], wintypes.HANDLE),
+            (self.u.CloseDesktop, [wintypes.HANDLE], wintypes.BOOL),
+            (self.u.GetThreadDesktop, [wintypes.DWORD], wintypes.HANDLE),
+            (self.u.SetThreadDesktop, [wintypes.HANDLE], wintypes.BOOL),
             (self.u.GetWindowThreadProcessId, [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD),
             (self.u.PostMessageW, [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM], wintypes.BOOL),
         )
@@ -140,6 +180,77 @@ class WindowsProcessApi:
 
     def close(self, handle):
         self.k.CloseHandle(handle)
+
+    def create_desktop(self, name):
+        handle = self.u.CreateDesktopW(name, None, None, 0, 0x1FF, None)
+        if not handle:
+            raise self._error()
+        return handle
+
+    def close_desktop(self, handle):
+        if not self.u.CloseDesktop(handle):
+            raise self._error()
+
+    def on_desktop(self, handle, operation):
+        outcome = Future()
+
+        def execute():
+            try:
+                previous = self.u.GetThreadDesktop(self.k.GetCurrentThreadId())
+                if not previous or not self.u.SetThreadDesktop(handle):
+                    raise self._error()
+                try:
+                    result = operation()
+                finally:
+                    if not self.u.SetThreadDesktop(previous):
+                        raise self._error()
+                outcome.set_result(result)
+            except BaseException as exc:
+                outcome.set_exception(exc)
+
+        worker = threading.Thread(target=execute, name="xcbuild-desktop")
+        worker.start()
+        worker.join()
+        return outcome.result()
+
+    def spawn(self, arguments, *, cwd, env, desktop):
+        """Pass lpDesktop explicitly; subprocess.STARTUPINFO does not forward it."""
+        import msvcrt
+        native = self.ctypes
+        startup = self.StartupInfoEx()
+        startup.info.cb = native.sizeof(startup)
+        startup.info.lpDesktop = desktop
+        startup.info.dwFlags = 0x100 | 0x1
+        startup.info.wShowWindow = 0
+        size = native.c_size_t()
+        self.k.InitializeProcThreadAttributeList(None, 1, 0, native.byref(size))
+        if not size.value:
+            raise self._error()
+        storage = native.create_string_buffer(size.value)
+        startup.attributes = native.cast(storage, native.c_void_p)
+        if not self.k.InitializeProcThreadAttributeList(startup.attributes, 1, 0, native.byref(size)):
+            raise self._error()
+        try:
+            with open(os.devnull, "r+b", buffering=0) as stream:
+                null_handle = msvcrt.get_osfhandle(stream.fileno())
+                os.set_handle_inheritable(null_handle, True)
+                inherited = (self.w.HANDLE * 1)(null_handle)
+                startup.info.hStdInput = startup.info.hStdOutput = startup.info.hStdError = null_handle
+                if not self.k.UpdateProcThreadAttribute(startup.attributes, 0, 0x20002, inherited,
+                                                        native.sizeof(inherited), None, None):
+                    raise self._error()
+                command = native.create_unicode_buffer(subprocess.list2cmdline(arguments))
+                environment = native.create_unicode_buffer("\0".join(
+                    key + "=" + value for key, value in sorted(env.items(), key=lambda item: item[0].upper())) + "\0\0")
+                info = self.ProcessInfo()
+                if not self.k.CreateProcessW(arguments[0], command, None, None, True,
+                                             0x08000000 | 0x80000 | 0x400, environment, cwd,
+                                             native.byref(startup), native.byref(info)):
+                    raise self._error()
+            self.close(info.hThread)
+            return WindowsChild(self, info.hProcess, info.dwProcessId)
+        finally:
+            self.k.DeleteProcThreadAttributeList(startup.attributes)
 
     def identity(self, handle):
         c, w = self.ctypes, self.w
@@ -178,6 +289,25 @@ class WindowsProcessApi:
             raise self._error()
 
 
+class WindowsChild:
+    def __init__(self, api, handle, pid):
+        self.api, self._handle, self.pid = api, handle, pid
+        self.returncode = None
+
+    def poll(self):
+        if self.returncode is None and self.api.wait_exit(self._handle, 0):
+            code = self.api.w.DWORD()
+            if not self.api.k.GetExitCodeProcess(self._handle, self.api.ctypes.byref(code)):
+                raise self.api._error()
+            self.returncode = int(code.value)
+        return self.returncode
+
+    def close(self):
+        if self._handle is not None:
+            self.api.close(self._handle)
+            self._handle = None
+
+
 def validate_process_identity(info, observed, expected_exe):
     """Pure identity check, shared by existing-target close and owned-PID startup."""
     if type(info.get("pid")) is not int or info["pid"] <= 0 or info["pid"] != observed.get("pid"):
@@ -199,12 +329,15 @@ class IdeProcess:
     must close gracefully; a save dialog/timeout prevents launching a replacement.
     """
     def __init__(self, exe=IDE_EXE, root=IDE_ROOT, *, instance=None, url=None,
-                 instance_dir=None, api=None, popen_factory=None):
+                 instance_dir=None, api=None, popen_factory=None, background=True):
         self.exe, self.root = os.path.abspath(exe), os.path.abspath(root)
         self.options = instances.selection_options(project="", instance=instance, url=url,
                                                    instance_dir=instance_dir)
         self._api = api
         self._popen_factory = popen_factory
+        self.background = background
+        self._desktop = None
+        self._desktop_name = None
         self.target = None
         self.popen = None
         self._owned_handle = None
@@ -226,17 +359,24 @@ class IdeProcess:
         if type(hwnd) is not int or hwnd <= 0 or self.api.window_pid(hwnd) != info["pid"]:
             raise instances.IdentityError("main window is missing or belongs to a different PID")
 
+    def _on_target_desktop(self, info, operation):
+        if self._desktop is not None and self.popen is not None and info["pid"] == self.popen.pid:
+            return self.api.on_desktop(self._desktop, operation)
+        return operation()
+
     def close_target(self, target, timeout=30):
         info = target.health(timeout=2)
         if not target.instance_id:
             raise instances.IdentityError("legacy URL has no process identity; refusing to restart it")
         handle = self.api.open(info["pid"])
         try:
-            self._verify_window(info, handle)
-            # Recheck current project immediately before a potentially destructive close.
-            info = target.health(timeout=2)
-            self._verify_window(info, handle)
-            self.api.post_close(info["hwnd"])
+            def request_close():
+                self._verify_window(info, handle)
+                current = target.health(timeout=2)
+                self._verify_window(current, handle)
+                self.api.post_close(current["hwnd"])
+
+            self._on_target_desktop(info, request_close)
             if not self.api.wait_exit(handle, timeout):
                 raise RuntimeError("IDE PID %d 未关闭（可能有未保存编辑/保存对话框）；未强制终止，请手动处理" % info["pid"])
         finally:
@@ -250,26 +390,26 @@ class IdeProcess:
             raise instances.IdentityError("owned IDE process handle has exited")
 
     def start(self, project):
-        if self.popen is not None or self._owned_handle is not None:
+        if self.popen is not None or self._owned_handle is not None or self._desktop is not None:
             raise RuntimeError("previous owned IDE has not been safely cleaned up")
         if os.name != "nt" and self._popen_factory is None:
             raise RuntimeError("IDE process management requires Windows")
         env = dict(os.environ, XC_MCP_PORT="0", XC_MCP_INSTANCE_DIR=self.options["instance_dir"])
         for name in ("XC_MCP_URL", "XC_MCP_INSTANCE", "XC_MCP_PROJECT"):
             env.pop(name, None)
-        kwargs = {"cwd": self.root, "stdout": subprocess.DEVNULL,
-                  "stderr": subprocess.DEVNULL, "env": env}
-        if os.name == "nt":
-            si = subprocess.STARTUPINFO()
-            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            si.wShowWindow = 0
-            kwargs["startupinfo"] = si
-        self.popen = (self._popen_factory or subprocess.Popen)([self.exe, project], **kwargs)
+        if self.background:
+            self._desktop_name = "xcbuild-" + uuid.uuid4().hex
+            self._desktop = self.api.create_desktop(self._desktop_name)
+        try:
+            self.popen = (self._popen_factory or self.api.spawn)(
+                [self.exe, project], cwd=self.root, env=env, desktop=self._desktop_name)
+        except BaseException:
+            self._release_desktop()
+            raise
         self.project = instances.normalize_project(project)
         self._check_child()
         self._owned_handle = self.api.open(self.popen.pid)
         observed = self.api.identity(self._owned_handle)
-        # Popen's original Windows handle pins the exact process it created.
         original = getattr(self.popen, "_handle", self._owned_handle)
         validate_process_identity(observed, self.api.identity(original), self.exe)
         if observed["pid"] != self.popen.pid:
@@ -325,7 +465,8 @@ class IdeProcess:
                 self.target.health(timeout=probe_timeout, deadline=deadline)
             self._check_child()
             if self.target is not None and self.target.info["hwnd"]:
-                self._verify_window(self.target.info, self._owned_handle)
+                self._on_target_desktop(self.target.info,
+                                        lambda: self._verify_window(self.target.info, self._owned_handle))
                 break
             time.sleep(0.25)
         else:
@@ -338,17 +479,27 @@ class IdeProcess:
         client.bind(self.target)  # intentional replacement by the exact new child only
         return boot
 
+    def _release_desktop(self):
+        if self._desktop is not None:
+            self.api.close_desktop(self._desktop)
+        self._desktop = None
+        self._desktop_name = None
+
     def detach(self):
         """Release handles without closing an IDE intentionally retained by `run`."""
         if self._owned_handle is not None:
             self.api.close(self._owned_handle)
         self._owned_handle = None
         self._owned_identity = None
+        if self.popen is not None and hasattr(self.popen, "close"):
+            self.popen.close()
         self.popen = None
+        self._release_desktop()
 
     def cleanup(self):
         """Gracefully close only our own child; never another discovered process."""
         if self.popen is None:
+            self._release_desktop()
             return
         if self.popen.poll() is not None:
             self.detach()
@@ -605,7 +756,7 @@ def cmd_run(args):
         return 2
     if not os.path.isfile(project):
         raise RuntimeError("找不到工程文件: %s" % project)
-    proc = IdeProcess(**_process_options(args))
+    proc = IdeProcess(background=False, **_process_options(args))
     log("xcbuild: 编译并调试运行 %s" % os.path.basename(project))
     try:
         res, text = _run_once(project, proc)

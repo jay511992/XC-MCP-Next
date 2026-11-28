@@ -607,6 +607,8 @@ class ProcessTests(LocalFixture):
         self.api.running.return_value = True
         self.api.window_pid.return_value = self.info["pid"]
         self.api.wait_exit.return_value = True
+        self.api.create_desktop.return_value = 81001
+        self.api.on_desktop.side_effect = lambda handle, operation: operation()
         self.child = SimpleNamespace(pid=self.info["pid"], _handle=self.info["pid"], poll=mock.Mock(return_value=None))
         self.factory = mock.Mock(return_value=self.child)
         self.proc = xcbuild.IdeProcess(str(self.exe), str(self.exe.parent), api=self.api,
@@ -666,6 +668,8 @@ class ProcessTests(LocalFixture):
         self.assertEqual(kwargs["env"]["XC_MCP_PORT"], "0")
         self.assertEqual(kwargs["env"]["XC_MCP_INSTANCE_DIR"], str(self.registry))
         self.assertNotIn("XC_MCP_URL", kwargs["env"])
+        self.assertTrue(kwargs["desktop"].startswith("xcbuild-"))
+        self.api.create_desktop.assert_called_once_with(kwargs["desktop"])
         self.assertEqual(discover.call_args.kwargs["pid"], self.child.pid)
         self.assertEqual(discover.call_args.kwargs["project"], instances.normalize_project(self.project))
         client.bind.assert_called_once_with(self.target)
@@ -673,6 +677,79 @@ class ProcessTests(LocalFixture):
         self.proc.cleanup()
         self.api.post_close.assert_called_once_with(self.info["hwnd"])
         self.assertIsNone(self.proc.popen)
+        self.api.close_desktop.assert_called_once_with(81001)
+        self.assertIsNone(self.proc._desktop)
+        self.assertEqual(self.api.on_desktop.call_count, 2)
+
+    def test_desktop_creation_failure_never_launches_on_the_input_desktop(self):
+        self.api.create_desktop.side_effect = OSError("desktop unavailable")
+        with self.assertRaisesRegex(OSError, "desktop unavailable"):
+            self.proc.start(self.project)
+        self.factory.assert_not_called()
+        self.api.close_desktop.assert_not_called()
+
+    def test_launch_failure_releases_private_desktop(self):
+        self.factory.side_effect = OSError("cannot launch")
+        with self.assertRaisesRegex(OSError, "cannot launch"):
+            self.proc.start(self.project)
+        self.api.close_desktop.assert_called_once_with(81001)
+        self.assertIsNone(self.proc._desktop)
+        self.proc.cleanup()
+        self.api.close_desktop.assert_called_once()
+
+    def test_private_desktop_selection_failure_does_not_close_or_fall_back(self):
+        self.proc.start(self.project)
+        self.proc.target = self.target
+        self.api.on_desktop.side_effect = OSError("cannot select desktop")
+        with self.assertRaisesRegex(RuntimeError, "cannot select desktop"):
+            self.proc.cleanup()
+        self.api.post_close.assert_not_called()
+        self.api.close_desktop.assert_not_called()
+        self.assertIs(self.proc.popen, self.child)
+
+    def test_private_close_timeout_keeps_child_and_desktop_for_retry(self):
+        self.proc.start(self.project)
+        self.proc.target = self.target
+        self.api.wait_exit.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "未强制终止"):
+            self.proc.cleanup()
+        self.api.close_desktop.assert_not_called()
+        self.assertIs(self.proc.popen, self.child)
+        self.api.wait_exit.return_value = True
+        self.proc.cleanup()
+        self.api.close_desktop.assert_called_once_with(81001)
+
+    def test_repeated_builds_release_desktop_before_starting_next_child(self):
+        with mock.patch.object(instances, "resolve", side_effect=instances.NoMatchError("none")), \
+                mock.patch.object(instances, "discover", return_value=[self.target]), \
+                mock.patch.object(xcbuild.time, "sleep"):
+            self.proc.restart(self.project, mock.Mock(), settle=0)
+            self.proc.restart(self.project, mock.Mock(), settle=0)
+        desktops = [call.kwargs["desktop"] for call in self.factory.call_args_list]
+        self.assertEqual(len(set(desktops)), 2)
+        self.api.close_desktop.assert_called_once_with(81001)
+        self.proc.cleanup()
+        self.assertEqual(self.api.close_desktop.call_count, 2)
+
+    def test_interactive_run_retains_accessible_ide(self):
+        args = argparse.Namespace(project=self.project, instance=None, url=None, instance_dir=None, json=True)
+        proc = mock.Mock()
+        result = {"ok": True, "instanceId": "run-id", "pid": 21001, "url": self.info["url"]}
+        with mock.patch.object(xcbuild, "IdeProcess", return_value=proc) as constructor, \
+                mock.patch.object(xcbuild, "_run_once", return_value=(result, "")), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(xcbuild.cmd_run(args), 0)
+        self.assertIs(constructor.call_args.kwargs["background"], False)
+        proc.detach.assert_called_once()
+        proc.cleanup.assert_not_called()
+
+    def test_foreground_start_does_not_allocate_private_desktop(self):
+        self.proc.background = False
+        self.proc.start(self.project)
+        self.assertIsNone(self.factory.call_args.kwargs["desktop"])
+        self.api.create_desktop.assert_not_called()
+        self.proc.detach()
+        self.api.close_desktop.assert_not_called()
 
     def test_explicit_unmatched_id_and_ambiguity_do_not_launch(self):
         explicit = xcbuild.IdeProcess(str(self.exe), str(self.exe.parent), instance="missing-id",

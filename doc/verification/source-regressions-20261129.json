@@ -1,0 +1,41 @@
+{
+  "date": "2026-11-29",
+  "platform": "Windows x64",
+  "release_published": false,
+  "dll": {
+    "bytes": 1480704,
+    "sha256": "69d53304cd94dd866619d5f4eefc5023d3a85a296de2263ae133f003b30e8307",
+    "native_audit": "passed"
+  },
+  "functional": {
+    "status": "passed",
+    "completed_at": "2026-11-29T00:40:56.323674+08:00",
+    "tests_run": 18,
+    "calls": 190,
+    "tools_discovered": 92,
+    "tools_passed": 92,
+    "errors": 0,
+    "failures": 0,
+    "skipped": 0
+  },
+  "xcbuild_background": {
+    "passed": 4,
+    "all_reports_match_dll_sha256": true,
+    "sample_interval_ms": 50,
+    "sample_count": 1298,
+    "foreground_violations": 0,
+    "input_window_violations": 0,
+    "observer_errors": 0
+  },
+  "offline_and_native_host": {
+    "passed": 95,
+    "skipped": 3,
+    "suites": {
+      "test_instances.py": {"passed": 57, "skipped": 0},
+      "test_bridge_regressions.py": {"passed": 12, "skipped": 0},
+      "test_workspace_cli_mcp.py": {"passed": 7, "skipped": 3},
+      "test_native_workspace_regressions.py": {"passed": 10, "skipped": 0},
+      "test_native_process_regressions.py": {"passed": 9, "skipped": 0}
+    }
+  }
+}

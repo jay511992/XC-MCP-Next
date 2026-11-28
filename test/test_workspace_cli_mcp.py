@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import zipfile
 
 from mcp import ClientSession, StdioServerParameters
@@ -109,7 +110,10 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("工作区探针", (await self.call(client, "editor_read", path=self.source.name))["content"])
             outside = self.root / "outside.xc"
             outside.write_text("untouched", encoding="utf-8")
-            refused = await client.call_tool("xcide_editor_read", {"path": str(outside)})
+            fixture_ide = self.root / "offline-ide"
+            fixture_ide.mkdir()
+            (fixture_ide / "炫彩IDE.exe").touch()
+            refused = await client.call_tool("xcide_editor_read", {"path": str(outside), "workspace_ide": str(fixture_ide)})
             self.assertTrue(refused.isError)
             self.assertFalse(json.loads(refused.content[0].text)["ok"])
             self.assertIsNone((await self.call(neighbour, "session_status"))["project"])
@@ -134,6 +138,74 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
             node = await self.call(client, "interface_node", **source, member=member, identifier=nodes["items"][0]["id"])
             self.assertEqual(node["item"]["attributes"]["name"], "确定")
             self.assertEqual(nodes["source"]["sha256"], node["source"]["sha256"])
+
+    async def test_project_override_never_retargets_next_relative_write(self):
+        other = self.root / "B" / "Other.xcproj"
+        other.parent.mkdir()
+        shutil.copyfile(self.project, other)
+        other_source = other.parent / self.source.name
+        other_source.write_text("keep B", encoding="utf-8")
+        async with self.client() as client:
+            async def status(**arguments):
+                return await self.call(client, "session_status", **arguments)
+
+            self.assertEqual((await status(workspace_project=str(other)))["project"], str(other))
+            self.assertIsNone((await status())["project"])
+            await self.call(client, "project_open", project_file=str(self.project))
+            original = await status()
+            self.assertEqual((await status(workspace_project=str(other)))["project"], str(other))
+            self.assertEqual(await status(), original)
+            replacement = self.root / "replacement.txt"
+            replacement.write_text("changed A", encoding="utf-8")
+            await self.call(client, "editor_write", path=self.source.name, input_file=str(replacement))
+            self.assertIn("changed A", self.source.read_text(encoding="utf-8-sig"))
+            self.assertEqual(other_source.read_text(encoding="utf-8"), "keep B")
+            failed = await client.call_tool("xcide_project_open", {"project_file": str(self.root / "missing.xcproj")})
+            self.assertTrue(failed.isError)
+            await self.call(client, "project_open", project_file=str(other), dry_run=True)
+            self.assertEqual(await status(), original)
+            await self.call(client, "project_open", workspace_project=str(other), project_file=str(other))
+            self.assertEqual((await status())["history_count"], original["history_count"] + 1)
+            self.assertEqual((await self.call(client, "session_undo", workspace_project=str(other)))["project"],
+                             str(self.project))
+            await self.call(client, "session_redo", dry_run=True)
+            self.assertEqual((await status())["project"], str(self.project))
+            self.assertEqual((await self.call(client, "session_redo"))["project"], str(other))
+
+    async def test_worker_implicit_build_selection_and_explicit_new_copy(self):
+        import anyio
+        backend = adapter.load_backend()
+        from cli_anything.xcide.core.session import Session
+
+        tools = {tool.spec.name: tool for tool in map(adapter.WorkspaceTool, adapter.leaves(backend.cli))}
+        original = self.root / "connection.json"
+        connection = Session(original)
+        connection.select(project=self.project)
+        connection.save()
+        initial = original.read_bytes()
+        before = self.project
+        for name in ("xcide_build", "xcide_project_new", "xcide_example_copy"):
+            target = self.root / (name + ".xcproj")
+
+            async def worker(*args, input, **kwargs):
+                argv = json.loads(input)
+                staged = Session(argv[argv.index("--session-file") + 1])
+                self.assertNotEqual(staged.path, original)
+                self.assertEqual(staged.project, str(before))
+                staged.select(project=target, action="build.target" if name == "xcide_build" else name)
+                staged.save()
+                return subprocess.CompletedProcess([], 0, json.dumps({"ok": True, "project_file": str(target)}).encode(), b"")
+
+            with self.subTest(name=name), mock.patch.object(anyio, "run_process", worker):
+                _, failed = await adapter.workspace_call(tools[name], {}, original, [], {})
+                self.assertFalse(failed)
+                if name == "xcide_build":
+                    self.assertEqual(original.read_bytes(), initial)
+                else:
+                    connection = Session(original)
+                    self.assertEqual(connection.project, str(target))
+                    self.assertEqual(connection.undo()["project"], str(before))
+                    before = target
 
     @unittest.skipUnless(os.environ.get("XCIDE_WORKSPACE_LIVE") == "1", "opt-in: real Windows IDE/compiler/UI test")
     async def test_live_plugin_binding(self):

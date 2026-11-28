@@ -2,7 +2,7 @@
 
 `xc_get_dialogs` 是只读 MCP 工具，用于获取**当前连接的炫彩 IDE 进程**中仍可见的提示／错误消息框原文。它与 `xc_get_output` 独立：前者读弹窗，后者读底部调试输出面板。
 
-当前工具清单共 **30 个**；原 29 个工具的名称和输入 schema 不变。新增工具通过原有 HTTP 和 stdio 桥接访问，不新增端口或全局客户端配置。
+`xc_get_dialogs` 是 1.4.0 原生 DLL 中 **30 个实时 IDE 工具**之一；加上 62 个工作区工具，总数为 92。弹窗读取使用同一 HTTP 端点或 stdio 桥，不另设端口。
 
 ## 调用
 
@@ -126,7 +126,7 @@ python -I -B test\test_native_transport.py
 
 测试临时目录、DLL 副本、日志和实例登记仅放在 `PI_SCRATCH_DIR` 或项目 `Temp/tests`。不直接运行含业务路径或全局终止 IDE 的历史测试。
 
-## 本轮验收记录
+## 历史验收记录
 
 2026-11-27 补测：13/13 通过，证据位于 `Temp/tests/dialogs-acceptance-eeju44ex/`。宿主在已创建的私有桌面运行，逐一核验桌面名称；新增辅助线程窗口过滤与真实跨线程提示框诊断。下面保留原 12 项验收记录。
 
@@ -137,4 +137,4 @@ python -I -B test\test_native_transport.py
 - `python -I -B test\test_opt2.py --offline`：**4/4 通过**；`python -I -B test\test_instances.py`：**47/47 通过**；`python -I -B test\test_native_transport.py`：**15/15 通过**。
 - 剔除新增工具后，原 29 个工具 `{名称: inputSchema}` 的规范化 JSON SHA-256 为 `e0f0ef7e6ff672d2a31702bf7e9096458d856062528b2052ade985e03132ad8e`，与变更前一致。`xc_status.toolCount=30`，且在 `tools/list` 前先查询也成立。
 
-构建产物是 `out\plug_xcmcp.dll`。**本功能开发／验收不会覆盖已部署插件或重启现有 IDE**；现有旧插件可能仍列出 29 个工具。需要上线时由使用者按项目部署说明更新目标插件并自行安排重启。
+上述专项当时的构建产物是 `out\plug_xcmcp.dll`，未覆盖已部署插件或重启现有 IDE。当前构建输出与部署步骤见 [单 DLL 说明](SINGLE_DLL.md)。

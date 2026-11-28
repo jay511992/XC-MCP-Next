@@ -52,6 +52,7 @@ IDE_EXE = os.path.join(IDE_ROOT, "炫彩IDE.exe")
 HEALTH_TIMEOUT = 90
 SETTLE = 9.0
 BUILD_TIMEOUT = 180
+OUTPUT_LIMIT = 1024 * 1024
 
 
 def log(msg):
@@ -80,19 +81,27 @@ class IdeClient(object):
     def _post(self, payload, timeout):
         return self.target.post(payload, timeout=timeout)
 
-    def call(self, name, args=None, timeout=BUILD_TIMEOUT):
+    def request(self, method, params, timeout):
         self._id += 1
-        payload = {
-            "jsonrpc": "2.0", "id": self._id, "method": "tools/call",
-            "params": {"name": name, "arguments": args or {}},
-        }
-        raw = self._post(payload, timeout)
+        payload = {"jsonrpc": "2.0", "id": self._id, "method": method, "params": params}
+        reply = json.loads(self._post(payload, timeout))
+        if (not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0" or reply.get("id") != self._id
+                or not isinstance(reply.get("result"), dict) or "error" in reply):
+            raise ValueError(f"无效的 {method} 响应：{str(reply)[:400]}")
+        return reply["result"]
+
+    def call(self, name, args=None, timeout=BUILD_TIMEOUT):
         try:
-            env = json.loads(raw)
-            txt = env["result"]["content"][0]["text"]
-            return json.loads(txt)
-        except Exception:
-            return {"_raw": raw[:400]}
+            result = self.request("tools/call", {"name": name, "arguments": args or {}}, timeout)
+            text = result["content"][0]["text"]
+            if result.get("isError"):
+                return {"ok": False, "error": str(text)[:400]}
+            value = json.loads(text)
+            if not isinstance(value, dict):
+                raise ValueError("工具未返回 JSON 对象")
+            return value
+        except (ValueError, TypeError, KeyError, IndexError) as exc:
+            return {"ok": False, "error": f"{name}: {exc}"}
 
     def health(self, timeout=2):
         try:
@@ -101,9 +110,16 @@ class IdeClient(object):
         except Exception:
             return False
 
-    def output(self, tail=200):
-        d = self.call("xc_get_output", {"tailLines": tail}, timeout=30)
-        return d.get("text", "")
+    def output(self, tail=0, timeout=30):
+        result = self.call("xc_get_output", {"tailLines": tail, "maxChars": OUTPUT_LIMIT + 1}, timeout=timeout)
+        if result.get("ok") is not True or not isinstance(result.get("text"), str):
+            raise ValueError(f"无法读取本次编译输出：{result.get('error', '缺少 text')}")
+        text = result["text"]
+        if not text and result.get("length"):
+            raise ValueError("输出窗格长度非零但读取为空，无法核实本次编译输出")
+        if len(text.encode("utf-8")) > OUTPUT_LIMIT:
+            raise ValueError("输出超过采样上限，无法完整核实本次编译结果")
+        return text
 
 
 class WindowsProcessApi:
@@ -531,10 +547,10 @@ RE_FAIL = re.compile(r"🐞\*编译失败,\s*错误码:\s*(-?\d+)")
 RE_TOTAL = re.compile(r"错误列表:\s*共有\((\d+)\)个错误")
 RE_ZERO = re.compile(r"错误列表:\s*错误\(0\)")
 RE_SKIP = re.compile(r"跳过编译")
-RE_OK = re.compile(r"编译完成,\s*耗时")
+RE_OK = re.compile(r"(编译完成,[^\S\r\n]*耗时)[^\r\n]*")
 
 
-def parse_output(text):
+def parse_output(text, previous_completions=()):
     """把 IDE 输出解析成结构化结果。"""
     lines = text.splitlines()
     errors = []
@@ -586,17 +602,17 @@ def parse_output(text):
     if m:
         fail_code = int(m.group(1))
 
-    total = 0
-    m = RE_TOTAL.search(text)
-    if m:
-        total = int(m.group(1))
+    total = max((int(match.group(1)) for match in RE_TOTAL.finditer(text)), default=0)
 
     skipped = bool(RE_SKIP.search(text))
-    compiled = bool(RE_OK.search(text))
+    completion = next((match for match in RE_OK.finditer(text)
+                       if match.group().rstrip() not in previous_completions), None)
+    compiled = completion is not None
+    summary = compiled and (RE_ZERO.search(text, completion.end(1)) or RE_TOTAL.search(text, completion.end(1)))
 
     err_cnt = sum(1 for e in errors
                   if e["kind"] != "cpp" or e.get("severity") == "error")
-    ok = compiled and (not skipped) and fail_code is None and err_cnt == 0 and total == 0
+    ok = bool(summary) and (not skipped) and fail_code is None and err_cnt == 0 and total == 0
 
     return {
         "ok": ok,
@@ -669,6 +685,47 @@ def _cleanup_after_error(proc):
         log("清理失败: %s" % exc)
 
 
+def _compile_result(client, tool, arguments, timeout):
+    baseline = client.output()
+    baseline_completions = frozenset(match.group().rstrip() for match in RE_OK.finditer(baseline))
+    previous = None
+    dispatch = client.call(tool, arguments, timeout=60)
+    fresh = ""
+    result = parse_output(fresh)
+    if dispatch.get("ok") is not True:
+        result["error"] = f"{tool} 未确认投递：{dispatch.get('error', dispatch)}"
+        return result, fresh
+    deadline = time.monotonic() + timeout
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            current = client.output(timeout=min(30, remaining))
+        except TimeoutError:
+            time.sleep(min(1.0, max(0, deadline - time.monotonic())))
+            continue
+        except ValueError as exc:
+            result.update(ok=False, error=str(exc))
+            return result, fresh
+        if previous is not None and not current.startswith(previous):
+            result.update(ok=False, error="投递后输出窗格被替换，无法核实连续的编译结果；请先回读。")
+            return result, fresh
+        if current.startswith(baseline):
+            fresh = current[len(baseline):]
+            result = parse_output(fresh)
+        elif not baseline.startswith(current):
+            fresh = current
+            result = parse_output(fresh, previous_completions=baseline_completions)
+        if fresh:
+            previous = current
+        if time.monotonic() >= deadline:
+            break
+        if (result["ok"] or result["skipped"] or result["failCode"] is not None or result["reportedTotal"] > 0
+                or result["errorCount"] and (RE_ZERO.search(fresh) or RE_TOTAL.search(fresh))):
+            return result, fresh
+        time.sleep(min(1.0, max(0, deadline - time.monotonic())))
+    result.update(ok=False, timedOut=True, error="等待本次编译的完整结果超时；请检查输出，不要盲目重试。")
+    return result, fresh
+
+
 def _build_once(project, proc, verbose, timeout):
     client = IdeClient()
 
@@ -684,21 +741,9 @@ def _build_once(project, proc, verbose, timeout):
     if verbose:
         log("  工程: %s" % proj.get("name"))
 
-    before = client.output(tail=200)
     tb = time.time()
-    client.call("xc_build", timeout=60)
-
-    text = before
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        time.sleep(1.0)
-        text = client.output(tail=200)
-        if text != before and (RE_TOTAL.search(text) or RE_ZERO.search(text)
-                               or RE_FAIL.search(text) or RE_SKIP.search(text)):
-            break
-
+    res, text = _compile_result(client, "xc_build", {}, timeout)
     build_s = time.time() - tb
-    res = parse_output(text)
     res["project"] = proj.get("name") or ""
     res["projectFile"] = project
     res["bootSeconds"] = round(boot, 1)
@@ -742,7 +787,7 @@ def cmd_build(args):
             print("编译成功  耗时 %.1fs (启动 %.1fs / 编译 %.1fs)"
                   % (res["totalSeconds"], res["bootSeconds"], res["buildSeconds"]))
         else:
-            print("编译失败  错误 %d 个  耗时 %.1fs"
+            print(res.get("error") or "编译失败  错误 %d 个  耗时 %.1fs"
                   % (res["errorCount"], res["totalSeconds"]))
             for l in fmt_errors(res):
                 print("  " + l)
@@ -779,7 +824,7 @@ def cmd_run(args):
             for l in [x for x in text.splitlines() if "开始调试" in x][:2]:
                 print("  " + l.strip())
         else:
-            print("失败  错误 %d 个" % res["errorCount"])
+            print(res.get("error") or "失败  错误 %d 个" % res["errorCount"])
             for l in fmt_errors(res):
                 print("  " + l)
     return 0 if res["ok"] else 1
@@ -789,18 +834,7 @@ def _run_once(project, proc):
     client = IdeClient()
     t0 = time.time()
     boot = proc.restart(project, client)
-    before = client.output(tail=200)
-    client.call("xc_menu_cmd", {"command": "compile_all"}, timeout=60)
-    text = before
-    deadline = time.time() + BUILD_TIMEOUT
-    while time.time() < deadline:
-        time.sleep(1.0)
-        text = client.output(tail=200)
-        if text != before and (RE_TOTAL.search(text) or RE_ZERO.search(text)
-                               or RE_FAIL.search(text) or "开始调试" in text):
-            if RE_TOTAL.search(text) or RE_ZERO.search(text) or RE_FAIL.search(text):
-                break
-    res = parse_output(text)
+    res, text = _compile_result(client, "xc_menu_cmd", {"command": "compile_all"}, BUILD_TIMEOUT)
     res["bootSeconds"] = round(boot, 1)
     res["totalSeconds"] = round(time.time() - t0, 1)
     res.update({key: client.target.info[key] for key in ("instanceId", "pid", "url")})
@@ -905,8 +939,12 @@ def cmd_doctor(args):
         client = IdeClient(target=target)
         st = client.call("xc_status", timeout=20)  # read-only; never start/close an IDE
         chk("插件握手", st.get("ok") is True, "ver=%s" % st.get("ver", st.get("_raw", "")[:40]))
-        cnt = st.get("toolCount")
-        chk("工具数", cnt == 29, str(cnt))
+        listed = client.request("tools/list", {}, 20).get("tools")
+        required = {"xc_status", "xc_get_project", "xc_build", "xc_get_output", "xc_menu_cmd"}
+        if not isinstance(listed, list):
+            raise ValueError("tools/list 未返回工具列表")
+        missing = required - {tool.get("name") for tool in listed if isinstance(tool, dict)}
+        chk("编译所需工具", not missing, "缺少：" + ", ".join(sorted(missing)) if missing else f"{len(listed)} 个工具")
     except Exception as exc:
         chk("实例选择/插件服务", False, str(exc))
 

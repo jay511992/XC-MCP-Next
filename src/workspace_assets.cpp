@@ -172,9 +172,10 @@ struct Entry {
     J problems = array();
 };
 struct Zip {
+    static constexpr size_t maxBytes = 64 * 1024 * 1024;
     std::string data;
     std::vector<Entry> entries;
-    explicit Zip(const fs::path &p) : data(read(p, 64 * 1024 * 1024)) {
+    explicit Zip(const fs::path &p) : data(read(p, maxBytes)) {
         require(data.size() >= 22, "Invalid ZIP footer");
         size_t eocd = data.size() - 22, first = data.size() > 65557 ? data.size() - 65557 : 0;
         while (u32(data, eocd) != 0x06054b50 || eocd + 22 + u16(data, eocd + 20) != data.size()) {
@@ -271,7 +272,9 @@ struct Zip {
                 entry = &e;
             }
         require(entry, "ZIP member not found");
-        auto &e = *entry;
+        return member(*entry);
+    }
+    std::string member(const Entry &e) const {
         require(!e.directory && e.problems.items().empty(),
                 "ZIP member is not readable: " + e.problems.dump());
         size_t pos = e.offset;
@@ -325,23 +328,102 @@ J nodes(const Xml &root) {
     walk(root, "0", "", 0);
     return items;
 }
-Xml layout(const std::string &bytes) {
-    auto f = xml(bytes, true);
+const std::set<std::string> layoutTags = {"windowUI", "layoutPanel", "xc_template_list", "xc_template_listBox",
+                                          "xc_template_listView", "xc_template_tree", "xc_template_object"};
+Xml layoutRoot(const Xml &fragment) {
     Xml root;
-    const std::set<std::string> tags = {"windowUI",
-                                        "layoutPanel",
-                                        "xc_template_list",
-                                        "xc_template_listBox",
-                                        "xc_template_listView",
-                                        "xc_template_tree",
-                                        "xc_template_object"};
-    for (auto &n : f.children)
+    for (auto &n : fragment.children)
         if (n.tag != "head") {
-            require(root.tag.empty() && tags.count(n.tag), "Expected one native layout root");
+            require(root.tag.empty() && layoutTags.count(n.tag), "Expected one native layout root");
             root = n;
         }
     require(!root.tag.empty(), "No native layout root");
     return root;
+}
+Xml layout(const std::string &bytes) {
+    return layoutRoot(xml(bytes, true));
+}
+Xml discoverLayout(const fs::path &relative, const std::string &bytes) {
+    if (lower(pathText(relative.filename())) == "main.xml")
+        return layout(bytes);
+    for (auto &part : relative.parent_path())
+        if (part == L"布局文件")
+            return layout(bytes);
+    std::string text;
+    try {
+        text = decode(bytes).text;
+    } catch (const std::runtime_error &) {
+        return {};
+    }
+    if (text.find("<head") == std::string::npos && text.find("<windowUI") == std::string::npos &&
+        text.find("<layoutPanel") == std::string::npos && text.find("<xc_template_") == std::string::npos)
+        return {};
+    auto fragment = xml(text, true);
+    for (auto &node : fragment.children)
+        if (node.tag == "head" || layoutTags.count(node.tag))
+            return layoutRoot(fragment);
+    return {};
+}
+void collectResources(const Xml &node, std::set<std::string> &resources) {
+    if (!node.attr("name").empty())
+        resources.insert(node.attr("name"));
+    for (auto &child : node.children)
+        collectResources(child, resources);
+}
+J inspectUiZip(const fs::path &file, std::set<std::string> &resources, J &diagnostics) {
+    J item = object(), layoutMembers = array(), resourceMembers = array();
+    item.set("path", pathText(file));
+    item.set("entryCount", 0);
+    std::string member;
+    bool budgetExceeded = false;
+    try {
+        Zip zip(file);
+        item.set("entryCount", (int)zip.entries.size());
+        size_t total = 0;
+        for (auto &entry : zip.entries) {
+            member = entry.name;
+            require(entry.problems.items().empty(), "Unreadable ZIP entry: " + entry.problems.dump());
+            if (entry.size > Zip::maxBytes - total) {
+                budgetExceeded = true;
+                throw std::runtime_error("UI ZIP not verified: total uncompressed size exceeds the 64 MiB verification budget");
+            }
+            total += entry.size;
+        }
+        for (auto &entry : zip.entries) {
+            member = entry.name;
+            if (entry.directory)
+                continue;
+            auto bytes = zip.member(entry);
+            auto relative = path(member);
+            if (lower(pathText(relative.extension())) == ".xml") {
+                if (!discoverLayout(relative, bytes).tag.empty())
+                    layoutMembers.push(J(member));
+            } else if (lower(pathText(relative.filename())) == "resource.res") {
+                auto root = xml(bytes);
+                require(root.tag == "resources", "Expected resources root");
+                collectResources(root, resources);
+                resourceMembers.push(J(member));
+            }
+        }
+        item.set("valid", true);
+    } catch (const std::exception &error) {
+        item.set("valid", false);
+        J diagnostic = object();
+        diagnostic.set("severity", std::string("error"));
+        diagnostic.set("code", std::string(budgetExceeded ? "ui-zip-budget" : "ui-zip"));
+        diagnostic.set("file", pathText(file));
+        if (!member.empty())
+            diagnostic.set("member", member);
+        diagnostic.set("message", std::string(error.what()));
+        if (budgetExceeded)
+            diagnostic.set("integrity_failure", false);
+        diagnostics.push(diagnostic);
+    }
+    item.set("layoutCount", (int)layoutMembers.items().size());
+    item.set("resourceCount", (int)resourceMembers.items().size());
+    item.set("layoutMembers", std::move(layoutMembers));
+    item.set("resourceMembers", std::move(resourceMembers));
+    return item;
 }
 } // namespace
 J assetTool(const std::string &op, Context &c) {
@@ -382,21 +464,20 @@ J assetTool(const std::string &op, Context &c) {
     }
     if (op == "interface_list" || op == "interface_check") {
         auto project = c.requireProject();
-        J layouts = array(), diagnostics = array();
+        J layouts = array(), archives = array(), diagnostics = array();
+        int validArchives = 0;
         std::set<std::string> resources;
         auto inventory = files(project.parent_path(), true, flag(a, "include_generated"));
         for (auto &p : inventory)
-            if (lower(pathText(p.extension())) == ".res")
+            if (lower(pathText(p.filename())) == "ui_zip.zip") {
+                auto archive = inspectUiZip(p, resources, diagnostics);
+                validArchives += flag(archive, "valid");
+                archives.push(archive);
+            } else if (lower(pathText(p.extension())) == ".res")
                 try {
                     auto root = xml(read(p, 4 * 1024 * 1024));
-                    std::function<void(const Xml &)> collect = [&](const Xml &n) {
-                        if (!n.attr("name").empty())
-                            resources.insert(n.attr("name"));
-                        for (auto &ch : n.children)
-                            collect(ch);
-                    };
                     if (root.tag == "resources")
-                        collect(root);
+                        collectResources(root, resources);
                 } catch (const std::exception &e) {
                     J d = object();
                     d.set("severity", std::string("error"));
@@ -407,12 +488,9 @@ J assetTool(const std::string &op, Context &c) {
         for (auto &p : inventory)
             if (lower(pathText(p.extension())) == ".xml")
                 try {
-                    auto bytes = read(p, 4 * 1024 * 1024);
-                    if (bytes.find("windowUI") == std::string::npos &&
-                        bytes.find("layoutPanel") == std::string::npos &&
-                        bytes.find("xc_template_") == std::string::npos)
+                    auto root = discoverLayout(p.lexically_relative(project.parent_path()), read(p, 4 * 1024 * 1024));
+                    if (root.tag.empty())
                         continue;
-                    auto root = layout(bytes);
                     auto entries = nodes(root);
                     J item = object();
                     item.set("path", pathText(p));
@@ -453,6 +531,9 @@ J assetTool(const std::string &op, Context &c) {
         r.set("ok", errors == 0);
         r.set("layouts", layouts);
         r.set("layoutCount", (int)layouts.items().size());
+        r.set("uiZipCount", (int)archives.items().size());
+        r.set("validUiZipCount", validArchives);
+        r.set("uiArchives", std::move(archives));
         r.set("diagnostics", diagnostics);
         r.set("errorCount", errors);
         return r;

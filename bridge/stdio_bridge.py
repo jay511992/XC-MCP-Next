@@ -26,6 +26,9 @@ import instances
 BASE = os.environ.get("XC_MCP_URL", "")  # compatibility: no implicit 18766 routing
 _selection = {}
 _target = None
+_TOOL_TIMEOUTS = {"xcide_build": (240, 1200, 300), "xcide_runtime_run": (30, 1200, 60),
+                  "xcide_runtime_test": (30, 1200, 150), "xcide_ide_start": (120, 180, 60),
+                  "xcide_ide_call": (15, 180, 30)}
 
 
 def _read_token():
@@ -54,8 +57,32 @@ def _iter_stdin_lines():
         yield chunk
 
 
-def forward(req_body: str) -> str:
-    raw = _bound_target().post(req_body, timeout=120)
+def _request_timeout(request):
+    budget = 0
+    for item in request if isinstance(request, list) else [request]:
+        if not isinstance(item, dict) or item.get("method") != "tools/call":
+            continue
+        params = item.get("params")
+        if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+            continue
+        limits = _TOOL_TIMEOUTS.get(params["name"])
+        arguments = params.get("arguments", {})
+        if not limits or not isinstance(arguments, dict) or arguments.get("dry_run") is True:
+            continue
+        default, maximum, overhead = limits
+        seconds = arguments.get("timeout", default)
+        if type(seconds) in (int, float) and 0 < seconds <= maximum:
+            budget += seconds + overhead
+    return max(120, budget)
+
+
+def forward(req_body: str, request=None) -> str:
+    target = _bound_target()
+    timeout = _request_timeout(json.loads(req_body) if request is None else request)
+    try:
+        raw = target.post(req_body, timeout=timeout)
+    except TimeoutError as exc:
+        raise TimeoutError(f"等待 MCP 响应超时（预算 {timeout:g}s），操作状态未知；请先回读，不要盲目重试。") from exc
     raw = raw.strip()
     if raw.startswith("event:") or "\ndata:" in raw or raw.startswith("data:"):
         parts = []
@@ -99,7 +126,7 @@ def main(argv=None):
                            and isinstance(req.get("method"), str))
 
         try:
-            body = forward(line)
+            body = forward(line, req)
         except Exception as e:
             if not is_notification:
                 requests = req if isinstance(req, list) and req else [req]

@@ -152,7 +152,9 @@ class FunctionalTests(NativeWorkspaceCases, SingleDLLTests):
             self.assertFalse((self.local / "xc-mcp/runtime").exists())
             sources = await self.call(client, "project_sources_list")
             self.assertGreater(sources["registered_count"], 0)
-            self.assertEqual(Path((await self.call(client, "session_status"))["project"]), self.host_project)
+            self.assertEqual(Path(sources["project_file"]), self.host_project)
+            self.assertIsNone((await self.call(client, "session_status"))["project"])
+            self.assertEqual((await self.call(client, "session_history"))["entries"], [])
             self.assertFalse((self.local / "xc-mcp/runtime").exists())
 
     async def test_catalog_native_libraries(self):

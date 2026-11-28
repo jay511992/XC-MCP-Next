@@ -26,7 +26,8 @@ def wait_for_target(seconds=40, *, project=None, instance=None, url=None,
     options = instances.selection_options(project=project, instance=instance, url=url,
                                           instance_dir=instance_dir)
     single_probe = seconds == 0
-    deadline = time.monotonic() + (2.0 if single_probe else seconds)
+    probe_timeout = 2.0 if single_probe else instances.DISCOVERY_TIMEOUT
+    deadline = time.monotonic() + (probe_timeout if single_probe else seconds)
     last_error = "no matching target"
     while True:
         try:
@@ -34,7 +35,7 @@ def wait_for_target(seconds=40, *, project=None, instance=None, url=None,
             # It returns only after selection succeeds, so no bound target is ever
             # discarded in favour of a different one on a later retry.
             return instances.resolve(**options, use_env=False,
-                                     timeout=max(0.01, min(2.0, deadline - time.monotonic())),
+                                     timeout=max(0.01, min(probe_timeout, deadline - time.monotonic())),
                                      deadline=deadline)
         except (instances.ConfigurationError, instances.AmbiguousMatchError, instances.IdentityError):
             raise

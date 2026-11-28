@@ -1,6 +1,6 @@
-# 多 IDE 实例 MCP（1.1.0）
+# 多 IDE 实例 MCP
 
-本功能是**多个 IDE 进程分别服务不同工程/客户端**，不是让一个 IDE 进程同时拥有多个独立的活动工程。原 29 个 MCP 工具的名称和既有参数保持兼容；当前增加只读 `xc_get_dialogs`，共 30 个工具，弹窗读取严格限于连接的 IDE 进程。详见 [弹窗读取说明](DIALOGS.md)。
+本功能是**多个 IDE 进程分别服务不同工程/客户端**，不是让一个 IDE 同时拥有多个活动工程。1.4.0 原生 DLL 提供 30 个 `xc_*` 实时工具（包括只读的 [`xc_get_dialogs`](DIALOGS.md)）和 62 个 `xcide_*` 工作区工具，合计 92 个。HTTP 实例选择与[工作区工程选择](WORKSPACE.md#工程选择与路径)是两件事。
 
 ## 1. 实例与端口
 
@@ -41,6 +41,8 @@ python -I -B bridge\instances.py resolve --instance '<从 list 取得的 ID>' --
 
 参数优先于同名环境变量；不同选择器之间仍需交叉验证。不要只清空一个选择器却忘记环境里的另一个。
 
+**列表不是排他证明。** `list` 尽力列出当时通过健康检查的实例。按登记选择的 `resolve` 则要确认唯一性：记录已明确拒绝连接，或核实身份/工程不符，可以排除；有效候选超时、持续返回 401、健康信息无法验证，或登记目录无法读取时，报 `DiscoveryIncompleteError`，不会把部分结果当“唯一匹配”或“未找到”。带工程的探测遇到 409 时会在保留实例身份的前提下复核实时工程，不用登记文件的旧 `projectFile` 作结论。可等待后重试只读发现，或用已知 `--instance` / `--url` 缩小范围。
+
 ## 3. stdio 接入（多实例推荐）
 
 每个客户端独立启动自己的桥接进程，不共享同一对 stdin/stdout。桥接会发现地址和实例身份；连接不要求 token，无需配置任何凭据。
@@ -70,9 +72,25 @@ python -I -B bridge\instances.py resolve --instance '<从 list 取得的 ID>' --
 }
 ```
 
-也可将 `--project` 换成 `--instance`，或两者同时指定。`mcp.json` 提供的是“只有一个存活实例时自动连接”的简洁配置，多实例时请按上面拆分连接并增加选择器。
+也可将 `--project` 换成 `--instance`，或两者同时指定。不带选择器的 stdio 桥要求唯一的存活实例；仓库 [mcp.json](../mcp.json) 则是固定 URL 的 **HTTP** 示例，不会执行发现。
 
 桥接在第一次请求时绑定；之后不自动更换实例。IDE 重启后，即使仍打开同一个工程，也需要在客户端重新建立 MCP 连接/重启桥接进程。这是防误操作设计。旧端点若仍返回 401，桥接兼容性地在原目标重读一次 token；新服务器不要求 token。409 或断线不会转发到另一 IDE。
+
+`stdio_bridge.py` 到插件的 HTTP 响应预算至少 120 秒。对非 `dry_run` 的下列原生调用，按 `arguments.timeout`（单位秒；省略时取默认）另留启动、排队或清理时间：
+
+| 工具 | 工具默认 `timeout` | 桥接额外预留 |
+| --- | ---: | ---: |
+| `xcide_build` | 240 | 300 |
+| `xcide_runtime_run` / `xcide_runtime_test` | 30 | 分别为 60 / 150 |
+| `xcide_ide_start` / `xcide_ide_call` | 分别为 120 / 15 | 分别为 60 / 30 |
+
+串行批次把这些调用的预算相加，再取与 120 秒的较大值。例如单次默认编译等待 540 秒；批次内另有一次 `timeout:1200` 的编译则共 2040 秒。外层客户端需自行配置请求超时。转发超时表示**操作状态未知**，桥不会重投；应先回读同一目标的输出、产物或报告。
+
+### 另一个 stdio 入口：工作区 CLI 适配器
+
+`bridge/workspace_cli_mcp.py` 运行已安装的 `cli-anything-xcide`，不是 HTTP 转发器，也不是原生 DLL 的后端。它按**一个 stdio 连接一份临时会话**隔离，不使用 DLL 的 `workspace_session`。每个 CLI 工作进程使用会话文件的临时副本；查询、编译或本次 `workspace_project` 覆盖不会替换连接的选择。仅成功的 `xcide_project_open/new`、`xcide_example_copy` 提交选中的工程，`xcide_session_undo/redo` 提交历史移动，`dry_run` 不提交。`XCIDE_CLI_PROJECT` 仅在没有已选工程也没有本次显式工程时用作默认值。
+
+`--with-ide` 可额外绑定一个已运行的实时 IDE；找不到合适实例时仍可用工作区工具。在临时副本中运行不等于磁盘事务：CLI 已完成文件操作但会话保存失败时，或 CLI 超时（1800 秒）时，桥报告错误；先回读工程、产物和 `xcide_session_status`，不要直接重做创建或复制。
 
 ## 4. HTTP 直连
 
@@ -119,7 +137,7 @@ python -I -B xcbuild\xcbuild.py build --project 'C:\work\项目A\项目A.xcproj'
 ```
 
 - `wait_ready` 只有目标实例/工程匹配才成功；其他实例在线不算目标就绪。返回码 0=就绪、1=等待超时、2=配置/歧义/身份错误。
-- `wait_ready 0` 表示只做一轮验证（最多 2 秒），不轮询；正数表示总等待截止时间。
+- `wait_ready 0` 表示只做一轮验证（最多 2 秒），不轮询；正数表示整次等待的总预算（默认 40 秒）。正数等待时每次健康探测最多 3 秒并受剩余总预算限制，允许在 Windows 明确报告旧端口拒绝连接后继续检查其他候选。
 - `xcbuild` 找到唯一匹配工程时，仅正常关闭该目标。找不到工程实例且未指定 ID/URL 时，可创建自己管理的新 IDE。
 - 显式 ID/URL 无匹配或选择不唯一时拒绝，不擅自创建替代实例。
 - 关闭前核对持有进程句柄的 PID、创建时间、exe 和 HWND 归属，并再次核对当前工程；只发送目标窗口的 `WM_CLOSE`。出现保存对话框/超时则停止，不强杀。
@@ -150,12 +168,15 @@ MCP 服务**不需要 token**。兼容工具仍会读取 `XC_MCP_TOKEN`、所选
 ## 7. 测试与复现
 
 ```powershell
+$env:PI_SCRATCH_DIR = Join-Path $PWD 'Temp\tests'
+New-Item -ItemType Directory -Force -Path $env:PI_SCRATCH_DIR | Out-Null
 python -I -B test\test_opt2.py --offline
 python -I -B test\test_instances.py
+python -I -B test\test_bridge_regressions.py
 python -I -B test\test_native_transport.py
 ```
 
-分别覆盖旧离线回归、Python 发现/绑定/进程管理、真实原生 HTTP/MCP 加测试 ABI。原生测试自行编译测试宿主，不会启动或关闭真实 IDE。临时目录使用 `PI_SCRATCH_DIR`，否则放项目 `Temp/tests`。
+分别覆盖旧离线回归、Python 发现/绑定/进程管理、编译结果与桥转发预算、原生 HTTP/MCP 加测试 ABI。原生传输测试自行编译测试宿主，不会启动或关闭真实 IDE。另可运行 `python -I -B test/test_workspace_cli_mcp.py` 验证 CLI 会话隔离；需先安装 [工作区桥依赖](../bridge/requirements-workspace.txt) 和兼容的 `cli-anything-xcide`，实机用例仅在显式启用时运行。
 
 真实双 IDE 验收使用 `test/test_multi_ide_live.py`，必须显式提供隔离 fixture。目录应在项目 Temp 或会话 scratch，包含 `.xcmcp-test` 标记和 `fixture.json`；A/B 工程都必须位于该 fixture 根之下：
 
@@ -180,4 +201,4 @@ python -I -B test\test_multi_ide_live.py --fixture '<测试根>\fixture.json' --
 
 `--build` 明确允许定向重启、编译隔离工程 A。该脚本向 A 的测试源码添加注释，检查 B 不变，执行 HTTP/stdio 各两客户端、每客户端 50 次查询、无 token/错误 token 放行、目标头校验、等待隔离与编译清理；报告写入 fixture 内的 `verification-live.json`。不提供 `--build` 时不重启/编译，但仍执行隔离测试文件写入。
 
-本轮结果和未执行项目见 [验收记录](MULTI_INSTANCE_VERIFICATION.md)。不要直接运行带业务工程硬编码路径或批量 `taskkill /IM` 的历史脚本。
+历史双实例实测和当时未执行的项目见 [验收记录](MULTI_INSTANCE_VERIFICATION.md)。不要直接运行带业务工程硬编码路径或批量 `taskkill /IM` 的历史脚本。

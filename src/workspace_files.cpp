@@ -389,7 +389,17 @@ Project::Project(const fs::path &p) : file(resolved(p)), original(read(file)), r
     require(lower(pathText(file.extension())) == ".xcproj" && root.tag == "project",
             "Invalid native project: " + pathText(file));
 }
-void Project::save() {
+std::string Project::serialized(bool bom) const {
+    std::string bytes = bom ? "\xef\xbb\xbf" : "";
+    bytes += "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n" + root.dump();
+    require(bytes.size() <= kFileSizeLimit, "Project exceeds size limit");
+    xml(bytes);
+    return bytes;
+}
+void Project::save(bool dry) {
+    auto bytes = serialized(true);
+    if (dry)
+        return;
     struct Lock {
         HANDLE handle;
         bool acquired = false;
@@ -407,8 +417,8 @@ void Project::save() {
     lock.acquired = waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED;
     require(lock.acquired, "Project write lock timed out");
     require(read(file) == original, "Project changed externally; reread before retrying");
-    write(file, "\xef\xbb\xbf<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n" + root.dump());
-    original = read(file);
+    write(file, bytes);
+    original = std::move(bytes);
 }
 J Project::info() const {
     J r = object();

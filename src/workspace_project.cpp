@@ -212,6 +212,7 @@ J projectTool(const std::string &op, Context &c) {
             }
         }
         auto projectFile = dest / path(name + ".xcproj");
+        auto bytes = source.serialized(false);
         if (c.dry) {
             J r = source.info();
             r.set("project_file", pathText(projectFile));
@@ -221,7 +222,7 @@ J projectTool(const std::string &op, Context &c) {
         try {
             copyTree(templateFile.parent_path(), staging);
             auto copied = staging / templateFile.filename();
-            write(copied, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n" + source.root.dump());
+            write(copied, bytes);
             auto target = staging / path(name + ".xcproj");
             if (!samePath(copied, target))
                 fs::rename(copied, target);
@@ -232,9 +233,10 @@ J projectTool(const std::string &op, Context &c) {
                 fs::remove_all(staging);
             throw;
         }
+        auto result = Project(projectFile).info();
         c.session.select(projectFile);
         c.project = projectFile;
-        return Project(projectFile).info();
+        return result;
     }
     if (op == "project_list") {
         J list = array();
@@ -272,6 +274,7 @@ J projectTool(const std::string &op, Context &c) {
                 format.bom = false;
             }
             auto bytes = encode(text, format);
+            require(bytes.size() <= kFileSizeLimit, "Encoded file exceeds size limit: " + pathText(p));
             if (!c.dry) {
                 write(p, bytes);
                 require(read(p) == bytes, "Write verification failed");
@@ -294,8 +297,12 @@ J projectTool(const std::string &op, Context &c) {
     Project p(c.requireProject());
     J r = object();
     r.set("project_file", pathText(p.file));
-    if (op == "project_info" || op == "project_open")
-        return p.info();
+    if (op == "project_info" || op == "project_open") {
+        auto info = p.info();
+        if (op == "project_open" && !c.dry)
+            c.session.select(p.file);
+        return info;
+    }
     if (op == "project_config_list")
         return configurations(p);
     if (op == "project_config_set") {
@@ -413,8 +420,8 @@ J projectTool(const std::string &op, Context &c) {
                                [](const Xml &x) { return x.tag == "file" && x.children.empty(); }),
                 block.children.end());
         bool changed = remove ? found : !found;
-        if (changed && !c.dry)
-            p.save();
+        if (changed)
+            p.save(c.dry);
         r.set("changed", changed);
         r.set("added", !remove && changed);
         r.set("removed", remove && changed);
@@ -426,6 +433,32 @@ J projectTool(const std::string &op, Context &c) {
         if (!diagnostics.isArr())
             diagnostics = array();
         auto info = p.info();
+        if (!get(info, "modules").items().empty()) {
+            try {
+                auto catalog = moduleCatalog(c.ide, true);
+                std::map<std::string, int> installed;
+                for (auto &module : catalog.items())
+                    ++installed[lower(str(module, "file"))];
+                for (auto &entry : get(info, "modules").items()) {
+                    auto reference = str(entry, "path");
+                    int matches = installed[lower(pathText(path(reference).filename()))];
+                    if (matches == 1)
+                        continue;
+                    J diagnostic = object();
+                    diagnostic.set("severity", std::string(matches ? "warning" : "error"));
+                    diagnostic.set("code", std::string(matches ? "ambiguous-module" : "missing-module"));
+                    diagnostic.set("file", pathText(p.file));
+                    diagnostic.set("module", reference);
+                    diagnostics.push(diagnostic);
+                }
+            } catch (const std::exception &error) {
+                J diagnostic = object();
+                diagnostic.set("severity", std::string("error"));
+                diagnostic.set("code", std::string("module-catalog-unavailable"));
+                diagnostic.set("message", std::string(error.what()));
+                diagnostics.push(diagnostic);
+            }
+        }
         for (auto &entry : get(info, "files").items()) {
             auto f = p.file.parent_path() / path(str(entry, "file"));
             if (!within(f, p.file.parent_path()) || !fs::is_regular_file(f)) {

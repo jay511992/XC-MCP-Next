@@ -35,7 +35,8 @@ J fileInventory(const fs::path &root) {
     }
     return result;
 }
-J modules(const fs::path &ide) {
+} // namespace
+J moduleCatalog(const fs::path &ide, bool namesOnly) {
     J items = array();
     for (auto library : {L"XC-Module", L"XC-Module-dev"}) {
         auto root = ide / L"data" / library;
@@ -43,10 +44,14 @@ J modules(const fs::path &ide) {
             continue;
         for (auto &p : files(root)) {
             auto filename = pathText(p.filename()), ext = lower(pathText(p.extension()));
-            if (filename.rfind("module_", 0) != 0 || (ext != ".h" && ext != ".xc"))
+            if (lower(filename).rfind("module_", 0) != 0 || (ext != ".h" && ext != ".xc"))
                 continue;
             J item = object(), deps = array();
             item.set("file", filename);
+            if (namesOnly) {
+                items.push(item);
+                continue;
+            }
             item.set("path", pathText(p));
             item.set("name", filename);
             item.set("library", utf8(library));
@@ -79,9 +84,10 @@ J modules(const fs::path &ide) {
     }
     return items;
 }
+namespace {
 J modulePlan(const J &catalog, const std::string &name) {
     validName(name);
-    require(name.rfind("module_", 0) == 0, "Expected module_*.h or module_*.xc filename");
+    require(lower(name).rfind("module_", 0) == 0, "Expected module_*.h or module_*.xc filename");
     J ordered = array(), order = array(), diagnostics = array(), external = array(), cycles = array();
     std::set<std::string> visited, active;
     bool ok = true;
@@ -98,7 +104,7 @@ J modulePlan(const J &catalog, const std::string &name) {
         active.insert(key);
         for (auto &dep : get(item, "deps").items()) {
             auto depName = pathText(path(dep.asStr()).filename());
-            if (depName.rfind("module_", 0) == 0) {
+            if (lower(depName).rfind("module_", 0) == 0) {
                 try {
                     visit(exact(catalog, depName, "file"));
                 } catch (const std::exception &e) {
@@ -290,7 +296,7 @@ J reference(const fs::path &ide, const std::string &kind) {
 J libraryTool(const std::string &op, Context &c) {
     const J &a = c.args;
     if (op.rfind("module_", 0) == 0) {
-        auto catalog = modules(c.ide);
+        auto catalog = moduleCatalog(c.ide);
         if (op == "module_dependencies")
             return modulePlan(catalog, str(a, "module_file"));
         if (op == "module_list" || op == "module_search") {
@@ -351,7 +357,7 @@ J libraryTool(const std::string &op, Context &c) {
             Xml node{"item"};
             node.attrs = {
                 {"path", filename},
-                {"name", filename == name ? str(a, "module_name", str(item, "name")) : str(item, "name")}};
+                {"name", lower(filename) == lower(name) ? str(a, "module_name", str(item, "name")) : str(item, "name")}};
             block.children.push_back(node);
             changes.push(J(filename));
         }

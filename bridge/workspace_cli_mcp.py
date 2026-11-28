@@ -3,10 +3,16 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 
 import click
+
+
+SELECT_PROJECT = {"xcide_project_open": "project.open-selected", "xcide_project_new": "project.new",
+                  "xcide_example_copy": "example.copy"}
+NAVIGATE = {"xcide_session_undo", "xcide_session_redo"}
 
 
 def load_backend():
@@ -90,10 +96,16 @@ class WorkspaceTool:
         argv = ["--json", "--session-file", str(session_file)]
         if values.pop("dry_run", False):
             argv.append("--dry-run")
+        navigate = self.spec.name in NAVIGATE
         ide = values.pop("workspace_ide", None)
-        if ide:
+        if ide and not navigate:
             argv.extend(("--ide", str(Path(ide).expanduser().resolve())))
-        project = values.pop("workspace_project", None) or os.environ.get("XCIDE_CLI_PROJECT")
+        selected = Session(session_file).project
+        project = values.pop("workspace_project", None)
+        if navigate:
+            project = None
+        elif not project and not selected and not any(key in values for key in ("project_file", "target_project")):
+            project = os.environ.get("XCIDE_CLI_PROJECT")
         if project:
             project = Path(project).expanduser().resolve()
             argv.extend(("--project", str(project)))
@@ -101,11 +113,11 @@ class WorkspaceTool:
             if key in values:
                 target = Path(values[key]).expanduser().resolve()
                 if project and project != target:
-                    raise ValueError(f"{key} 与 workspace_project/XCIDE_CLI_PROJECT 指向不同工程。")
+                    raise ValueError(f"{key} 与 workspace_project 指向不同工程。")
                 values[key] = str(target)
                 project = target
         if not project:
-            project = Session(session_file).project
+            project = selected
         cwd = Path(project).parent if project else None
         if self.levels[0][0] == "session":
             cwd = None
@@ -147,6 +159,47 @@ def cli_result(completed):
             return payload, completed.returncode != 0 or payload.get("ok") is False
     return {"ok": False, "error": "CLI 没有返回 JSON 对象。", "cli_exit_code": completed.returncode,
             "cli_stdout": stdout, "cli_stderr": stderr}, True
+
+
+async def workspace_call(tool, arguments, session_file, worker, env):
+    import anyio
+    from cli_anything.xcide.core.session import Session
+
+    name = tool.spec.name
+    with tempfile.TemporaryDirectory(dir=session_file.parent) as directory:
+        staged = Path(directory) / "session.json"
+        if session_file.exists():
+            shutil.copyfile(session_file, staged)
+        argv, cwd = tool.argv(arguments, staged)
+        if name in NAVIGATE:
+            env = env.copy()
+            env.pop("XC_IDE_ROOT", None)
+        with anyio.fail_after(1800):
+            completed = await anyio.run_process(worker, input=json.dumps(argv).encode(), cwd=cwd,
+                                                env=env, check=False)
+        payload, failed = cli_result(completed)
+        if payload.get("session_file") == str(staged):
+            payload["session_file"] = str(session_file)
+        if failed or arguments.get("dry_run"):
+            return payload, failed
+        if payload.get("session_saved") is False and (name in SELECT_PROJECT or name in NAVIGATE):
+            payload.update(ok=False, error="CLI 操作已完成但会话保存失败；连接选择未变，请先回读，不要重试操作。")
+            return payload, True
+        try:
+            if name in NAVIGATE:
+                staged.replace(session_file)
+            elif name in SELECT_PROJECT:
+                selected = payload.get("project_file")
+                if not selected or not Path(selected).is_absolute():
+                    raise ValueError("CLI 未返回明确的工程路径")
+                connection = Session(session_file)
+                connection.select(project=selected, action=SELECT_PROJECT[name])
+                if connection.modified:
+                    connection.save()
+        except (OSError, RuntimeError, ValueError) as exc:
+            payload.update(ok=False, error=f"CLI 操作已完成，但未能保存连接的工程选择：{exc}；请先回读，不要重试操作。")
+            return payload, True
+        return payload, False
 
 
 async def serve(backend, session_file, with_ide=False):
@@ -195,11 +248,7 @@ async def serve(backend, session_file, with_ide=False):
             raise ValueError(f"未知工作区工具：{name}")
         async with lock:
             try:
-                argv, cwd = catalog[name].argv(arguments, session_file)
-                with anyio.fail_after(1800):
-                    completed = await anyio.run_process(worker, input=json.dumps(argv).encode(), cwd=cwd,
-                                                        env=worker_env, check=False)
-                payload, failed = cli_result(completed)
+                payload, failed = await workspace_call(catalog[name], arguments, session_file, worker, worker_env)
             except TimeoutError:
                 payload, failed = {"ok": False, "error": "CLI 超时，操作可能已部分完成；先回读，不要盲目重试。"}, True
             except (OSError, ValueError) as exc:

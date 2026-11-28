@@ -78,7 +78,7 @@
 
 从输出窗格或登记目录中的 JSON 获取实际地址，并通过 `GET /health` 核对 `instanceId`、PID、IDE 路径及当前工程。`.token` 文件为兼容字段，当前服务不进行 token 认证；Host、Origin 和目标身份检查仍生效。
 
-客户端应重新连接重启后的 IDE，不能继续把旧实例 ID 当作新进程。旧 stdio 客户端可使用 `bridge/stdio_bridge.py`，需要本机 Python；详细选择规则见 [多实例接入](doc/MULTI_INSTANCE.md)。其中历史工具数量记录对应早期版本，1.4.0 总数为 92。
+客户端应重新连接重启后的 IDE，不能继续把旧实例 ID 当作新进程。可选的 Python 客户端中，`list` 只列出已响应的实例；`resolve` 不会把未完成的探测当成“只有一个匹配”。旧 stdio 客户端可使用 `bridge/stdio_bridge.py`；选择器、请求预算和出错后的处理见 [多实例接入](doc/MULTI_INSTANCE.md)。
 
 ## 工具清单
 
@@ -139,7 +139,7 @@
 | `workspace_ide` | 为本次调用指定兼容的 IDE 安装根目录 |
 | `dry_run` | 按工具 schema 预览操作计划，不写工程或会话；不能作为实际执行成功的证明 |
 
-省略会话名时使用共享 `default`。只有 `default` 在尚未选择工程时会沿用宿主当前工程；具名会话应先调用 `xcide_project_open`。会话选择跨客户端重连保留，宿主 IDE 退出后清空。`xcide_project_open` 选择的是工作区工程，不会在前台 IDE 中打开它。
+省略会话名时使用共享 `default`。只有 `default` 在未选择时可临时使用宿主当前工程；即使查询成功，`xcide_session_status.project` 仍可为 `null`。例如，会话已选 A，查询 B 时传 `workspace_project` 不会让下一次相对路径写入转向 B。要改变选择，请成功执行 `xcide_project_open`（不切换前台窗口）、`xcide_project_new`、`xcide_example_copy`，或撤销/重做选择。选择跨客户端重连保留，宿主 IDE 退出后清空。
 
 下列 `name`/`arguments` 对象是 MCP `tools/call` 的 `params`。例如完整请求为：
 
@@ -185,7 +185,7 @@
 
 从查询结果取得准确模块路径后，使用 `xcide_module_dependencies` 检查依赖，再通过 `xcide_module_add` 添加引用。示例、UI 模板和参考条目的 ID 同样应从对应 `list/search` 结果获取。
 
-`xcide_editor_write` 的 `input_file` 是提供新内容的 UTF-8 文件路径；写入目标由 `path` 指定。写入后按返回信息重新加载 IDE 内容。
+`xcide_editor_write` 的 `input_file` 是提供新内容的文本文件路径，不是内联文本；目标由 `path` 指定。按目标编码转换后的文件（含 BOM 和换行）不得超过 32 MiB，`dry_run:true` 也检查这个上限。磁盘写入不会更新未保存的编辑缓冲。
 
 ### 读取当前 IDE 的输出与弹窗
 
@@ -219,7 +219,7 @@
 {"name":"xcide_ide_list","arguments":{"workspace_session":"client_a"}}
 ```
 
-从 `xcide_ide_start` 返回值取得会话目录，作为 `xcide_ide_call` 和 `xcide_ide_stop` 的 `instance` 参数。`xcide_ide_call` 还需传入 `tool`，参数可通过 `args_json` 字符串或 UTF-8 `args_file` 文件提供。`xcide_ide_tools` 返回可调用实时工具及 schema。
+将 `xcide_ide_start` 返回的 `directory` 作为 `xcide_ide_call` 和 `xcide_ide_stop` 的 `instance`；不是 `instanceId`、PID 或临时副本的 `ide_root`。`xcide_ide_call` 还需传入 `tool`；可选的 `args_json` 和 `args_file` 二选一，内容必须是 JSON 对象。`xcide_ide_tools` 返回可调用实时工具及 schema。
 
 私有实例只接受本 DLL 创建且仍持有的会话目录；不接管其他宿主留下的实例。默认空闲 1800 秒后关闭，可通过 `idle_timeout` 调整。
 
@@ -250,9 +250,9 @@ python -I -B xcbuild\xcbuild.py doctor --project 'D:\work\Demo\Demo.xcproj'
 | `build` | 后台编译一次，读取结果并关闭自启 IDE；`--json` 输出结构化结果，`-v` 输出启动详情 |
 | `watch` | 监视 `.xc/.xh/.xcs` 的磁盘变更，变更稳定后后台重编译；启动时不主动编译，Ctrl+C 退出并清理 |
 | `run` | 在当前桌面发送 `compile_all`，成功后保留 IDE 供交互使用；其编译结果不证明被调试 EXE 已启动 |
-| `doctor` | 只读检查安装、实例和工程环境；当前工具数检查仍使用旧版 29，因此对 1.4.0 会报该项不匹配，需结合 `xc_status` 判断 |
+| `doctor` | 只读检查安装、实例和工程环境；用 `tools/list` 按名称核对五个编译所需工具，缺项时列出名称，不以 29 或 92 等总数判定兼容 |
 
-各命令支持 `--project/-p`、`--instance`、`--url`、`--instance-dir`。返回码为 `0` 成功、`1` 编译失败、`2` 参数/环境/身份或关闭错误；JSON 位于 stdout，中文日志位于 stderr，均为 UTF-8。自动化同时保留两路输出和退出码。
+各命令支持 `--project/-p`、`--instance`、`--url`、`--instance-dir`。`build/run` 的 `--json` 将结果写到 stdout，中文日志写到 stderr，均为 UTF-8。返回码 `0` 为成功，`1` 表示编译未获完整成功证据或 `doctor` 有未通过项，`2` 表示参数或执行异常（如无法确认身份或安全关闭）。自动化同时保留两路输出和退出码。
 
 完整参数、进程生命周期、返回字段、默认超时与排错说明见 [xcbuild/README.md](xcbuild/README.md)。
 
@@ -292,7 +292,7 @@ out/
   xc-mcp-next-single-dll-win-x64.zip
 ```
 
-`-OutputDirectory` 可指定 DLL 目录，对应中间目录为同级的 `<目录名>.build/`；`-CompileOnly` 只在中间目录生成目标文件。`verify-native.ps1` 默认也将审计写入该中间目录，可用 `-ReportPath` 单独指定报告路径。
+`-IdeRoot` 必须是已有的安装目录；相对路径按调用脚本时的当前目录解析，带空格的路径请加引号。`-OutputDirectory` 可指定 DLL 目录，对应中间目录为同级的 `<目录名>.build/`；`-CompileOnly` 只在中间目录生成目标文件。`verify-native.ps1` 默认也将审计写入该中间目录，可用 `-ReportPath` 单独指定报告路径。
 
 开发验收使用 Python 测试驱动和参考 CLI 创建隔离夹具；它们不参与 DLL 的构建、发行或运行：
 
@@ -305,6 +305,10 @@ pwsh -File dll/package.ps1 -Dll out/native-dll/plug_xcmcp.dll -FunctionalReport 
 
 ## 验证记录
 
+**2026-11-29 源码验证**：最终构建的 DLL 通过原生二进制审计；隔离 IDE 中 **92/92 工具通过，18 个场景、190 次调用，零错误、零失败、零跳过**。同一 DLL 的 `xcbuild` 后台实机专项 4/4 通过；1,298 次桌面采样未发现前台占用或输入桌面窗口泄漏。另有 95 项离线/测试宿主回归通过，3 项可选实机用例跳过。完整哈希、证据及范围见 [本次验证记录](doc/FUNCTIONAL_VERIFICATION.md#2026-11-29-源码回归) 和 [本次 JSON 摘要](doc/verification/source-regressions-20261129.json)；复验入口见 [原生工作区验证](doc/WORKSPACE.md#定向回归) 和 [CLI 验证说明](xcbuild/README.md#验证范围)。本次只提交源码、测试和文档，不发布新的 DLL 或 ZIP。
+
+下表是**截至 2026-11-28 的历史实测**，不是对后续源码的复验。
+
 | 验证对象 | 已完成结果 | 覆盖内容 |
 | --- | --- | --- |
 | 1.4.0 原生 DLL | 92/92 工具，18 场景、189 次调用 | 工程、编码、ZIP、资源、实时 IDE、后台编译、运行交互、截图及正常退出 |
@@ -315,7 +319,7 @@ pwsh -File dll/package.ps1 -Dll out/native-dll/plug_xcmcp.dll -FunctionalReport 
 
 后台修复实机测试于 2026-11-28 完成：1,301 次桌面采样未发现本次 IDE 出现在当前桌面或占据前台，测试启动的 IDE 均退出。测试还直接核对私有桌面名称、主窗口 PID 归属和新 x64 PE；50 毫秒采样不代表穷举每个瞬间。证据写入 `out/xcbuild-background/<运行时间>/`，复验命令见 [CLI 验证说明](xcbuild/README.md#验证范围)。
 
-原生 DLL 的详细结果、哈希和范围见 [验证记录](doc/FUNCTIONAL_VERIFICATION.md) 及 [仓库内摘要](doc/verification/native-1.4.0.json)。这些结果覆盖主要功能和重点异常路径，不代表全部参数组合或所有 IDE 版本均已验证。
+两次验证的范围见 [验证记录](doc/FUNCTIONAL_VERIFICATION.md)；[发行版 JSON 摘要](doc/verification/native-1.4.0.json) 仅对应 11 月 28 日的 DLL。结果覆盖主要功能和重点异常路径，不代表全部参数组合或所有 IDE 版本均已验证。
 
 ## 目录与详细文档
 

@@ -9,6 +9,7 @@
 #endif
 
 #include <windows.h>
+#include <mutex>
 #include <string>
 
 BOOL WINAPI DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
@@ -23,6 +24,10 @@ BOOL WINAPI DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
 namespace {
 
 const int kPort = 18766;
+enum class Phase { fresh, initializing, active, closing, closed };
+std::recursive_mutex lifecycle;
+Phase phase = Phase::fresh;
+HANDLE bootCancel = nullptr, bootWorker = nullptr;
 
 // UTF-8 -> UTF-16（实例 ID 为 ASCII，这里只做通用转换）。
 std::wstring widen(const std::string& s) {
@@ -41,8 +46,8 @@ void addLine(const std::wstring& text) {
     xi::debugAddString(line.c_str());
 }
 
-DWORD WINAPI bootThread(LPVOID) {
-    Sleep(6000);
+DWORD WINAPI bootThread(LPVOID cancel) {
+    if (WaitForSingleObject(cancel, 6000) != WAIT_TIMEOUT) return 0;
 
     xi::HELEx h = nullptr;
     if (!xi::getHele(xi::PANE_OUTPUT_DEBUG_EDIT, &h)) {
@@ -51,10 +56,12 @@ DWORD WINAPI bootThread(LPVOID) {
         xi::logLine(L"boot: 调试输出句柄=%p", h);
     }
 
+    if (WaitForSingleObject(cancel, 0) != WAIT_TIMEOUT) return 0;
     bool started = http::start(kPort, [](const std::string& body) {
         return mcp::handle(body);
     });
 
+    if (WaitForSingleObject(cancel, 0) != WAIT_TIMEOUT) return 0;
     if (started) {
         std::wstring banner = L"[XC-MCP-Next] MCP 服务已启动  http://127.0.0.1:";
         banner += std::to_wstring(http::port());
@@ -65,11 +72,20 @@ DWORD WINAPI bootThread(LPVOID) {
         addLine(L"[XC-MCP-Next] MCP 服务启动失败(端口可能被占用)，详见 xc_mcp_next.log");
     }
 
-    mcp_log::notice(started ? "MCP output pane is active" : "MCP output pane: service start failed");
+    if (WaitForSingleObject(cancel, 0) == WAIT_TIMEOUT)
+        mcp_log::notice(started ? "MCP output pane is active" : "MCP output pane: service start failed");
     return 0;
 }
 
+BOOL exitEntry(const wchar_t* entry);
 BOOL initEntry(void* funSet, HWND hMainFrame, int ver, int rsv, const wchar_t* entry) {
+    std::unique_lock<std::recursive_mutex> lock(lifecycle);
+    if (phase != Phase::fresh)
+        return (phase == Phase::active || phase == Phase::initializing) &&
+               WaitForSingleObject(bootCancel, 0) == WAIT_TIMEOUT;
+    bootCancel = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!bootCancel) return FALSE;
+    phase = Phase::initializing;
     xi::g_funSet     = (xi::FunSet)funSet;
     xi::g_hMainFrame = hMainFrame;
     tools::installUi();
@@ -78,10 +94,54 @@ BOOL initEntry(void* funSet, HWND hMainFrame, int ver, int rsv, const wchar_t* e
     xi::g_ver        = ver;
     xi::logLine(L"==== %s funSet=%p hMain=%p ver=%d rsv=%d ====",
                 entry, funSet, hMainFrame, ver, rsv);
-    CloseHandle(CreateThread(nullptr, 0, bootThread, nullptr, 0, nullptr));
-    return TRUE;
+    if (WaitForSingleObject(bootCancel, 0) == WAIT_TIMEOUT)
+        bootWorker = CreateThread(nullptr, 0, bootThread, bootCancel, 0, nullptr);
+    phase = Phase::active;
+    if (bootWorker) return TRUE;
+    lock.unlock();
+    exitEntry(entry);
+    return FALSE;
 }
 
+BOOL exitEntry(const wchar_t* entry) {
+    {
+        std::lock_guard<std::recursive_mutex> lock(lifecycle);
+        if (phase == Phase::closed) return TRUE;
+        if (bootCancel) SetEvent(bootCancel);
+        if (phase == Phase::initializing || phase == Phase::closing ||
+            (bootWorker && GetThreadId(bootWorker) == GetCurrentThreadId() &&
+             WaitForSingleObject(bootWorker, 0) == WAIT_TIMEOUT)) return FALSE;
+        phase = Phase::closing;
+    }
+    if (bootWorker) {
+        MSG message;
+        DWORD waited;
+        while ((waited = MsgWaitForMultipleObjectsEx(1, &bootWorker, INFINITE, QS_SENDMESSAGE,
+                                                      MWMO_INPUTAVAILABLE)) == WAIT_OBJECT_0 + 1)
+            PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+        if (waited != WAIT_OBJECT_0) {
+            std::lock_guard<std::recursive_mutex> lock(lifecycle);
+            phase = Phase::active;
+            return FALSE;
+        }
+    }
+    tools::shutdownUi();
+    dialogs::shutdown();
+    mcp_log::shutdown();
+#ifdef XCMCP_WORKSPACE_NATIVE
+    workspace::shutdown();
+#endif
+    http::stop();
+    xi::logLine(L"%s", entry);
+    std::lock_guard<std::recursive_mutex> lock(lifecycle);
+    xi::g_funSet = nullptr;
+    xi::g_hMainFrame = nullptr;
+    if (bootWorker) CloseHandle(bootWorker);
+    if (bootCancel) CloseHandle(bootCancel);
+    bootWorker = bootCancel = nullptr;
+    phase = Phase::closed;
+    return TRUE;
+}
 }
 
 extern "C" __declspec(dllexport) BOOL OnInitPlug(void* funSet, HWND hMainFrame, int ver, int rsv) {
@@ -93,25 +153,9 @@ extern "C" __declspec(dllexport) BOOL OnPlugInit(void* funSet, HWND hMainFrame, 
 }
 
 extern "C" __declspec(dllexport) BOOL OnExitPlug() {
-    tools::shutdownUi();
-    dialogs::shutdown();
-    mcp_log::shutdown();
-#ifdef XCMCP_WORKSPACE_NATIVE
-    workspace::shutdown();
-#endif
-    http::stop();
-    xi::logLine(L"OnExitPlug");
-    return TRUE;
+    return exitEntry(L"OnExitPlug");
 }
 
 extern "C" __declspec(dllexport) BOOL OnPlugExit() {
-    tools::shutdownUi();
-    dialogs::shutdown();
-    mcp_log::shutdown();
-#ifdef XCMCP_WORKSPACE_NATIVE
-    workspace::shutdown();
-#endif
-    http::stop();
-    xi::logLine(L"OnPlugExit");
-    return TRUE;
+    return exitEntry(L"OnPlugExit");
 }

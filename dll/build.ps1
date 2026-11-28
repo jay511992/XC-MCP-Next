@@ -6,6 +6,8 @@ param(
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1')
 $repo = Split-Path -Parent $PSScriptRoot
+if (-not (Test-Path -LiteralPath $IdeRoot -PathType Container)) { throw "IDE root directory not found: $IdeRoot" }
+$IdeRoot = (Resolve-Path -LiteralPath $IdeRoot).ProviderPath
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path $repo 'out\native-dll' }
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory).TrimEnd('\', '/')
 if ($OutputDirectory -eq [IO.Path]::GetPathRoot($OutputDirectory).TrimEnd('\', '/')) { throw 'OutputDirectory must be a dedicated folder, not a drive or share root.' }

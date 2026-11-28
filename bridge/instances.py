@@ -25,6 +25,7 @@ _FIELDS = ("schemaVersion", "server", "status", "instanceId", "pid", "startedAt"
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}\Z")
 _FILETIME = re.compile(r"[0-9a-fA-F]{16}\Z")
 _MAX_RECORD = 1024 * 1024
+DISCOVERY_TIMEOUT = 3.0
 
 
 class InstanceError(RuntimeError):
@@ -45,6 +46,14 @@ class AmbiguousMatchError(InstanceError):
 
 class IdentityError(InstanceError):
     pass
+
+
+class TargetMismatchError(IdentityError):
+    pass
+
+
+class DiscoveryIncompleteError(OSError):
+    """A health/registry read failed without proving the candidate is absent."""
 
 
 def _remaining_timeout(timeout, deadline):
@@ -176,12 +185,17 @@ def _validate_info(value):
     return info
 
 
-def _records(directory):
+def _records(directory, *, instance=None, strict=False):
     try:
         with os.scandir(directory) as entries:
             paths = sorted(entry.path for entry in entries
-                           if entry.name.endswith(".json") and entry.is_file())
-    except OSError:
+                           if entry.name.endswith(".json") and (not instance or entry.name == instance + ".json")
+                           and entry.is_file())
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        if strict:
+            raise DiscoveryIncompleteError(f"cannot scan instance registry {directory}: {exc}") from exc
         return
     for path in paths:
         try:
@@ -196,7 +210,12 @@ def _records(directory):
             if os.path.normcase(os.path.abspath(info["tokenFile"])) != os.path.normcase(expected_token):
                 continue
             yield info
-        except (OSError, ValueError, TypeError, InstanceError):
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if strict:
+                raise DiscoveryIncompleteError(f"cannot read instance record {path}: {exc}") from exc
+        except (ValueError, TypeError, InstanceError):
             continue
 
 
@@ -307,17 +326,17 @@ class Target:
             if not _same_endpoint(info["url"], self._url):
                 raise IdentityError("/health returned a different endpoint")
             if self._instance and info["instanceId"] != self._instance:
-                raise IdentityError("bound instance ID changed; reconnect explicitly")
+                raise TargetMismatchError("bound instance ID changed; reconnect explicitly")
             if self._identity:
                 for key, expected in self._identity.items():
                     actual = info[key]
                     if key == "ideExe":
                         actual, expected = normalize_project(actual), normalize_project(expected)
                     if actual != expected:
-                        raise IdentityError("bound instance %s changed; reconnect explicitly" % key)
+                        raise TargetMismatchError("bound instance %s changed; reconnect explicitly" % key)
             if self._project and (not info["projectFile"] or
                                   normalize_project(info["projectFile"]) != self._project):
-                raise IdentityError("bound instance changed project; reconnect explicitly")
+                raise TargetMismatchError("bound instance changed project; reconnect explicitly")
             if self._identity is None:
                 self._bind(info)
                 self._token_file = self._token_file or info["tokenFile"]
@@ -337,7 +356,8 @@ class Target:
         return self._exchange("POST", "/mcp", data=body, timeout=timeout)
 
 
-def discover(instance_dir=None, *, timeout=1.0, project=None, instance=None, pid=None, deadline=None):
+def discover(instance_dir=None, *, timeout=1.0, project=None, instance=None, pid=None, deadline=None,
+             strict=False):
     """Return live, authenticated Targets, excluding malformed/stale registrations.
 
     A project filter is sent on every health probe, not applied to the snapshot.
@@ -345,18 +365,30 @@ def discover(instance_dir=None, *, timeout=1.0, project=None, instance=None, pid
     """
     project = normalize_project(project) if project else ""
     targets = []
-    for info in _records(instance_directory(instance_dir)):
-        if instance and info["instanceId"] != instance:
-            continue
+    for info in _records(instance_directory(instance_dir), instance=instance, strict=strict):
         if pid is not None and info["pid"] != pid:
             continue
         _remaining_timeout(timeout, deadline)
         try:
             target = Target(info["url"], info=info, project=project)
-            target.health(timeout=timeout, deadline=deadline)
+            try:
+                target.health(timeout=timeout, deadline=deadline)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 409 or not strict or not project:
+                    raise
+                live = Target(info["url"], info=info).health(timeout=timeout, deadline=deadline)
+                if not live["projectFile"] or normalize_project(live["projectFile"]) != project:
+                    continue
+                raise IdentityError("project changed during guarded /health probe") from exc
             targets.append(target)
-        except (OSError, ValueError, http.client.HTTPException, InstanceError):
+        except (ConnectionRefusedError, TargetMismatchError):
             continue
+        except (OSError, ValueError, http.client.HTTPException, InstanceError) as exc:
+            if not strict or isinstance(exc, urllib.error.HTTPError) and exc.code == 409:
+                continue
+            raise DiscoveryIncompleteError(
+                f"incomplete instance discovery: cannot verify {info['instanceId']}: {exc}; "
+                "wait or explicitly select --instance/--url") from exc
     _remaining_timeout(timeout, deadline)  # never return a partial scan as a unique match
     return targets
 
@@ -373,12 +405,13 @@ def _unique(targets, description):
     return targets[0]
 
 
-def resolve(*, project=None, instance=None, url=None, instance_dir=None, timeout=2.0,
+def resolve(*, project=None, instance=None, url=None, instance_dir=None, timeout=DISCOVERY_TIMEOUT,
             use_env=True, deadline=None):
     """Select exactly one live Target. Explicit URL also supports legacy servers.
 
     CLI/argument values win over the corresponding environment values. Combined
     URL, ID and project selectors must all agree; there is no default-port fallback.
+    The default leaves time for a Windows loopback refusal (typically just over 2s).
     """
     options = selection_options(project=project, instance=instance, url=url,
                                 instance_dir=instance_dir, use_env=use_env)
@@ -409,7 +442,7 @@ def resolve(*, project=None, instance=None, url=None, instance_dir=None, timeout
         return target
     description = "instance=%s project=%s" % (instance or "<any>", project or "<any>")
     return _unique(discover(directory, timeout=timeout, project=project, instance=instance,
-                            deadline=deadline), description)
+                            deadline=deadline, strict=True), description)
 
 
 def add_selection_arguments(parser, *, project_short=False):

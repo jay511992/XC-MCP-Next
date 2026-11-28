@@ -60,6 +60,8 @@ class Endpoint:
         self.before_request = None
         self.after_post = None
         self.post_status = None
+        self.tools = ["xc_build", "xc_get_output", "xc_get_project", "xc_menu_cmd", "xc_status"]
+        self.tools += [f"tool_{index}" for index in range(24)]
         self.redirect = None
         owner = self
 
@@ -124,7 +126,9 @@ class Endpoint:
                               "projectFile": owner.info["projectFile"], "echo": request.get("params")}
                     if request["method"] == "tools/call":
                         result = {"content": [{"type": "text", "text": json.dumps(
-                            {"ok": True, "toolCount": 29, "ver": "offline", **result})}]}
+                            {"ok": True, "toolCount": len(owner.tools), "ver": "offline", **result})}]}
+                    if request["method"] == "tools/list":
+                        result = {"tools": [{"name": name} for name in owner.tools]}
                     return {"jsonrpc": "2.0", "id": request["id"], "result": result}
 
                 if isinstance(body, list) and body:
@@ -550,6 +554,30 @@ class BridgeAndWaitTests(LocalFixture):
         self.assertEqual(probe.call_args.kwargs["timeout"], 2.0)
         sleep.assert_not_called()
 
+    def test_positive_wait_can_pass_slow_windows_refusal_and_reach_ready_peer(self):
+        stale, ready = self.endpoint(), self.endpoint()
+        clock = [100.0]
+        probes = []
+
+        def advance(seconds):
+            clock[0] += seconds
+
+        def health(target, *, timeout, deadline):
+            probes.append(target.instance_id)
+            if target.instance_id == stale.instance_id:
+                elapsed = min(2.03, timeout, deadline - clock[0])
+                advance(elapsed)
+                if elapsed < 2.03:
+                    raise TimeoutError("refusal not observable yet")
+                raise ConnectionRefusedError("stale endpoint")
+            return target.info
+
+        with mock.patch.object(time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(time, "sleep", side_effect=advance), mock.patch.object(instances.Target, "health", health):
+            target = wait_ready.wait_for_target(12, project=self.project)
+        self.assertEqual(target.instance_id, ready.instance_id)
+        self.assertEqual(probes, [stale.instance_id, ready.instance_id])
+
     def test_xcbuild_isolated_stderr_is_utf8(self):
         missing = str(self.tmp / "不存在的工程.xcproj")
         result = self.run_script("xcbuild/xcbuild.py", ["build", "--project", missing, "--json"],
@@ -623,6 +651,37 @@ class ProcessTests(LocalFixture):
         self.api.close.assert_called_once_with(self.info["pid"])
         self.assertEqual(self.target.health.call_count, 2)
         self.factory.assert_not_called()
+
+    def test_busy_candidate_blocks_restart_with_or_without_verified_peer(self):
+        busy = self.endpoint(self.other_project)
+        busy.switch_project(self.project)
+        original = instances.Target.health
+
+        def health(target, **kwargs):
+            if target.instance_id == busy.instance_id:
+                raise TimeoutError("health busy")
+            return original(target, **kwargs)
+
+        with mock.patch.object(instances.Target, "health", health):
+            for peer in (False, True):
+                if peer:
+                    ready = self.endpoint()
+                proc = xcbuild.IdeProcess(str(self.exe), str(self.exe.parent), api=self.api, popen_factory=self.factory)
+                with self.subTest(peer=peer), self.assertRaisesRegex(instances.DiscoveryIncompleteError, busy.instance_id):
+                    proc.restart(self.project, mock.Mock(), settle=0)
+                self.api.post_close.assert_not_called()
+                self.factory.assert_not_called()
+            self.assertEqual(instances.resolve(instance=ready.instance_id, project=self.project).instance_id,
+                             ready.instance_id)
+            self.assertEqual(instances.resolve(url=ready.url, project=self.project).instance_id, ready.instance_id)
+
+    def test_refused_record_does_not_block_selection_but_failed_auth_does(self):
+        stale, ready = self.endpoint(self.other_project), self.endpoint()
+        stale.token_path.write_text("wrong", encoding="utf-8")
+        with self.assertRaises(instances.DiscoveryIncompleteError):
+            instances.resolve(project=self.project)
+        stale.stop()
+        self.assertEqual(instances.resolve(project=self.project).instance_id, ready.instance_id)
 
     def test_close_rejects_pid_reuse_executable_and_window_mismatches(self):
         for update in ({"pid": 22000}, {"startedAt": "01da000000000001"},
@@ -860,12 +919,23 @@ class ProcessTests(LocalFixture):
         server = self.endpoint()
         args = argparse.Namespace(project=self.project, instance=server.instance_id, url=None,
                                   instance_dir=str(self.registry))
-        with mock.patch.object(xcbuild, "IdeProcess") as process, redirect_stdout(io.StringIO()):
-            xcbuild.cmd_doctor(args)
+        (self.tmp / "Debug64" / "obj").mkdir(parents=True)
+        with mock.patch.object(xcbuild, "IdeProcess") as process, mock.patch.object(xcbuild, "IDE_EXE", self.exe):
+            for count, missing in ((29, False), (92, False), (92, True)):
+                server.tools.extend(f"extra_{index}" for index in range(count - len(server.tools)))
+                if missing:
+                    server.tools[server.tools.index("xc_get_output")] = "unrelated"
+                with self.subTest(count=count, missing=missing), redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(xcbuild.cmd_doctor(args), int(missing))
+                    self.assertIn("xc_get_output" if missing else f"{count} 个工具", output.getvalue())
         process.assert_not_called()
-        self.assertTrue(server.posts())
+        methods = []
         for _, _, _, raw in server.posts():
-            self.assertEqual(json.loads(raw)["params"]["name"], "xc_status")
+            payload = json.loads(raw)
+            methods.append(payload["method"])
+            if payload["method"] == "tools/call":
+                self.assertEqual(payload["params"]["name"], "xc_status")
+        self.assertEqual(methods, ["tools/call", "tools/list"] * 3)
 
     def test_every_command_accepts_all_selectors(self):
         for command in ("build", "run", "watch", "doctor"):

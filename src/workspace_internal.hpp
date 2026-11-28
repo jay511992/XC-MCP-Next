@@ -47,7 +47,8 @@ fs::path native(const fs::path &);
 bool within(const fs::path &, const fs::path &);
 bool samePath(const fs::path &, const fs::path &);
 std::string lower(std::string);
-std::string read(const fs::path &, size_t limit = 32 * 1024 * 1024);
+inline constexpr size_t kFileSizeLimit = 32 * 1024 * 1024;
+std::string read(const fs::path &, size_t limit = kFileSizeLimit);
 void write(const fs::path &, const std::string &, bool replace = true);
 std::string digest(const std::string &);
 std::string unique();
@@ -80,7 +81,8 @@ struct Project {
     std::string original;
     Xml root;
     explicit Project(const fs::path &);
-    void save();
+    std::string serialized(bool bom) const;
+    void save(bool dry = false);
     J info() const;
 };
 struct Session {
@@ -99,6 +101,7 @@ struct Context {
 };
 J page(const J &, const J &, const std::string &key = "items");
 J projectTool(const std::string &, Context &);
+J moduleCatalog(const fs::path &ide, bool namesOnly = false);
 J libraryTool(const std::string &, Context &);
 J assetTool(const std::string &, Context &);
 J processTool(const std::string &, Context &);

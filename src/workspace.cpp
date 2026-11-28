@@ -79,30 +79,30 @@ std::string call(const std::string &name, const J &args, bool &isError) {
         Session &session = sessions[sessionName];
         Context ctx{values, session};
         ctx.dry = flag(values, "dry_run");
-        ctx.ide = values.has("workspace_ide") ? workspace::resolved(path(str(values, "workspace_ide")))
-                                              : hostRoot();
-        require(fs::is_regular_file(ctx.ide / L"炫彩IDE.exe"),
-                "IDE installation does not contain 炫彩IDE.exe");
-        for (auto key : {"workspace_project", "project_file", "target_project"})
-            if (values.has(key)) {
-                auto candidate = workspace::resolved(path(str(values, key)));
-                require(ctx.project.empty() || samePath(ctx.project, candidate),
-                        "Conflicting project arguments");
-                ctx.project = candidate;
-            }
         auto op = name.substr(6);
         bool sessionOp = op.rfind("session_", 0) == 0;
-        if (ctx.project.empty())
-            ctx.project = session.project;
-        if (ctx.project.empty() && sessionName == "default" && !sessionOp) {
-            auto current = instance::currentProjectFile();
-            if (!current.empty())
-                ctx.project = path(current);
-        }
-        if (!ctx.project.empty()) {
-            Project check(ctx.project);
-            if (!ctx.dry && !sessionOp)
-                session.select(ctx.project);
+        if (!sessionOp) {
+            ctx.ide = values.has("workspace_ide") ? workspace::resolved(path(str(values, "workspace_ide")))
+                                                  : hostRoot();
+            require(fs::is_regular_file(ctx.ide / L"炫彩IDE.exe"),
+                    "IDE installation does not contain 炫彩IDE.exe");
+            for (auto key : {"workspace_project", "project_file", "target_project"})
+                if (values.has(key)) {
+                    auto candidate = workspace::resolved(path(str(values, key)));
+                    require(ctx.project.empty() || samePath(ctx.project, candidate),
+                            "Conflicting project arguments");
+                    ctx.project = candidate;
+                }
+            if (ctx.project.empty())
+                ctx.project = session.project;
+            if (ctx.project.empty() && sessionName == "default") {
+                auto current = instance::currentProjectFile();
+                if (!current.empty())
+                    ctx.project = path(current);
+            }
+            if (!ctx.project.empty()) {
+                Project check(ctx.project);
+            }
         }
         J result;
         if (op == "status") {
@@ -113,18 +113,17 @@ std::string call(const std::string &name, const J &args, bool &isError) {
             result.set("workspace_tools", 62);
         } else if (sessionOp) {
             result = object();
-            if (op == "session_undo") {
-                require(session.cursor > 1, "No earlier project selection");
+            if (op == "session_undo" || op == "session_redo") {
+                bool undo = op == "session_undo";
+                if (undo)
+                    require(session.cursor > 1, "No earlier project selection");
+                else
+                    require(session.cursor < session.history.size(), "No later project selection");
+                auto next = undo ? session.cursor - 1 : session.cursor + 1;
+                Project target(session.history[next - 1]);
                 if (!ctx.dry) {
-                    --session.cursor;
-                    session.project = session.history[session.cursor - 1];
-                }
-            }
-            if (op == "session_redo") {
-                require(session.cursor < session.history.size(), "No later project selection");
-                if (!ctx.dry) {
-                    ++session.cursor;
-                    session.project = session.history[session.cursor - 1];
+                    session.project = target.file;
+                    session.cursor = next;
                 }
             }
             result.set("project", session.project.empty() ? J() : J(pathText(session.project)));

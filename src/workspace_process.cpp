@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bcrypt.h>
+#include <condition_variable>
 #include <functional>
 #include <future>
 #include <regex>
@@ -36,7 +37,7 @@ struct Internet {
     }
     Internet(const Internet &) = delete;
 };
-std::mutex jobsMutex;
+std::mutex processMutex;
 std::set<HANDLE> jobs;
 bool stoppingJobs = false;
 std::wstring quote(const std::wstring &s) {
@@ -124,6 +125,7 @@ struct Child {
     bool debug = false, exited = false, terminated = false, unhandled = false, initialBreakpoint = false;
     DWORD exitCode = STILL_ACTIVE;
     std::string debugText;
+    bool outputLimitReached = false;
     Child(const fs::path &exe, const std::vector<std::string> &args, const fs::path &cwd, Desktop &desktop,
           const std::map<std::wstring, std::wstring> &env, bool debugging)
         : job(CreateJobObjectW(nullptr, nullptr)), debug(debugging) {
@@ -142,6 +144,10 @@ struct Child {
         startup.dwFlags = STARTF_USESHOWWINDOW;
         startup.wShowWindow = SW_SHOWNORMAL;
         PROCESS_INFORMATION pi = {};
+        {
+            std::lock_guard<std::mutex> lock(processMutex);
+            require(!stoppingJobs, "Plugin is closing");
+        }
         require(!!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE,
                                  CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT |
                                      (debug ? DEBUG_ONLY_THIS_PROCESS : 0),
@@ -154,19 +160,21 @@ struct Child {
             TerminateProcess(process.h, 1);
             throw std::runtime_error("Cannot assign selected child to job");
         }
-        {
-            std::lock_guard<std::mutex> lock(jobsMutex);
-            require(!stoppingJobs, "Plugin is closing");
-            jobs.insert(job.h);
+        std::unique_lock<std::mutex> lock(processMutex);
+        if (stoppingJobs) {
+            lock.unlock();
+            kill();
+            throw std::runtime_error("Plugin is closing");
         }
+        jobs.insert(job.h);
         if (ResumeThread(thread.h) == DWORD(-1)) {
-            std::lock_guard<std::mutex> lock(jobsMutex);
             jobs.erase(job.h);
-            TerminateJobObject(job.h, 1);
+            lock.unlock();
+            kill();
             throw std::runtime_error("Cannot resume selected child");
         }
     }
-    void pump(DWORD wait = 20) {
+    void pump(DWORD wait = 20, bool collectOutput = true) {
         if (debug && !exited) {
             DEBUG_EVENT event = {};
             if (WaitForDebugEventEx(&event, wait)) {
@@ -177,19 +185,19 @@ struct Child {
                         ContinueDebugEvent(event.dwProcessId, event.dwThreadId, status);
                     }
                 } continuation{event};
-                if (event.dwDebugEventCode == OUTPUT_DEBUG_STRING_EVENT) {
+                if (collectOutput && !outputLimitReached && event.dwDebugEventCode == OUTPUT_DEBUG_STRING_EVENT) {
                     auto &d = event.u.DebugString;
                     size_t n = d.nDebugStringLength;
                     std::string raw(n, '\0');
                     SIZE_T got = 0;
                     if (n && ReadProcessMemory(process.h, d.lpDebugStringData, raw.data(), n, &got)) {
+                        std::wstring text;
                         if (d.fUnicode) {
-                            std::wstring text(got / 2, L'\0');
+                            text.resize(got / 2);
                             memcpy(text.data(), raw.data(), text.size() * 2);
                             auto end = text.find(L'\0');
                             if (end != std::wstring::npos)
                                 text.resize(end);
-                            debugText += utf8(text);
                         } else {
                             raw.resize(got);
                             auto end = raw.find('\0');
@@ -197,10 +205,15 @@ struct Child {
                                 raw.resize(end);
                             int chars =
                                 MultiByteToWideChar(CP_ACP, 0, raw.data(), (int)raw.size(), nullptr, 0);
-                            std::wstring text(chars, 0);
+                            text.resize(chars);
                             MultiByteToWideChar(CP_ACP, 0, raw.data(), (int)raw.size(), text.data(), chars);
-                            debugText += utf8(text);
                         }
+                        auto chunk = utf8(text);
+                        if (chunk.size() > 4 * 1024 * 1024 - debugText.size()) {
+                            outputLimitReached = true;
+                            throw std::runtime_error("Debug output exceeds limit");
+                        }
+                        debugText += chunk;
                     }
                 } else if (event.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT) {
                     if (event.u.CreateProcessInfo.hFile)
@@ -222,46 +235,42 @@ struct Child {
                             unhandled = true;
                     }
                 }
-                require(debugText.size() <= 4 * 1024 * 1024, "Debug output exceeds limit");
             }
-        } else if (!debug) {
-            WaitForSingleObject(process.h, wait);
+        } else if (!debug && WaitForSingleObject(process.h, wait) == WAIT_OBJECT_0) {
             GetExitCodeProcess(process.h, &exitCode);
-            exited = exitCode != STILL_ACTIVE;
+            exited = true;
         }
     }
-    void kill() {
+    void kill() noexcept {
         if (!exited) {
             terminated = true;
             TerminateJobObject(job.h, 1);
             auto until = GetTickCount64() + 5000;
             while (!exited && GetTickCount64() < until)
-                pump(20);
+                pump(20, false);
         }
     }
     ~Child() {
-        try {
-            kill();
-        } catch (...) {
-        }
+        kill();
         if (debug && !exited)
             DebugActiveProcessStop(pid);
-        std::lock_guard<std::mutex> lock(jobsMutex);
+        std::lock_guard<std::mutex> lock(processMutex);
         jobs.erase(job.h);
     }
 };
-std::vector<HWND> windows(Child &child, Desktop &desktop) {
+std::vector<HWND> windows(Child &child, Desktop &desktop, HWND known = nullptr) {
     struct State {
         DWORD pid;
+        HWND known;
         std::vector<HWND> out;
-    } state{child.pid};
+    } state{child.pid, known};
     EnumDesktopWindows(
         desktop.handle,
         [](HWND hwnd, LPARAM arg) -> BOOL {
             auto &s = *(State *)arg;
             DWORD pid = 0;
             GetWindowThreadProcessId(hwnd, &pid);
-            if (pid == s.pid && IsWindowVisible(hwnd) && !GetWindow(hwnd, GW_OWNER))
+            if (pid == s.pid && (hwnd == s.known || (IsWindowVisible(hwnd) && !GetWindow(hwnd, GW_OWNER))))
                 s.out.push_back(hwnd);
             return TRUE;
         },
@@ -353,8 +362,6 @@ struct PrivateIde {
     J identity;
     std::atomic<ULONGLONG> touched{0};
     double idle = 1800;
-    Handle stopping{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
-    std::thread monitor;
     PrivateIde(const fs::path &installation, const fs::path &selected, const fs::path &state,
                double idleTimeout)
         : stateDirectory(state), project(selected), idle(idleTimeout) {
@@ -483,18 +490,27 @@ struct PrivateIde {
         child->pump(0);
         if (child->exited)
             return;
-        identity = http(number(identity, "port"), L"/health", nullptr, str(identity, "instanceId"), 1000);
+        try {
+            auto health = http(number(identity, "port"), L"/health", nullptr, str(identity, "instanceId"), 1000);
+            if (number(health, "pid") == (int)child->pid && str(health, "instanceId") == str(identity, "instanceId"))
+                identity = std::move(health);
+        } catch (const std::exception &) {
+        }
         auto posted = std::async(std::launch::async, [this] {
             ThreadDesktop selected(desktop.handle);
             HWND hwnd = (HWND)(uintptr_t)get(identity, "hwnd").asNum();
+            auto candidates = windows(*child, desktop, hwnd);
+            if (std::find(candidates.begin(), candidates.end(), hwnd) == candidates.end())
+                hwnd = candidates.size() == 1 ? candidates.front() : nullptr;
             DWORD owner = 0;
-            if (hwnd)
-                GetWindowThreadProcessId(hwnd, &owner);
-            require(owner == child->pid, "Private IDE main window identity changed");
-            require(!!PostMessageW(hwnd, WM_CLOSE, 0, 0),
-                    "Cannot close private IDE window: " + std::to_string(GetLastError()));
+            return hwnd && GetWindowThreadProcessId(hwnd, &owner) && owner == GetProcessId(child->process.h) &&
+                   PostMessageW(hwnd, WM_CLOSE, 0, 0);
         });
-        posted.get();
+        if (!posted.get()) {
+            child->pump(0);
+            require(child->exited, "Cannot identify or close private IDE window on its desktop");
+            return;
+        }
         auto until = GetTickCount64() + 15000;
         while (!child->exited && GetTickCount64() < until)
             child->pump(50);
@@ -507,30 +523,10 @@ struct PrivateIde {
             throw std::runtime_error("Private IDE did not exit normally: " + details.dump());
         }
     }
-    void monitorIdle() {
-        monitor = std::thread([this] {
-            while (WaitForSingleObject(stopping.h, 500) == WAIT_TIMEOUT) {
-                std::lock_guard<std::recursive_mutex> lock(access);
-                if (GetTickCount64() - touched.load() < (ULONGLONG)(idle * 1000))
-                    continue;
-                try {
-                    close();
-                    persist("stopped");
-                } catch (...) {
-                    child->kill();
-                    try {
-                        persist("terminated");
-                    } catch (...) {
-                    }
-                }
-                return;
-            }
-        });
+    bool expired() const {
+        return GetTickCount64() - touched.load() >= (ULONGLONG)(idle * 1000);
     }
     ~PrivateIde() {
-        SetEvent(stopping.h);
-        if (monitor.joinable())
-            monitor.join();
         try {
             close();
         } catch (...) {
@@ -544,8 +540,83 @@ struct PrivateIde {
         }
     }
 };
-std::mutex privateMutex;
 std::map<std::string, std::shared_ptr<PrivateIde>> privateInstances;
+std::condition_variable processChanged;
+std::thread idleReaper;
+unsigned starting = 0;
+struct PrivateStart {
+    PrivateStart() {
+        std::lock_guard<std::mutex> lock(processMutex);
+        require(!stoppingJobs, "Plugin is closing");
+        ++starting;
+    }
+    ~PrivateStart() {
+        std::lock_guard<std::mutex> lock(processMutex);
+        --starting;
+        processChanged.notify_all();
+    }
+};
+void reapIdle() {
+    while (true) {
+        std::map<std::string, std::shared_ptr<PrivateIde>> candidates;
+        {
+            std::unique_lock<std::mutex> lock(processMutex);
+            if (processChanged.wait_for(lock, std::chrono::milliseconds(500), [] { return stoppingJobs; }))
+                return;
+            for (auto &entry : privateInstances)
+                if (entry.second->expired())
+                    candidates.insert(entry);
+        }
+        for (auto &entry : candidates) {
+            {
+                std::lock_guard<std::mutex> lock(processMutex);
+                if (stoppingJobs)
+                    return;
+            }
+            auto &ide = entry.second;
+            {
+                std::unique_lock<std::recursive_mutex> lock(ide->access, std::try_to_lock);
+                if (!lock || !ide->expired())
+                    continue;
+                try {
+                    ide->close();
+                    ide->persist("stopped");
+                } catch (...) {
+                    ide->child->kill();
+                    try {
+                        ide->persist("terminated");
+                    } catch (...) {
+                    }
+                }
+            }
+            std::lock_guard<std::mutex> lock(processMutex);
+            auto current = privateInstances.find(entry.first);
+            if (current != privateInstances.end() && current->second == ide)
+                privateInstances.erase(current);
+        }
+    }
+}
+J publishPrivate(const std::string &key, const std::shared_ptr<PrivateIde> &ide) {
+    {
+        std::lock_guard<std::mutex> lock(processMutex);
+        require(!stoppingJobs, "Plugin is closing");
+    }
+    auto result = ide->state("running");
+    auto record = ide->stateDirectory / L"instance.json";
+    write(record, result.dump());
+    try {
+        std::lock_guard<std::mutex> lock(processMutex);
+        require(!stoppingJobs, "Plugin is closing");
+        if (!idleReaper.joinable())
+            idleReaper = std::thread(reapIdle);
+        require(privateInstances.emplace(key, ide).second, "Private IDE session directory already owned");
+    } catch (...) {
+        std::error_code ignored;
+        fs::remove(record, ignored);
+        throw;
+    }
+    return result;
+}
 fs::path defaultInstances() {
     wchar_t temp[32768];
     GetTempPathW(32768, temp);
@@ -556,8 +627,11 @@ J parseCompiler(const std::string &output) {
     std::istringstream stream(output);
     std::vector<std::string> lines;
     std::string line;
-    while (std::getline(stream, line))
+    while (std::getline(stream, line)) {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
         lines.push_back(line);
+    }
     std::regex xc("(解析|检查)错误:\\s*(.+?)\\(([0-9]+)\\),\\s*列\\(([0-9]+)-([0-9]+)\\)"),
         cpp("^\\s*(.*?)\\s*:\\s*(fatal "
             "error|error|warning|致命错误|错误|警告)\\s+([A-Z]+[0-9]+)\\s*:\\s*(.*)$");
@@ -971,16 +1045,21 @@ J runtime(Context &c) {
     DWORD sequence = 0;
     size_t boundary = 0;
     std::string failure;
-    auto wait = [&](const std::function<bool()> &predicate, double seconds, bool allowExit = false) {
-        auto until = std::min(deadline, GetTickCount64() + (ULONGLONG)(seconds * 1000));
+    auto remaining = [](ULONGLONG until) -> DWORD {
+        auto now = GetTickCount64();
+        return now < until ? (DWORD)(until - now) : 0;
+    };
+    auto wait = [&](const std::function<bool()> &predicate, ULONGLONG until, bool allowExit = false) {
         while (true) {
-            child.pump(20);
+            auto budget = remaining(until);
+            require(budget, "Runtime step timed out");
+            child.pump(std::min<DWORD>(20, budget));
+            require(remaining(until), "Runtime step timed out");
             if (predicate())
                 return;
             require(allowExit || !child.exited, "Program exited before requested state");
-            require(GetTickCount64() < until, "Runtime step timed out");
             if (child.exited)
-                Sleep(10);
+                Sleep(std::min<DWORD>(10, remaining(until)));
         }
     };
     auto verify = [&] {
@@ -988,29 +1067,44 @@ J runtime(Context &c) {
         require(hwnd && IsWindow(hwnd) && GetWindowThreadProcessId(hwnd, &owner) && owner == child.pid,
                 "Target window no longer belongs to this run");
     };
-    auto send = [&](RuntimeRequest request, double seconds) {
+    auto send = [&](RuntimeRequest request, ULONGLONG until) {
         verify();
         request.sequence = ++sequence;
         wcscpy_s(request.token, wide(desktop.token).c_str());
-        auto task = std::async(std::launch::async, [&, request, seconds] {
-            ThreadDesktop selected(desktop.handle);
+        std::packaged_task<bool()> dispatch([=, handle = desktop.handle] {
+            ThreadDesktop selected(handle);
+            auto budget = remaining(until);
+            if (!budget)
+                return false;
             COPYDATASTRUCT data = {0x58435431, sizeof(request), (void *)&request};
             DWORD_PTR answer = 0;
-            LRESULT ok =
-                SendMessageTimeoutW(hwnd, WM_COPYDATA, 0, (LPARAM)&data, SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
-                                    (UINT)std::max(1.0, seconds * 1000), &answer);
+            LRESULT ok = SendMessageTimeoutW(hwnd, WM_COPYDATA, 0, (LPARAM)&data,
+                                             SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT | SMTO_BLOCK, budget, &answer);
             return ok && answer == (request.operation == 1 ? 0x58435431u : 1u);
         });
-        while (task.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
-            child.pump(20);
-        require(task.get(), "Native automation bridge rejected the request");
+        auto result = dispatch.get_future();
+        std::thread sender(std::move(dispatch));
+        try {
+            while (result.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+                auto budget = remaining(until);
+                require(budget, "Runtime step timed out");
+                child.pump(std::min<DWORD>(20, budget));
+            }
+        } catch (...) {
+            child.kill();
+            sender.join();
+            throw;
+        }
+        sender.join();
+        require(remaining(until), "Runtime step timed out");
+        require(result.get(), "Native automation bridge rejected the request");
         return sequence;
     };
     try {
         int index = 0;
         for (auto &step : get(scenario, "steps").items()) {
             auto action = str(step, "action");
-            double timeout = get(step, "timeout").asNum(5);
+            auto until = std::min(deadline, GetTickCount64() + (ULONGLONG)(get(step, "timeout").asNum(5) * 1000));
             J row = object();
             row.set("action", action);
             row.set("index", index);
@@ -1028,35 +1122,35 @@ J runtime(Context &c) {
                         hwnd = matches[0];
                         return true;
                     },
-                    timeout);
+                    until);
                 RuntimeRequest request;
                 request.operation = 1;
-                send(request, timeout);
+                send(request, until);
             } else if (action == "assert_debug") {
                 auto start = flag(step, "after_action", true) ? boundary : 0;
                 wait(
                     [&] {
                         return child.debugText.substr(start).find(str(step, "contains")) != std::string::npos;
                     },
-                    timeout);
+                    until);
                 row.set("matched", str(step, "contains"));
             } else if (action == "assert_title") {
                 verify();
-                wait([&] { return title(hwnd).find(str(step, "contains")) != std::string::npos; }, timeout);
+                wait([&] { return title(hwnd).find(str(step, "contains")) != std::string::npos; }, until);
                 row.set("title", title(hwnd));
             } else if (action == "wait") {
-                auto until = GetTickCount64() + (ULONGLONG)(get(step, "seconds").asNum() * 1000);
-                wait([&] { return GetTickCount64() >= until; }, get(step, "seconds").asNum() + .2);
+                auto wake = GetTickCount64() + (ULONGLONG)(get(step, "seconds").asNum() * 1000);
+                wait([&] { return GetTickCount64() >= wake; }, step.has("timeout") ? until : deadline);
             } else if (action == "wait_exit")
-                wait([&] { return child.exited; }, timeout, true);
+                wait([&] { return child.exited; }, until, true);
             else if (action == "close") {
                 verify();
                 require(!!PostMessageW(hwnd, WM_CLOSE, 0, 0), "Cannot close target window");
-                wait([&] { return child.exited; }, timeout, true);
+                wait([&] { return child.exited; }, until, true);
             } else if (action == "screenshot") {
                 RuntimeRequest request;
                 request.operation = 5;
-                auto seq = send(request, timeout);
+                auto seq = send(request, until);
                 auto name = std::to_string(index) + "-" + str(step, "name") + ".png";
                 auto frame =
                     png(directory / path("capture-" + std::to_string(seq) + ".bmp"), directory / path(name));
@@ -1082,16 +1176,16 @@ J runtime(Context &c) {
                     request.operation = 4;
                     request.key = keys.at(str(step, "key"));
                 }
-                send(request, timeout);
-                auto until = GetTickCount64() + 150;
-                wait([&] { return GetTickCount64() >= until; }, timeout);
+                send(request, until);
+                auto wake = GetTickCount64() + 150;
+                wait([&] { return GetTickCount64() >= wake; }, until);
             }
             row.set("ok", true);
             steps.push(row);
             ++index;
         }
         if (scenario.isNull())
-            wait([&] { return child.exited; }, get(a, "timeout").asNum(30), true);
+            wait([&] { return child.exited; }, deadline, true);
         require(child.exited && child.exitCode == (DWORD)expected && !child.unhandled,
                 "Unexpected exit code or unhandled exception");
     } catch (const std::exception &e) {
@@ -1144,23 +1238,22 @@ J processTool(const std::string &op, Context &c) {
             r.set("directory", pathText(directory));
             return r;
         }
-        fs::create_directories(directory);
+        PrivateStart startingInstance;
+        require(fs::create_directories(directory), "Private IDE session directory already exists");
         auto ide =
             std::make_shared<PrivateIde>(c.ide, selected, directory, get(c.args, "idle_timeout").asNum(1800));
         ide->ready(get(c.args, "timeout").asNum(120));
-        ide->persist("running");
-        {
-            std::lock_guard<std::mutex> lock(privateMutex);
-            privateInstances[lower(pathText(directory))] = ide;
-        }
-        ide->monitorIdle();
-        return ide->state("running");
+        return publishPrivate(lower(pathText(directory)), ide);
     }
     if (op == "ide_list") {
         auto root = c.args.has("root") ? workspace::resolved(path(str(c.args, "root"))) : defaultInstances();
         J result = object(), items = array();
-        std::lock_guard<std::mutex> lock(privateMutex);
-        for (auto &pair : privateInstances)
+        decltype(privateInstances) snapshot;
+        {
+            std::lock_guard<std::mutex> lock(processMutex);
+            snapshot = privateInstances;
+        }
+        for (auto &pair : snapshot)
             if (within(pair.second->stateDirectory, root))
                 items.push(pair.second->state("running"));
         result.set("instances", items);
@@ -1171,7 +1264,7 @@ J processTool(const std::string &op, Context &c) {
         auto key = lower(pathText(workspace::resolved(path(str(c.args, "instance")))));
         std::shared_ptr<PrivateIde> ide;
         {
-            std::lock_guard<std::mutex> lock(privateMutex);
+            std::lock_guard<std::mutex> lock(processMutex);
             auto it = privateInstances.find(key);
             require(it != privateInstances.end(), "Instance is not owned by this DLL process");
             ide = it->second;
@@ -1180,7 +1273,7 @@ J processTool(const std::string &op, Context &c) {
             if (!c.dry) {
                 ide->close();
                 ide->persist("stopped");
-                std::lock_guard<std::mutex> lock(privateMutex);
+                std::lock_guard<std::mutex> lock(processMutex);
                 privateInstances.erase(key);
             }
             return ide->state("stopped");
@@ -1285,16 +1378,21 @@ J processTool(const std::string &op, Context &c) {
     throw std::runtime_error("Unknown native process operation: " + op);
 }
 void stopProcesses() {
+    std::map<std::string, std::shared_ptr<PrivateIde>> owned;
+    std::thread reaper;
     {
-        std::lock_guard<std::mutex> lock(jobsMutex);
+        std::lock_guard<std::mutex> lock(processMutex);
         stoppingJobs = true;
         for (auto job : jobs)
             TerminateJobObject(job, 1);
-    }
-    std::map<std::string, std::shared_ptr<PrivateIde>> owned;
-    {
-        std::lock_guard<std::mutex> lock(privateMutex);
         owned.swap(privateInstances);
+        reaper = std::move(idleReaper);
     }
+    processChanged.notify_all();
+    if (reaper.joinable())
+        reaper.join();
+    owned.clear();
+    std::unique_lock<std::mutex> lock(processMutex);
+    processChanged.wait(lock, [] { return starting == 0; });
 }
 } // namespace workspace

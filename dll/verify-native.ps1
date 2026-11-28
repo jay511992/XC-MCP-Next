@@ -1,7 +1,12 @@
 param([Parameter(Mandatory)][string]$Dll,
-    [string]$IdeRoot = $(if ($env:XC_IDE_ROOT) { $env:XC_IDE_ROOT } else { 'I:\xcide' }))
+    [string]$IdeRoot = $(if ($env:XC_IDE_ROOT) { $env:XC_IDE_ROOT } else { 'I:\xcide' }),
+    [string]$ReportPath = '')
 $ErrorActionPreference = 'Stop'
 $Dll = (Resolve-Path -LiteralPath $Dll).Path
+if (-not $ReportPath) {
+    $ReportPath = Join-Path ((Split-Path -Parent $Dll) + '.build') 'plug_xcmcp.native-audit.json'
+}
+$ReportPath = [IO.Path]::GetFullPath($ReportPath)
 $bytes = [IO.File]::ReadAllBytes($Dll)
 $pe = [BitConverter]::ToInt32($bytes, 60)
 if ([BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes,$pe+4) -ne 0x8664) { throw 'Expected AMD64 PE DLL.' }
@@ -40,5 +45,6 @@ if ($resourceRva) {
     }
 }
 $audit = [ordered]@{status='passed'; backend='native C++'; sha256=(Get-FileHash -LiteralPath $Dll).Hash.ToLowerInvariant(); bytes=$bytes.Length; imports=$dependencies; resource_types=$resourceTypes; interpreter_markers=$false; embedded_runtime_resource=$false}
-$audit | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath ([IO.Path]::ChangeExtension($Dll,'.native-audit.json')) -Encoding utf8
+New-Item -ItemType Directory -Path (Split-Path -Parent $ReportPath) -Force | Out-Null
+$audit | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $ReportPath -Encoding utf8
 $audit | ConvertTo-Json -Depth 4

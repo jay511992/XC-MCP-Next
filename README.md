@@ -281,7 +281,18 @@ pwsh -File dll/build.ps1 -IdeRoot I:/xcide
 pwsh -File dll/verify-native.ps1 -Dll out/native-dll/plug_xcmcp.dll
 ```
 
-`dll/build.ps1` 默认输出 `out/native-dll/plug_xcmcp.dll`；`-OutputDirectory` 可指定目录。也可使用 `build.bat`，输出 `out/plug_xcmcp.dll`，同样包含全部 92 个工具。构建不会自动替换已安装插件。
+`dll/build.ps1` 和 `build.bat` 均输出 `out/native-dll/plug_xcmcp.dll`，包含全部 92 个工具。DLL 独占输出目录；中间文件、构建报告和二进制审计放在同级的 `out/native-dll.build/`。构建不会自动替换已安装插件。
+
+```text
+out/
+  native-dll/
+    plug_xcmcp.dll          # 可直接复制到 IDE 插件目录
+  native-dll.build/         # .obj、.lib、.exp 和 JSON 报告
+  single-dll/               # 打包后的 DLL、安装说明与配置
+  xc-mcp-next-single-dll-win-x64.zip
+```
+
+`-OutputDirectory` 可指定 DLL 目录，对应中间目录为同级的 `<目录名>.build/`；`-CompileOnly` 只在中间目录生成目标文件。`verify-native.ps1` 默认也将审计写入该中间目录，可用 `-ReportPath` 单独指定报告路径。
 
 开发验收使用 Python 测试驱动和参考 CLI 创建隔离夹具；它们不参与 DLL 的构建、发行或运行：
 
@@ -290,7 +301,7 @@ python -I -B -X utf8 test/test_single_dll_functional.py --dll out/native-dll/plu
 pwsh -File dll/package.ps1 -Dll out/native-dll/plug_xcmcp.dll -FunctionalReport out/functional/<本次运行>/report.json
 ```
 
-打包只接受与该 DLL 的 SHA-256 一致且 92/92 工具通过的报告，生成 `out/single-dll/` 与 `out/xc-mcp-next-single-dll-win-x64.zip`。ZIP 包含 DLL、构建/二进制审计、安装说明、HTTP 配置和 `verification/` 中的调用记录及截图。
+打包从同级的 `<目录名>.build/` 读取构建报告，也兼容旧版 DLL 旁的报告，可用 `-BuildReport` 显式指定。打包只接受与该 DLL 的 SHA-256 一致的构建报告及 92/92 工具通过的实测报告，生成 `out/single-dll/` 与 `out/xc-mcp-next-single-dll-win-x64.zip`。ZIP 包含 DLL、构建/二进制审计、安装说明、HTTP 配置和 `verification/` 中的调用记录及截图。
 
 ## 验证记录
 

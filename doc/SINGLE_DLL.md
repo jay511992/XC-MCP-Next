@@ -38,7 +38,8 @@
 
 - 发行 DLL：`out/single-dll/plug_xcmcp.dll`
 - ZIP：`out/xc-mcp-next-single-dll-win-x64.zip`
-- 构建输出：`dll/build.ps1` → `out/native-dll`；`build.bat` → `out`，均为 92 工具原生版。
+- 构建 DLL：`dll/build.ps1` 与 `build.bat` 统一生成 `out/native-dll/plug_xcmcp.dll`，该目录只存放 DLL，均为 92 工具原生版。
+- 中间文件与报告：`out/native-dll.build/`，包含 `.obj`、`.lib`、`.exp`、构建 JSON 和二进制审计 JSON。
 - 证据：ZIP 中的 `verification/`，包含与 DLL 哈希对应的报告、请求/响应和截图。
 
 插件退出时终止其 Job 中仍运行的子进程。私有 IDE 副本使用临时目录和安装资源目录联接；清理时仅删除本插件创建的副本/联接。私有实例记录和用户指定的运行报告目录可保留用于排查。卸载时关闭 IDE 后移走 DLL。
@@ -55,6 +56,8 @@ pwsh -File dll/verify-native.ps1 -Dll out/native-dll/plug_xcmcp.dll
 python -I -B -X utf8 test/test_single_dll_functional.py --dll out/native-dll/plug_xcmcp.dll
 pwsh -File dll/package.ps1 -FunctionalReport out/functional/<本次运行>/report.json
 ```
+
+`-OutputDirectory` 指定 DLL 目录，中间文件和报告放到同级的 `<目录名>.build/`；`-CompileOnly` 仅生成中间文件。二进制审计可用 `-ReportPath` 指定报告路径。打包默认读取同级中间目录的构建报告，兼容旧版 DLL 旁的报告，也支持 `-BuildReport` 显式指定。
 
 Python 仅用于开发测试驱动和参考夹具，DLL 构建、发行和运行均不使用它。测试 IDE 的 PATH 不含 Python，外部 CLI 与 Python 环境被置为无效路径。测试另外采样 IDE 子进程、检查无解释器释放目录，并用原生二进制审计检查导入和解释器标记。
 

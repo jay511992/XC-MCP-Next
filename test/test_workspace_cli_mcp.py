@@ -145,7 +145,7 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
         spec = importlib.util.spec_from_file_location("bundle_instances", ADAPTER.parent / "instances.py")
         instances = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(instances)
-        plugin = Path(os.environ.get("XCIDE_WORKSPACE_PLUGIN", ROOT / "out/plug_xcmcp.dll"))
+        plugin = Path(os.environ.get("XCIDE_WORKSPACE_PLUGIN", ROOT / "out/native-dll/plug_xcmcp.dll"))
         self.assertTrue(plugin.is_file(), "Build plug_xcmcp.dll first")
         installation = projects.resolve_ide_root(None)
         async with self.client() as client:

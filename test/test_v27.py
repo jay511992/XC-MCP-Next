@@ -28,7 +28,7 @@ def mkreq(url, data=None, headers=None, method=None):
     return urllib.request.Request(url, data=data, headers=headers, method=method)
 
 
-DLL_SRC = r"I:\炫彩ide\xc-plugin\XC-MCP-Next\out\plug_xcmcp.dll"
+DLL_SRC = r"I:\炫彩ide\xc-plugin\XC-MCP-Next\out\native-dll\plug_xcmcp.dll"
 DLL_DST = r"I:\炫彩ide\data\plug\plug_xcmcp.dll"
 EXE = r"I:\炫彩ide\炫彩IDE.exe"
 PROJ = r"E:\AIWork\gw2\插件启动器\启动器\启动器.xcproj"

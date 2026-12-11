@@ -1,0 +1,4439 @@
+{
+  "baseline": {
+    "product": "XC-MCP-Next",
+    "cpp_version": "1.4.0",
+    "mcp_protocol_version": "2024-11-05",
+    "http_endpoint": "http://127.0.0.1:18766/mcp",
+    "advertised_total": 92,
+    "advertised_live": 30,
+    "advertised_workspace": 62,
+    "source_contract": "C++ native DLL; current source snapshot; tool schemas preserve tools/list definitions byte-semantically as parsed JSON."
+  },
+  "counts": {
+    "total": 92,
+    "xc": 30,
+    "xcide": 62
+  },
+  "tools": [
+    {
+      "name": "xc_status",
+      "group": "status",
+      "description": null,
+      "inputSchema": {
+        "type": "object"
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_status"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_get_project",
+      "group": "status",
+      "description": null,
+      "inputSchema": {
+        "type": "object"
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_get_project"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_parse_status",
+      "group": "status",
+      "description": null,
+      "inputSchema": {
+        "type": "object"
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_parse_status"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_reset_parse_count",
+      "group": "status",
+      "description": null,
+      "inputSchema": {
+        "type": "object"
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_reset_parse_count"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_server",
+      "group": "service",
+      "description": "start|stop|status",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "start",
+              "stop",
+              "status"
+            ]
+          }
+        }
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_server"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_ide_log",
+      "group": "service",
+      "description": "写一行到 IDE 面板",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ]
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_ide_log"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_build",
+      "group": "build",
+      "description": null,
+      "inputSchema": {
+        "type": "object"
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_build"
+      },
+      "source_behavior": "Only confirms compilation command dispatch, not compilation success; real IDE and compatible build command required."
+    },
+    {
+      "name": "xc_menu_cmd",
+      "group": "build",
+      "description": "compile|recompile|compile_all",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string",
+            "enum": [
+              "compile",
+              "recompile",
+              "compile_all"
+            ]
+          },
+          "menu_id": {
+            "type": "integer"
+          }
+        }
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_menu_cmd"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_get_output",
+      "group": "diagnostics",
+      "description": "调试输出窗格",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "tailLines": {
+            "type": "integer"
+          },
+          "clear": {
+            "type": "boolean"
+          },
+          "maxChars": {
+            "type": "integer"
+          }
+        }
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_get_output"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_get_dialogs",
+      "group": "diagnostics",
+      "description": "当前错误提示弹窗;只读,无历史",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "maxChars": {
+            "type": "integer",
+            "default": 16000,
+            "minimum": 128,
+            "maximum": 65536
+          }
+        },
+        "additionalProperties": false
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_get_dialogs"
+      },
+      "source_behavior": "Read-only; only maxChars accepted (128..65536 integer). Result includes complete/dialogs/errors and may report availability/timeout errors."
+    },
+    {
+      "name": "xc_save_all",
+      "group": "editor",
+      "description": null,
+      "inputSchema": {
+        "type": "object"
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_save_all"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_read_file",
+      "group": "files",
+      "description": "读文本;限工程目录",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "allowOutsideProject": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_read_file"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_editor_get",
+      "group": "editor",
+      "description": null,
+      "inputSchema": {
+        "type": "object"
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_editor_get"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_editor_set",
+      "group": "editor",
+      "description": "写盘;留BOM/CRLF",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "bom": {
+            "type": "string"
+          },
+          "allowOutsideProject": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "text"
+        ]
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_editor_set"
+      },
+      "source_behavior": "Writes disk, not editor buffer; optional bom accepts boolean or strings 1/0,true/false,yes/no,on/off despite schema type string."
+    },
+    {
+      "name": "xc_new_file",
+      "group": "files",
+      "description": "按type建模板",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_new_file"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_add_file",
+      "group": "files",
+      "description": null,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "open": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_add_file"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_add_dir_files",
+      "group": "files",
+      "description": "按扩展名批量加",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "dir": {
+            "type": "string"
+          },
+          "ext": {
+            "type": "string"
+          },
+          "open": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_add_dir_files"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_list_projects",
+      "group": "project",
+      "description": null,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "root": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "root"
+        ]
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_list_projects"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_open_in_ide",
+      "group": "project",
+      "description": null,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_open_in_ide"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_tree_probe",
+      "group": "project_tree",
+      "description": "dump|select|clean",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_tree_probe"
+      },
+      "source_behavior": "Requires current IDE project. action defaults to dump; select returns selected:false and a note (no interactive tree selection); schema does not constrain action."
+    },
+    {
+      "name": "xc_symbol",
+      "group": "symbols",
+      "description": null,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "lineno": {
+            "type": "integer"
+          }
+        }
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_symbol"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_goto_function",
+      "group": "symbols",
+      "description": null,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "root": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_goto_function"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_list_functions",
+      "group": "symbols",
+      "description": null,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "filter": {
+            "type": "string"
+          },
+          "root": {
+            "type": "string"
+          }
+        }
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_list_functions"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_module_info",
+      "group": "modules",
+      "description": null,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_module_info"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_module_list",
+      "group": "modules",
+      "description": null,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer"
+          },
+          "all": {
+            "type": "boolean"
+          },
+          "projectOnly": {
+            "type": "boolean"
+          },
+          "withDeps": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_module_list"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_module_search",
+      "group": "modules",
+      "description": "dependsOn反查依赖",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "dependsOn": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "all": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_module_search"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_module_add",
+      "group": "modules",
+      "description": null,
+      "inputSchema": {},
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_module_add"
+      },
+      "source_behavior": "Requires active/supplied project and module selector; schema is {} despite handler requiring file or name and project access."
+    },
+    {
+      "name": "xc_module_remove",
+      "group": "modules",
+      "description": null,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          }
+        }
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_module_remove"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_module_create",
+      "group": "modules",
+      "description": "生成module_xxx.h/.cpp",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "alias": {
+            "type": "string"
+          },
+          "author": {
+            "type": "string"
+          },
+          "remark": {
+            "type": "string"
+          },
+          "dir": {
+            "type": "string"
+          },
+          "subdir": {
+            "type": "string"
+          },
+          "location": {
+            "type": "string",
+            "enum": [
+              "project",
+              "dev",
+              "main"
+            ]
+          },
+          "libs": {
+            "type": "string"
+          },
+          "libs86": {
+            "type": "string"
+          },
+          "dlls": {
+            "type": "string"
+          },
+          "dlls86": {
+            "type": "string"
+          },
+          "includes": {
+            "type": "string"
+          },
+          "addToProject": {
+            "type": "boolean"
+          },
+          "force": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_module_create"
+      },
+      "source_behavior": "See handler named in source reference; the advertised schema is not a uniform runtime validator. Tool-specific coercion, defaults, and business errors are in src/tools.cpp."
+    },
+    {
+      "name": "xc_probe_cmd",
+      "group": "probe",
+      "description": "需allow_unsafe+confirm",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cmd_id": {
+            "type": "integer"
+          },
+          "arg0": {
+            "type": "integer"
+          },
+          "allow_unsafe": {
+            "type": "boolean"
+          },
+          "confirm": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cmd_id"
+        ]
+      },
+      "ide_dependency": "live IDE process and compatible plugin ABI",
+      "disk_workspace_dependency": "tool-specific; see source_behavior and README.md",
+      "error_semantics": "Live tool business failure returns JSON text with ok:false; tools::call promotes it to MCP isError:true. Exact condition/message is handler-specific.",
+      "source": {
+        "file": "src/tools.cpp",
+        "symbol": "tools::list / xc_probe_cmd"
+      },
+      "source_behavior": "cmd_id must be 1..21; only a whitelist is safe by default. Unverified IDs require allow_unsafe=true and confirm=\"I-UNDERSTAND-THE-RISK\"; otherwise returns a refusal. Calls IDE funSet and may be unsafe."
+    },
+    {
+      "name": "xcide_status",
+      "group": "status",
+      "description": "检查原生工作区后端与本地 IDE 安装。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "IDE installation root must contain 炫彩IDE.exe; reports backend/install state.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 1
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_ui_template_list",
+      "group": "ui",
+      "description": "按类别、名称、控件类型和说明搜索本地界面模板。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "category": {
+            "description": "只列出指定类别。",
+            "enum": [
+              "皮肤",
+              "布局模板"
+            ],
+            "type": "string"
+          },
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 200,
+            "maximum": 2000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "default": "",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads local catalog files under IDE installation; copy operations write a new caller-selected destination.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 2
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_ui_template_info",
+      "group": "ui",
+      "description": "读取模板元数据和真实布局/资源文件清单。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "template_id": {
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "template_id"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads local catalog files under IDE installation; copy operations write a new caller-selected destination.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 3
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_ui_template_copy",
+      "group": "ui",
+      "description": "将完整素材目录复制到新目标；不覆盖目标或安装中的模板。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "directory": {
+            "type": "string"
+          },
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "template_id": {
+            "description": "ui-template list 返回的准确相对 ID。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "directory",
+          "name",
+          "template_id"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads local catalog files under IDE installation; copy operations write a new caller-selected destination.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 4
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_reference_sources",
+      "group": "reference",
+      "description": "列出已知参考文件、可用性、条目数与 SHA-256。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads local catalog files under IDE installation; copy operations write a new caller-selected destination.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 5
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_reference_search",
+      "group": "reference",
+      "description": "按原生名称、帮助、源码或声明搜索；返回准确 ID 与所属层级。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "kind": {
+            "enum": [
+              "snippets",
+              "language",
+              "controls",
+              "properties",
+              "property-help",
+              "events",
+              "custom-objects",
+              "build-options",
+              "functions",
+              "completion-tokens"
+            ],
+            "type": "string"
+          },
+          "limit": {
+            "default": 50,
+            "maximum": 2000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "query": {
+            "default": "",
+            "type": "string"
+          },
+          "scope": {
+            "description": "仅匹配 scopes 返回的准确层级，不合并父级或子级。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads local catalog files under IDE installation; copy operations write a new caller-selected destination.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 6
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_reference_show",
+      "group": "reference",
+      "description": "读取 search 返回的准确 ID；返回原生内容，不展开占位符或写入文件。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "identifier": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "snippets",
+              "language",
+              "controls",
+              "properties",
+              "property-help",
+              "events",
+              "custom-objects",
+              "build-options",
+              "functions",
+              "completion-tokens"
+            ],
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "identifier"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads local catalog files under IDE installation; copy operations write a new caller-selected destination.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 7
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_theme_list",
+      "group": "theme",
+      "description": "按主题名、字体、皮肤路径或颜色检索已安装主题。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 200,
+            "maximum": 2000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "default": "",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads local catalog files under IDE installation; copy operations write a new caller-selected destination.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 8
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_theme_info",
+      "group": "theme",
+      "description": "读取某个安装主题的字体、行距、皮肤和编辑器颜色。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "theme_id": {
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "theme_id"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads local catalog files under IDE installation; copy operations write a new caller-selected destination.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 9
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_example_list",
+      "group": "example",
+      "description": "按名称、相对路径或分类搜索本地示例工程。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 200,
+            "maximum": 2000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "default": "",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads local catalog files under IDE installation; copy operations write a new caller-selected destination.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 10
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_example_info",
+      "group": "example",
+      "description": "读取本地示例工程元数据和可复用文件清单。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "example_id": {
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "example_id"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads local catalog files under IDE installation; copy operations write a new caller-selected destination.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 11
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_example_copy",
+      "group": "example",
+      "description": "将本地示例复制为新工程；不会修改原示例或覆盖目标目录。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "directory": {
+            "type": "string"
+          },
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "example_id": {
+            "description": "example list 返回的准确相对 .xcproj 路径。",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "directory",
+          "name",
+          "example_id"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads local catalog files under IDE installation; copy operations write a new caller-selected destination.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 12
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_project_new",
+      "group": "project",
+      "description": "使用 IDE 自带的炫语言模板，在新 DIRECTORY/NAME 下创建工程。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "configuration": {
+            "description": "覆盖 IDE 模板中已存在的编译配置。",
+            "type": "string"
+          },
+          "directory": {
+            "type": "string"
+          },
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "platform": {
+            "description": "覆盖 IDE 模板的目标架构。",
+            "enum": [
+              "x64",
+              "x86"
+            ],
+            "type": "string"
+          },
+          "template_id": {
+            "description": "IDE 内置炫语言模板 ID；省略时使用标准空白窗口模板。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "directory",
+          "name"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Uses IDE installation data/template/项目模板/炫语言; project_new writes a new destination unless dry_run.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 13
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_project_info",
+      "group": "project",
+      "description": "读取工程 XML、入口源码和本地模块列表，不调用 IDE。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "project_file": {
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_file"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Requires selected or explicitly supplied valid .xcproj; project mutations update project XML and relevant operations may read source files.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 14
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_project_list",
+      "group": "project",
+      "description": "在本地目录中查找原生 .xcproj 工程。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "directory": {
+            "type": "string"
+          },
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "recursive": {
+            "description": "递归查找子目录；跳过编译生成目录。",
+            "type": "boolean"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "directory"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Requires directory; scans local disk for .xcproj (optional recursive).",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 15
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_project_config_list",
+      "group": "project",
+      "description": "列出项目配置、架构、输出路径和当前选项。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "target_project": {
+            "description": "准确的本地 .xcproj 路径。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Requires selected or explicitly supplied valid .xcproj; project mutations update project XML and relevant operations may read source files.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 16
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_project_config_set",
+      "group": "project",
+      "description": "更新 .xcproj 的活动配置/架构；不会启动 IDE 或自动编译。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "configuration": {
+            "description": "切换到工程内已定义的配置，例如 调试版 或 发布版。",
+            "type": "string"
+          },
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "platform": {
+            "description": "切换到工程内已定义的目标架构。",
+            "enum": [
+              "x86",
+              "x64"
+            ],
+            "type": "string"
+          },
+          "target_project": {
+            "description": "准确的本地 .xcproj 路径。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Requires selected or explicitly supplied valid .xcproj; project mutations update project XML and relevant operations may read source files.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 17
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_project_sources_list",
+      "group": "project",
+      "description": "列出工程中的 .xc/.xcs 文件和 codeExpand 登记状态。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "target_project": {
+            "description": "准确的本地 .xcproj 路径。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Requires selected or explicitly supplied valid .xcproj; project mutations update project XML and relevant operations may read source files.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 18
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_project_sources_add",
+      "group": "project",
+      "description": "将工程内现有 .xc/.xcs 文件登记到工程树，不复制或删除源码。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "source_path": {
+            "type": "string"
+          },
+          "target_project": {
+            "description": "准确的本地 .xcproj 路径。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_path"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Requires selected or explicitly supplied valid .xcproj; project mutations update project XML and relevant operations may read source files.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 19
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_project_sources_remove",
+      "group": "project",
+      "description": "取消源码的工程树登记；保留磁盘上的源码文件。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "source_path": {
+            "type": "string"
+          },
+          "target_project": {
+            "description": "准确的本地 .xcproj 路径。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_path"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Requires selected or explicitly supplied valid .xcproj; project mutations update project XML and relevant operations may read source files.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 20
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_project_breakpoints_list",
+      "group": "project",
+      "description": "列出工程登记的断点，并核对源码行号范围。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "target_project": {
+            "description": "准确的本地 .xcproj 路径。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Requires selected or explicitly supplied valid .xcproj; project mutations update project XML and relevant operations may read source files.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 21
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_project_breakpoints_add",
+      "group": "project",
+      "description": "在工程内真实存在的源码行上添加一个断点记录。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "line": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "source_path": {
+            "type": "string"
+          },
+          "target_project": {
+            "description": "准确的本地 .xcproj 路径。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_path",
+          "line"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Requires selected or explicitly supplied valid .xcproj; project mutations update project XML and relevant operations may read source files.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 22
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_project_breakpoints_remove",
+      "group": "project",
+      "description": "移除工程 XML 中断点记录，不改动源码文件。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "line": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "source_path": {
+            "type": "string"
+          },
+          "target_project": {
+            "description": "准确的本地 .xcproj 路径。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_path",
+          "line"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Requires selected or explicitly supplied valid .xcproj; project mutations update project XML and relevant operations may read source files.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 23
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_project_debug_list",
+      "group": "project",
+      "description": "列出工程保存的监视、书签和断点元数据。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "target_project": {
+            "description": "准确的本地 .xcproj 路径。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Requires selected or explicitly supplied valid .xcproj; project mutations update project XML and relevant operations may read source files.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 24
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_project_debug_watch_add",
+      "group": "project",
+      "description": "向工程保存一个单行变量监视表达式，不执行表达式。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "expression": {
+            "type": "string"
+          },
+          "target_project": {
+            "description": "准确的本地 .xcproj 路径。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expression"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Requires selected or explicitly supplied valid .xcproj; project mutations update project XML and relevant operations may read source files.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 25
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_project_debug_watch_remove",
+      "group": "project",
+      "description": "移除工程中保存的监视表达式。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "expression": {
+            "type": "string"
+          },
+          "target_project": {
+            "description": "准确的本地 .xcproj 路径。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expression"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Requires selected or explicitly supplied valid .xcproj; project mutations update project XML and relevant operations may read source files.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 26
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_project_debug_bookmark_add",
+      "group": "project",
+      "description": "为工程内的炫语言源码行添加书签元数据。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "line": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "source_path": {
+            "type": "string"
+          },
+          "target_project": {
+            "description": "准确的本地 .xcproj 路径。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_path",
+          "line"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Requires selected or explicitly supplied valid .xcproj; project mutations update project XML and relevant operations may read source files.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 27
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_project_debug_bookmark_remove",
+      "group": "project",
+      "description": "移除工程中源码行上的书签元数据。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "line": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "source_path": {
+            "type": "string"
+          },
+          "target_project": {
+            "description": "准确的本地 .xcproj 路径。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_path",
+          "line"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Requires selected or explicitly supplied valid .xcproj; project mutations update project XML and relevant operations may read source files.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 28
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_project_template_list",
+      "group": "project",
+      "description": "按模板相对 ID 或名称搜索本地工程模板。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 200,
+            "maximum": 2000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "default": "",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Uses IDE installation data/template/项目模板/炫语言; project_new writes a new destination unless dry_run.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 29
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_project_doctor",
+      "group": "project",
+      "description": "体检工程源码登记、模块引用、布局 XML 和 UI ZIP。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "include_generated": {
+            "description": "包括构建输出目录中的布局 XML。",
+            "type": "boolean"
+          },
+          "target_project": {
+            "description": "完整且准确的目标工程路径。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Requires selected or explicitly supplied valid .xcproj; project mutations update project XML and relevant operations may read source files.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 30
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_project_open",
+      "group": "project",
+      "description": "选择本地 CLI 会话的活动工程；不会切换任何 GUI 窗口。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "project_file": {
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_file"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Requires selected or explicitly supplied valid .xcproj; project mutations update project XML and relevant operations may read source files.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 31
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_editor_read",
+      "group": "editor",
+      "description": "editor read",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "allow_outside_project": {
+            "description": "明确允许读取工程或所选 IDE 安装目录之外的文件。",
+            "type": "boolean"
+          },
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "path": {
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Uses local target path; relative path resolves from selected project directory, else IDE root. editor_write also reads input_file; paths outside project/IDE require allow_outside_project=true.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 32
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_editor_write",
+      "group": "editor",
+      "description": "editor write",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "allow_outside_project": {
+            "description": "明确允许写入工程或所选 IDE 安装目录之外的文件。",
+            "type": "boolean"
+          },
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "input_file": {
+            "type": "string"
+          },
+          "no_bom": {
+            "description": "强制使用无 BOM 的 UTF-8；否则保留目标文件的 BOM 规则。",
+            "type": "boolean"
+          },
+          "path": {
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "input_file"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Uses local target path; relative path resolves from selected project directory, else IDE root. editor_write also reads input_file; paths outside project/IDE require allow_outside_project=true.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 33
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_interface_list",
+      "group": "interface",
+      "description": "列出工程内真实窗口/面板/列表模板布局和 UI ZIP。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "include_generated": {
+            "description": "包括构建输出目录中的 XML。",
+            "type": "boolean"
+          },
+          "target_project": {
+            "description": "准确的本地 .xcproj 路径。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads selected project tree or supplied local ZIP/XML/resource path; export additionally writes a new output file.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 34
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_interface_check",
+      "group": "interface",
+      "description": "校验炫彩多根布局 XML 和 UI ZIP 归档。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "include_generated": {
+            "description": "包括构建输出目录中的 XML。",
+            "type": "boolean"
+          },
+          "target_project": {
+            "description": "准确的本地 .xcproj 路径。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads selected project tree or supplied local ZIP/XML/resource path; export additionally writes a new output file.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 35
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_interface_nodes",
+      "group": "interface",
+      "description": "读取布局节点、父子位置、原生属性和数据绑定；不计算运行时几何。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "attribute": {
+            "description": "要求节点具有该属性，例如 name、id、itemID。",
+            "type": "string"
+          },
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 2000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "member": {
+            "description": "PATH 为 ZIP 时，指定 archive list 返回的准确成员 ID。",
+            "type": "string"
+          },
+          "offset": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "query": {
+            "default": "",
+            "type": "string"
+          },
+          "tag": {
+            "description": "准确 XML 标签，例如 buttonUI。",
+            "type": "string"
+          },
+          "value": {
+            "description": "与 --attribute 配合，对原生属性值做准确匹配。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads selected project tree or supplied local ZIP/XML/resource path; export additionally writes a new output file.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 36
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_interface_node",
+      "group": "interface",
+      "description": "按 nodes 返回的位置 ID 读取节点与完整子树 XML。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "identifier": {
+            "type": "string"
+          },
+          "member": {
+            "description": "布局位于 ZIP 中时指定准确成员 ID。",
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "identifier"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads selected project tree or supplied local ZIP/XML/resource path; export additionally writes a new output file.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 37
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_resource_list",
+      "group": "resource",
+      "description": "列出资源条目、重复名称、原始属性和图片/字体文件位置。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "kind": {
+            "description": "原生资源节名，例如 type_image、type_font、type_bkInfo。",
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 2000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "member": {
+            "description": "资源表位于 ZIP 中时指定准确成员 ID。",
+            "type": "string"
+          },
+          "offset": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "query": {
+            "default": "",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads selected project tree or supplied local ZIP/XML/resource path; export additionally writes a new output file.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 38
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_resource_show",
+      "group": "resource",
+      "description": "按 list 返回的准确位置 ID 读取资源 XML，名称相同也不会自动择一。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "identifier": {
+            "type": "string"
+          },
+          "member": {
+            "description": "资源表位于 ZIP 中时指定准确成员 ID。",
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "identifier"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads selected project tree or supplied local ZIP/XML/resource path; export additionally writes a new output file.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 39
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_archive_list",
+      "group": "archive",
+      "description": "列出准确成员 ID、大小、压缩信息与路径问题；目录查询不验证全部 CRC。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 2000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "query": {
+            "default": "",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads selected project tree or supplied local ZIP/XML/resource path; export additionally writes a new output file.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 40
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_archive_read",
+      "group": "archive",
+      "description": "读取一个准确文本成员并校验 CRC；二进制请使用 export。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "member": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "member"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads selected project tree or supplied local ZIP/XML/resource path; export additionally writes a new output file.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 41
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_archive_export",
+      "group": "archive",
+      "description": "原样导出单个成员到显式新文件；不覆盖目标或写入正式安装。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "member": {
+            "type": "string"
+          },
+          "output": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "member",
+          "output"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads selected project tree or supplied local ZIP/XML/resource path; export additionally writes a new output file.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 42
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_module_list",
+      "group": "module",
+      "description": "module list",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 80,
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "project_only": {
+            "description": "只列出当前工程引用的模块。",
+            "type": "boolean"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads IDE module catalog; add/remove also require a selected/supplied project and update its module references.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 43
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_module_search",
+      "group": "module",
+      "description": "module search",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "depends_on": {
+            "description": "查找依赖这个模块名称的已安装模块。",
+            "type": "string"
+          },
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 40,
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads IDE module catalog; add/remove also require a selected/supplied project and update its module references.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 44
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_module_add",
+      "group": "module",
+      "description": "module add",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "module_file": {
+            "description": "已安装模块的准确头文件名，例如 module_xcgui.h。",
+            "type": "string"
+          },
+          "module_name": {
+            "description": "可选的显示别名；不会解析为仅存在于工程中的文件路径。",
+            "type": "string"
+          },
+          "target_project": {
+            "description": "完整且准确的目标工程路径。",
+            "type": "string"
+          },
+          "with_dependencies": {
+            "description": "按依赖顺序添加完整且无缺失/歧义的依赖模块集合。",
+            "type": "boolean"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "module_file"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads IDE module catalog; add/remove also require a selected/supplied project and update its module references.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 45
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_module_dependencies",
+      "group": "module",
+      "description": "只读解析本地模块头文件的直接和递归依赖。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "module_file": {
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "module_file"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads IDE module catalog; add/remove also require a selected/supplied project and update its module references.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 46
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_module_remove",
+      "group": "module",
+      "description": "module remove",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "module_file": {
+            "description": "从工程 <modules> 块移除的准确模块头文件名。",
+            "type": "string"
+          },
+          "target_project": {
+            "description": "完整且准确的目标工程路径。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "module_file"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads IDE module catalog; add/remove also require a selected/supplied project and update its module references.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 47
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_build",
+      "group": "build",
+      "description": "build",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "diagnostics": {
+            "description": "在隔离 IDE 中编译/加载本地输出桥接，读取真实编译诊断；需要 MSVC。",
+            "type": "boolean"
+          },
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "target_project": {
+            "description": "完整 .xcproj 路径；未指定时使用全局 --project 或会话中的工程。",
+            "type": "string"
+          },
+          "timeout": {
+            "default": 240,
+            "maximum": 1200,
+            "minimum": 30,
+            "type": "integer"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Requires selected/supplied project and local IDE/toolchain; launches isolated/private IDE build. Requires no live front-end IDE.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 48
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_runtime_run",
+      "group": "runtime",
+      "description": "捕获 OutputDebugString、异常、stdout/stderr 与退出码；超时终止本次进程树。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "description": "程序参数，可重复；每项按原样传递，不经过 shell。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cwd": {
+            "description": "程序工作目录；默认 EXE 所在目录。",
+            "type": "string"
+          },
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "exe": {
+            "description": "本次启动并测试的准确 EXE。",
+            "type": "string"
+          },
+          "expected_exit_code": {
+            "default": 0,
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "output": {
+            "description": "报告根目录；每次创建唯一 run-* 子目录。",
+            "type": "string"
+          },
+          "timeout": {
+            "default": 30,
+            "maximum": 1200,
+            "minimum": 0.1,
+            "type": "number"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "output",
+          "exe"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Requires an EXE and (for runtime_test) a scenario file; launches a child process on a private desktop; runtime_test may use the automation adapter.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 49
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_runtime_test",
+      "group": "runtime",
+      "description": "执行后台 JSON 场景：原生消息/状态断言/GDI 截图；程序需接入测试适配器。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "description": "程序参数，可重复；每项按原样传递，不经过 shell。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cwd": {
+            "description": "程序工作目录；默认 EXE 所在目录。",
+            "type": "string"
+          },
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "exe": {
+            "description": "本次启动并测试的准确 EXE。",
+            "type": "string"
+          },
+          "output": {
+            "description": "报告根目录；每次创建唯一 run-* 子目录。",
+            "type": "string"
+          },
+          "scenario": {
+            "type": "string"
+          },
+          "timeout": {
+            "default": 30,
+            "maximum": 1200,
+            "minimum": 0.1,
+            "type": "number"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scenario",
+          "output",
+          "exe"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Requires an EXE and (for runtime_test) a scenario file; launches a child process on a private desktop; runtime_test may use the automation adapter.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 50
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_preview_recipes",
+      "group": "preview",
+      "description": "列出可信的检查配方；不伪造内容，也不截取 GUI 窗口图像。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads selected local project or executable and writes preview bundle/cache unless dry_run; does not take a live screenshot.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 51
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_preview_capture",
+      "group": "preview",
+      "description": "preview capture",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "force": {
+            "description": "忽略缓存并重新扫描本地工程状态，发布新的不可变预览包。",
+            "type": "boolean"
+          },
+          "recipe": {
+            "default": "project",
+            "enum": [
+              "project",
+              "executable"
+            ],
+            "type": "string"
+          },
+          "root_dir": {
+            "description": "可选的隔离预览包根目录。",
+            "type": "string"
+          },
+          "target_project": {
+            "description": "准确的本地 .xcproj 路径。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads selected local project or executable and writes preview bundle/cache unless dry_run; does not take a live screenshot.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 52
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_preview_latest",
+      "group": "preview",
+      "description": "读取最新本地预览清单；不会打开 IDE 或重新编译。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "recipe": {
+            "enum": [
+              "project",
+              "executable"
+            ],
+            "type": "string"
+          },
+          "root_dir": {
+            "description": "可选的预览包根目录。",
+            "type": "string"
+          },
+          "target_project": {
+            "description": "要在已发布预览索引中查找的准确源工程。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Reads selected local project or executable and writes preview bundle/cache unless dry_run; does not take a live screenshot.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 53
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_session_status",
+      "group": "session",
+      "description": "session status",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "none for session status/history; undo/redo require only target project file. Other workspace tools require workspace_ide/hostRoot to contain 炫彩IDE.exe; IDE need not be running.",
+      "disk_workspace_dependency": "None: reads only in-memory session project/history (history values need not exist). Does not require an installed or running IDE.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 54
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_session_history",
+      "group": "session",
+      "description": "session history",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 20,
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "none for session status/history; undo/redo require only target project file. Other workspace tools require workspace_ide/hostRoot to contain 炫彩IDE.exe; IDE need not be running.",
+      "disk_workspace_dependency": "None: reads only in-memory session project/history (history values need not exist). Does not require an installed or running IDE.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 55
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_session_undo",
+      "group": "session",
+      "description": "session undo",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "none for session status/history; undo/redo require only target project file. Other workspace tools require workspace_ide/hostRoot to contain 炫彩IDE.exe; IDE need not be running.",
+      "disk_workspace_dependency": "Requires an existing valid .xcproj at the target history entry; validates target before changing cursor. No installed/running IDE needed.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 56
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_session_redo",
+      "group": "session",
+      "description": "session redo",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "none for session status/history; undo/redo require only target project file. Other workspace tools require workspace_ide/hostRoot to contain 炫彩IDE.exe; IDE need not be running.",
+      "disk_workspace_dependency": "Requires an existing valid .xcproj at the target history entry; validates target before changing cursor. No installed/running IDE needed.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 57
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_ide_tools",
+      "group": "ide",
+      "description": "列出全部兼容工具、参数 schema、写入属性与行为差异。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "instance": {
+            "description": "ide start 返回的会话目录。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Private IDE lifecycle/tool invocation; start requires a selected project, call/stop require an instance owned by this DLL process; may launch or contact private IDE.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 58
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_ide_start",
+      "group": "ide",
+      "description": "创建独立 Windows 桌面和私有 IDE，保留到 stop 或空闲超时。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "directory": {
+            "description": "新建的会话目录；已有目录不会覆盖。",
+            "type": "string"
+          },
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "idle_timeout": {
+            "default": 1800,
+            "description": "空闲后自动关闭 IDE，单位秒。",
+            "maximum": 86400,
+            "minimum": 10,
+            "type": "number"
+          },
+          "instance": {
+            "description": "ide start 返回的会话目录。",
+            "type": "string"
+          },
+          "timeout": {
+            "default": 120,
+            "maximum": 180,
+            "minimum": 5,
+            "type": "number"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Private IDE lifecycle/tool invocation; start requires a selected project, call/stop require an instance owned by this DLL process; may launch or contact private IDE.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 59
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_ide_list",
+      "group": "ide",
+      "description": "发现后台会话，并核对进程身份。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "instance": {
+            "description": "ide start 返回的会话目录。",
+            "type": "string"
+          },
+          "root": {
+            "description": "查找此目录下的会话；默认用户应用数据目录。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Private IDE lifecycle/tool invocation; start requires a selected project, call/stop require an instance owned by this DLL process; may launch or contact private IDE.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 60
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_ide_call",
+      "group": "ide",
+      "description": "按旧 xc_* 工具名调用本地实现；不连接 MCP。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "args_file": {
+            "description": "UTF-8 JSON 参数文件。",
+            "type": "string"
+          },
+          "args_json": {
+            "description": "JSON 参数对象。Windows 下推荐 --args-file。",
+            "type": "string"
+          },
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "instance": {
+            "description": "ide start 返回的会话目录。",
+            "type": "string"
+          },
+          "timeout": {
+            "default": 15,
+            "maximum": 180,
+            "minimum": 0.1,
+            "type": "number"
+          },
+          "tool": {
+            "enum": [
+              "xc_status",
+              "xc_get_project",
+              "xc_parse_status",
+              "xc_reset_parse_count",
+              "xc_server",
+              "xc_ide_log",
+              "xc_build",
+              "xc_menu_cmd",
+              "xc_get_output",
+              "xc_get_dialogs",
+              "xc_read_file",
+              "xc_editor_get",
+              "xc_editor_set",
+              "xc_new_file",
+              "xc_add_file",
+              "xc_add_dir_files",
+              "xc_list_projects",
+              "xc_open_in_ide",
+              "xc_tree_probe",
+              "xc_symbol",
+              "xc_goto_function",
+              "xc_list_functions",
+              "xc_module_info",
+              "xc_module_list",
+              "xc_module_search",
+              "xc_module_add",
+              "xc_module_remove",
+              "xc_module_create",
+              "xc_save_all",
+              "xc_probe_cmd"
+            ],
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool",
+          "instance"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Private IDE lifecycle/tool invocation; start requires a selected project, call/stop require an instance owned by this DLL process; may launch or contact private IDE.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 61
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    },
+    {
+      "name": "xcide_ide_stop",
+      "group": "ide",
+      "description": "关闭本次私有 IDE 和子进程，清理临时 IDE 副本。",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "description": "预览操作：不写工程或会话；只读查询或操作计划由命令决定。",
+            "type": "boolean"
+          },
+          "instance": {
+            "description": "ide start 返回的会话目录。",
+            "type": "string"
+          },
+          "workspace_ide": {
+            "description": "本次使用的 IDE 安装根目录。",
+            "type": "string"
+          },
+          "workspace_project": {
+            "description": "本次 .xcproj；省略时使用所选 workspace_session 的工程。仅 default 会话尚未选择时使用当前 IDE 工程。",
+            "type": "string"
+          },
+          "workspace_session": {
+            "default": "default",
+            "description": "DLL 工作区会话名；同一 IDE 内隔离工程选择。多客户端请使用不同名称。",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instance"
+        ],
+        "type": "object"
+      },
+      "ide_dependency": "local IDE installation root containing 炫彩IDE.exe; IDE process not required unless tool launches or invokes a private IDE.",
+      "disk_workspace_dependency": "Private IDE lifecycle/tool invocation; start requires a selected project, call/stop require an instance owned by this DLL process; may launch or contact private IDE.",
+      "error_semantics": "Schema validation runs in workspace::call: type, integer, minimum/maximum, enum, array items, required, and additionalProperties:false. Invalid arguments and business failures return {\"ok\":false,\"error\":\"<exception text>\"}; MCP tools/call carries isError:true.",
+      "source": {
+        "file": "src/workspace_catalog.hpp",
+        "entry": 62
+      },
+      "source_behavior": "See schema and handler source references; workspace::call adds defaults then dispatches by tool group. Tool-specific business rules are not fully encoded in inputSchema."
+    }
+  ],
+  "verification_mapping": {
+    "tests": [
+      {
+        "path": "test/bench_opt2.py",
+        "named_tools": [
+          "xc_get_output",
+          "xc_get_project",
+          "xc_module_list",
+          "xc_module_search",
+          "xc_read_file",
+          "xc_status"
+        ]
+      },
+      {
+        "path": "test/demo_workflow.py",
+        "named_tools": [
+          "xc_build",
+          "xc_editor_get",
+          "xc_get_output",
+          "xc_get_project",
+          "xc_list_functions",
+          "xc_module_info",
+          "xc_parse_status",
+          "xc_symbol"
+        ]
+      },
+      {
+        "path": "test/final_verify.py",
+        "named_tools": [
+          "xc_build",
+          "xc_get_output"
+        ]
+      },
+      {
+        "path": "test/probe_modinfo.py",
+        "named_tools": [
+          "xc_debug_dump"
+        ]
+      },
+      {
+        "path": "test/probe_types.py",
+        "named_tools": [
+          "xc_debug_dump",
+          "xc_get_project",
+          "xc_mcp_next",
+          "xc_status"
+        ]
+      },
+      {
+        "path": "test/test_all29.py",
+        "named_tools": [
+          "xc_build_sync",
+          "xc_debug_dump",
+          "xc_debug_run",
+          "xc_editor_get",
+          "xc_get_dialogs",
+          "xc_get_output",
+          "xc_get_project",
+          "xc_goto_function",
+          "xc_ide_log",
+          "xc_ide_window",
+          "xc_list_functions",
+          "xc_list_projects",
+          "xc_module_add",
+          "xc_module_create",
+          "xc_module_info",
+          "xc_module_list",
+          "xc_module_remove",
+          "xc_module_search",
+          "xc_parse_status",
+          "xc_probe_cmd",
+          "xc_read_file",
+          "xc_reset_parse_count",
+          "xc_save_all",
+          "xc_server",
+          "xc_status",
+          "xc_symbol",
+          "xc_tree_probe"
+        ]
+      },
+      {
+        "path": "test/test_batch_sanitize.py",
+        "named_tools": [
+          "xc_get_output",
+          "xc_ide_log",
+          "xc_status"
+        ]
+      },
+      {
+        "path": "test/test_bridge2.py",
+        "named_tools": [
+          "xc_get_project"
+        ]
+      },
+      {
+        "path": "test/test_bridge_regressions.py",
+        "named_tools": [
+          "xc_build",
+          "xc_get_output",
+          "xc_get_project",
+          "xc_menu_cmd",
+          "xcide_build",
+          "xcide_runtime_test"
+        ]
+      },
+      {
+        "path": "test/test_build.py",
+        "named_tools": [
+          "xc_build",
+          "xc_get_output",
+          "xc_menu_cmd"
+        ]
+      },
+      {
+        "path": "test/test_create_dev.py",
+        "named_tools": [
+          "xc_build",
+          "xc_get_output",
+          "xc_module_create",
+          "xc_module_info",
+          "xc_module_remove"
+        ]
+      },
+      {
+        "path": "test/test_dialogs.py",
+        "named_tools": [
+          "xc_get_dialogs",
+          "xc_status"
+        ]
+      },
+      {
+        "path": "test/test_editorset_crlf.py",
+        "named_tools": [
+          "xc_build",
+          "xc_editor_get",
+          "xc_editor_set",
+          "xc_get_output"
+        ]
+      },
+      {
+        "path": "test/test_final2.py",
+        "named_tools": [
+          "xc_add_dir_files",
+          "xc_add_file",
+          "xc_build",
+          "xc_editor_get",
+          "xc_editor_set",
+          "xc_get_output",
+          "xc_get_project",
+          "xc_goto_function",
+          "xc_ide_log",
+          "xc_list_functions",
+          "xc_list_projects",
+          "xc_menu_cmd",
+          "xc_module_info",
+          "xc_new_file",
+          "xc_open_in_ide",
+          "xc_parse_status",
+          "xc_probe_cmd",
+          "xc_read_file",
+          "xc_reset_parse_count",
+          "xc_save_all",
+          "xc_server",
+          "xc_status",
+          "xc_symbol",
+          "xc_tree_probe"
+        ]
+      },
+      {
+        "path": "test/test_instances.py",
+        "named_tools": [
+          "xc_build",
+          "xc_get_output",
+          "xc_get_project",
+          "xc_menu_cmd",
+          "xc_status"
+        ]
+      },
+      {
+        "path": "test/test_modlib.py",
+        "named_tools": [
+          "xc_module_create",
+          "xc_module_list",
+          "xc_module_search"
+        ]
+      },
+      {
+        "path": "test/test_modlib_e2e2.py",
+        "named_tools": [
+          "xc_build",
+          "xc_get_output",
+          "xc_module_create",
+          "xc_module_remove",
+          "xc_status"
+        ]
+      },
+      {
+        "path": "test/test_module_e2e.py",
+        "named_tools": [
+          "xc_build",
+          "xc_get_output",
+          "xc_ide",
+          "xc_open_in_ide"
+        ]
+      },
+      {
+        "path": "test/test_multi_ide_live.py",
+        "named_tools": [
+          "xc_editor_set",
+          "xc_get_dialogs",
+          "xc_get_project",
+          "xc_read_file",
+          "xc_status"
+        ]
+      },
+      {
+        "path": "test/test_native_transport.py",
+        "named_tools": [
+          "xc_get_project",
+          "xc_server",
+          "xc_status"
+        ]
+      },
+      {
+        "path": "test/test_native_workspace.py",
+        "named_tools": [
+          "xcide_archive_export",
+          "xcide_archive_list",
+          "xcide_archive_read",
+          "xcide_interface_nodes"
+        ]
+      },
+      {
+        "path": "test/test_opt2.py",
+        "named_tools": [
+          "xc_editor_set",
+          "xc_module_list",
+          "xc_module_search",
+          "xc_read_file",
+          "xc_status"
+        ]
+      },
+      {
+        "path": "test/test_p0fix.py",
+        "named_tools": [
+          "xc_get_output",
+          "xc_module_add",
+          "xc_module_create",
+          "xc_module_list",
+          "xc_module_remove"
+        ]
+      },
+      {
+        "path": "test/test_single_dll.py",
+        "named_tools": [
+          "xc_mcp_next",
+          "xc_status",
+          "xcide_session_status"
+        ]
+      },
+      {
+        "path": "test/test_single_dll_functional.py",
+        "named_tools": [
+          "xc_add_dir_files",
+          "xc_add_file",
+          "xc_build",
+          "xc_editor_get",
+          "xc_editor_set",
+          "xc_get_dialogs",
+          "xc_get_output",
+          "xc_get_project",
+          "xc_goto_function",
+          "xc_ide_log",
+          "xc_list_functions",
+          "xc_list_projects",
+          "xc_mcp_next",
+          "xc_menu_cmd",
+          "xc_module_add",
+          "xc_module_create",
+          "xc_module_info",
+          "xc_module_list",
+          "xc_module_remove",
+          "xc_module_search",
+          "xc_new_file",
+          "xc_open_in_ide",
+          "xc_parse_status",
+          "xc_probe_cmd",
+          "xc_read_file",
+          "xc_reset_parse_count",
+          "xc_save_all",
+          "xc_server",
+          "xc_status",
+          "xc_symbol",
+          "xc_tree_probe",
+          "xcide_archive_export",
+          "xcide_interface_check"
+        ]
+      },
+      {
+        "path": "test/test_skip_bypass.py",
+        "named_tools": [
+          "xc_build_sync"
+        ]
+      },
+      {
+        "path": "test/test_v27.py",
+        "named_tools": [
+          "xc_build_sync",
+          "xc_debug_dump",
+          "xc_debug_run",
+          "xc_ide_window",
+          "xc_list_tools",
+          "xc_status"
+        ]
+      },
+      {
+        "path": "test/test_workspace_cli_mcp.py",
+        "named_tools": [
+          "xc_get_project",
+          "xc_mcp_next",
+          "xc_status",
+          "xcide_build",
+          "xcide_editor_read",
+          "xcide_example_copy",
+          "xcide_ide_call",
+          "xcide_project_new",
+          "xcide_project_open",
+          "xcide_project_sources_list",
+          "xcide_project_sources_remove",
+          "xcide_repl",
+          "xcide_runtime_run"
+        ]
+      }
+    ],
+    "documentation": [
+      {
+        "path": "README.md",
+        "named_tools": [
+          "xc_add_dir_files",
+          "xc_add_file",
+          "xc_build",
+          "xc_editor_get",
+          "xc_editor_set",
+          "xc_get_dialogs",
+          "xc_get_output",
+          "xc_get_project",
+          "xc_goto_function",
+          "xc_ide_log",
+          "xc_list_functions",
+          "xc_list_projects",
+          "xc_menu_cmd",
+          "xc_module_add",
+          "xc_module_create",
+          "xc_module_info",
+          "xc_module_list",
+          "xc_module_remove",
+          "xc_module_search",
+          "xc_new_file",
+          "xc_open_in_ide",
+          "xc_parse_status",
+          "xc_probe_cmd",
+          "xc_read_file",
+          "xc_reset_parse_count",
+          "xc_save_all",
+          "xc_server",
+          "xc_status",
+          "xc_symbol",
+          "xc_tree_probe",
+          "xcide_archive_export",
+          "xcide_archive_list",
+          "xcide_archive_read",
+          "xcide_build",
+          "xcide_editor_read",
+          "xcide_editor_write",
+          "xcide_example_copy",
+          "xcide_example_info",
+          "xcide_example_list",
+          "xcide_ide_call",
+          "xcide_ide_list",
+          "xcide_ide_start",
+          "xcide_ide_stop",
+          "xcide_ide_tools",
+          "xcide_interface_check",
+          "xcide_interface_list",
+          "xcide_interface_node",
+          "xcide_interface_nodes",
+          "xcide_module_add",
+          "xcide_module_dependencies",
+          "xcide_module_list",
+          "xcide_module_remove",
+          "xcide_module_search",
+          "xcide_preview_capture",
+          "xcide_preview_latest",
+          "xcide_preview_recipes",
+          "xcide_project_breakpoints_add",
+          "xcide_project_breakpoints_list",
+          "xcide_project_breakpoints_remove",
+          "xcide_project_config_list",
+          "xcide_project_config_set",
+          "xcide_project_debug_bookmark_add",
+          "xcide_project_debug_bookmark_remove",
+          "xcide_project_debug_list",
+          "xcide_project_debug_watch_add",
+          "xcide_project_debug_watch_remove",
+          "xcide_project_doctor",
+          "xcide_project_info",
+          "xcide_project_list",
+          "xcide_project_new",
+          "xcide_project_open",
+          "xcide_project_sources_add",
+          "xcide_project_sources_list",
+          "xcide_project_sources_remove",
+          "xcide_project_template_list",
+          "xcide_reference_search",
+          "xcide_reference_show",
+          "xcide_reference_sources",
+          "xcide_resource_list",
+          "xcide_resource_show",
+          "xcide_runtime_run",
+          "xcide_runtime_test",
+          "xcide_session_history",
+          "xcide_session_redo",
+          "xcide_session_status",
+          "xcide_session_undo",
+          "xcide_status",
+          "xcide_theme_info",
+          "xcide_theme_list",
+          "xcide_ui_template_copy",
+          "xcide_ui_template_info",
+          "xcide_ui_template_list"
+        ]
+      },
+      {
+        "path": "doc/WORKSPACE.md",
+        "named_tools": [
+          "xc_build",
+          "xcide_archive_",
+          "xcide_archive_list",
+          "xcide_build",
+          "xcide_editor_",
+          "xcide_editor_read",
+          "xcide_editor_write",
+          "xcide_example_",
+          "xcide_example_copy",
+          "xcide_ide_",
+          "xcide_ide_list",
+          "xcide_ide_start",
+          "xcide_ide_stop",
+          "xcide_interface_",
+          "xcide_interface_list",
+          "xcide_module_",
+          "xcide_preview_",
+          "xcide_project_",
+          "xcide_project_doctor",
+          "xcide_project_new",
+          "xcide_project_open",
+          "xcide_reference_",
+          "xcide_resource_",
+          "xcide_runtime_",
+          "xcide_runtime_run",
+          "xcide_session_",
+          "xcide_session_history",
+          "xcide_session_redo",
+          "xcide_session_status",
+          "xcide_session_undo",
+          "xcide_theme_",
+          "xcide_ui_template_"
+        ]
+      },
+      {
+        "path": "doc/SINGLE_DLL.md",
+        "named_tools": [
+          "xc_build",
+          "xc_save_all",
+          "xc_status",
+          "xcide_build",
+          "xcide_project_open",
+          "xcide_project_sources_list"
+        ]
+      },
+      {
+        "path": "doc/MULTI_INSTANCE_VERIFICATION.md",
+        "named_tools": [
+          "xc_status"
+        ]
+      },
+      {
+        "path": "doc/DIALOGS.md",
+        "named_tools": [
+          "xc_get_dialogs",
+          "xc_get_output",
+          "xc_status"
+        ]
+      },
+      {
+        "path": "doc/MULTI_INSTANCE.md",
+        "named_tools": [
+          "xc_get_dialogs",
+          "xc_server",
+          "xc_status",
+          "xcide_build",
+          "xcide_example_copy",
+          "xcide_ide_call",
+          "xcide_ide_start",
+          "xcide_project_open",
+          "xcide_runtime_run",
+          "xcide_runtime_test",
+          "xcide_session_status",
+          "xcide_session_undo"
+        ]
+      }
+    ]
+  },
+  "known_inconsistencies": [
+    {
+      "id": "live-schema-is-not-runtime-validator",
+      "finding": "README.md says parameter types/required/enums/ranges are determined by tools/list inputSchema. xc_* schemas are sparse and tools.cpp dispatchers mostly coerce/default arguments rather than uniformly validating them; some real accepted values/conditions exist only in handlers. Example: xc_tree_probe schema has free string action although handler branches on dump/select/clean; xc_probe_cmd schema describes only cmd_id required while handler enforces cmd_id 1..21, allow_unsafe and confirmation rules for unverified commands. xc_module_add advertises empty schema while its handler requires a module selector.",
+      "evidence": [
+        "src/tools.cpp:tools::list",
+        "src/tools.cpp:doTreeProbe",
+        "src/tools.cpp:doProbeCmd",
+        "src/tools.cpp:doModuleAdd"
+      ],
+      "migration_action": "Preserve the observable C++ handler behavior separately from the advertised schema; Rust must not silently treat the live inputSchema as complete validation contract."
+    },
+    {
+      "id": "historical-report-vs-current-source",
+      "finding": "doc/FUNCTIONAL_VERIFICATION.md and doc/verification/source-regressions-20261129.json document a 2026-11-29 binary audit and 92/92 functional run; these are historical binary-specific evidence, not a verification of this source snapshot or future Rust implementation.",
+      "evidence": [
+        "doc/FUNCTIONAL_VERIFICATION.md",
+        "doc/verification/source-regressions-20261129.json"
+      ],
+      "migration_action": "Keep as historical evidence; obtain Rust candidate-specific validation before claiming parity."
+    }
+  ]
+}

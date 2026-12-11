@@ -1,0 +1,20 @@
+[package]
+name = "xc-abi-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Deliberately independent of any future product workspace.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+xcgui-link = []
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

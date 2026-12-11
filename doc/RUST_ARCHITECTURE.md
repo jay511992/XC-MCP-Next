@@ -13,10 +13,24 @@ rust/
   Cargo.toml
   crates/
     xcmcp-core/       # shared contracts, errors, tool/session traits; no Win32 calls
-    xcmcp-plugin/     # cdylib, host ABI adapter and composition root
+    xcmcp-plugin/     # cdylib exports, lifecycle and composition root
 ```
 
-When implementation grows, put transport and MCP protocol in `crates/xcmcp-transport/`, workspace-domain operations in `crates/xcmcp-workspace/`, and IDE/XCGUI integration in `crates/xcmcp-host-win/`. These are boundaries, not a mandate to make a crate per source file. Dependency direction is `plugin -> transport + workspace + host-win -> core`; core never depends on a platform or a product adapter. `xcmcp-plugin` owns startup/shutdown composition and exports only the host ABI. Keep `xcbuild/` and `bridge/` as separate, optional clients; they are not DLL runtime dependencies.
+The canonical product crate set (including the existing skeleton) is:
+
+```text
+rust/crates/xcmcp-core/       # portable contracts, shared error/session/context types
+rust/crates/xcmcp-plugin/     # cdylib exports, lifecycle and composition root
+rust/crates/xcmcp-mcp/        # MCP + JSON-RPC protocol; separate from HTTP
+rust/crates/xcmcp-transport/  # HTTP server, health/instance identity and guards
+rust/crates/xcmcp-host-win/   # unsafe funSet/XCGUI/Win32 adapters and UI-thread dispatch
+rust/crates/xcmcp-ide-tools/  # the 30 live xc_* handlers and their registry
+rust/crates/xcmcp-workspace/  # workspace/session domain and 62 xcide_* handlers
+```
+
+These seven names are canonical: consumers must not introduce alternate protocol, host, live-tool, workspace, or release crates. `dll/build.ps1` and its package/audit scripts own build and release integration; `xcmcp-build` is not a crate. Exact source ownership and dependency slices are in `doc/RUST_MIGRATION_MATRIX.md`.
+
+Dependency direction is `plugin -> {mcp, transport, host-win, ide-tools, workspace, core}`, `mcp -> core`, `transport -> core`, `ide-tools -> {host-win, core}`, `workspace -> {host-win, core}`, and `host-win -> core`. The MCP handler receives a `ToolRegistry` from composition; HTTP transport receives a request handler and does not own JSON-RPC. The plugin is the only crate that exports host entry symbols and owns lifecycle/composition. The host-win crate alone owns unsafe `funSet`, XCGUI and Win32/UI-thread adapters; ide-tools may call its safe adapter interfaces but must not define them. Core never depends on a platform or product adapter. Keep `xcbuild/` and `bridge/` as separate optional clients, not DLL runtime dependencies.
 
 The checked-in `rust/` workspace is deliberately only a compilable boundary skeleton. It does not yet export callable plugin entrypoints or claim functional Rust parity.
 
@@ -31,9 +45,9 @@ BOOL OnExitPlug(void);
 BOOL OnPlugExit(void);
 ```
 
-Rust implementation signature: `unsafe extern "system" fn(...)->i32` for init and `unsafe extern "system" fn()->i32` for exit, each exported with `#[no_mangle]`. On x64 Windows `system` matches the platform ABI. Treat handles/function pointers as opaque; copy host-owned temporary text immediately; never retain a borrowed output pointer. Preserve the host's alias behavior: both init aliases share one idempotent initializer, and both exit aliases share one idempotent shutdown. Contain panics at every ABI boundary and return failure rather than unwinding into the IDE.
+Rust implementation signature: `unsafe extern "system" fn(...)->i32` for init and `unsafe extern "system" fn()->i32` for exit, each exported with `#[no_mangle]` from `rust/crates/xcmcp-plugin/`. On x64 Windows `system` matches the platform ABI. Treat handles/function pointers as opaque; copy host-owned temporary text immediately; never retain a borrowed output pointer. Preserve the host's alias behavior: both init aliases share one idempotent initializer, and both exit aliases share one idempotent shutdown. Contain panics at every ABI boundary and return failure rather than unwinding into the IDE. `xcmcp-plugin` owns symbol names and lifecycle but delegates host calls to safe interfaces from `xcmcp-host-win`; it does not implement XCGUI/funSet adapters.
 
-The current measured `plug_data_` is `int type; int id; void *v[31]`, and `funSet` is `int (*)(plug_data_*)`. `doc/abi.md` describes observed type values/layouts and also records unverified, dangerous, or stale branches. Port only calls individually supported by that evidence. Do not infer missing XCGUI/IDE constants, signatures, struct layouts, calling conventions, or offsets; no ABI number is added by this contract. Keep unsafe host calls in `xcmcp-host-win`, with small audited wrappers and UI-thread assertions. XCGUI and `funSet` callbacks must not run from arbitrary request threads.
+The current measured `plug_data_` is `int type; int id; void *v[31]`, and `funSet` is `int (*)(plug_data_*)`. `doc/abi.md` describes observed type values/layouts and also records unverified, dangerous, or stale branches. Port only calls individually supported by that evidence. Do not infer missing XCGUI/IDE constants, signatures, struct layouts, calling conventions, or offsets; no ABI number is added by this contract. Keep unsafe host calls in `rust/crates/xcmcp-host-win/`, with small audited wrappers and UI-thread assertions. XCGUI and `funSet` callbacks must not run from arbitrary request threads.
 
 Any future Rust-owned buffer crossing C must use an explicit pointer+length contract and a matching Rust export to free it, or caller-provided storage. Prefer the existing plugin callback entrypoints for inbound calls. Never let either CRT free memory allocated by the other runtime.
 
@@ -89,6 +103,19 @@ The build entrypoint remains `dll/build.ps1` until an approved migration updates
 
 There is one implementation owner for each exported symbol and one listener per IDE process. `XC_MCP_BACKEND=cpp|rust` (default `cpp`) is the agreed future build/runtime selector; it chooses implementation at build/composition time, not two simultaneously initialized DLLs. Until Rust passes ABI, health, MCP, lifecycle and functional parity gates, production remains C++ and Rust must not be packaged as the plugin. Keep the C++ implementation intact during parity work; do not change its behavior to make a Rust comparison pass. Remove the temporary selector only after Rust is the sole tested implementation and the rollback window has closed. The selector is a migration contract; adding it to current C++ behavior is outside this task.
 
-## Required adoption gates
+## Required adoption gates aligned to migration slices
 
-For a Rust implementation release, prove x64 plugin load and all four entry names; clean init/exit/re-init behavior; live health and identity under two IDE processes; 92/92 tools with matching schemas; MCP error/notification/batch behavior; workspace session isolation/undo/redo; UI-thread affinity and bounded unload; C++ baseline parity on existing relevant `test/` scenarios; actual XCGUI/MSVC link and binary audit. No Rust functional gate is asserted by the workspace skeleton.
+The numbered gates below match the matrix's slices exactly; no gate implies Rust parity beyond the tested scope.
+
+0. **Contract and skeleton:** `cargo metadata`/`cargo check`; no C++ behavior changes. The skeleton compile is not a product gate.
+1. **Core and catalogs:** exact 30 + 62 tool names and schemas compared with the C++ runtime catalogs.
+2. **MCP:** initialize, ping, list/call, protocol errors, notification omission, batch behavior and empty-body HTTP 202 semantics pass protocol tests.
+3. **Transport:** loopback-only health/HTTP checks preserve port selection, health fields, Host/Origin and instance/project guards; two-process identity/discovery tests pass.
+4. **Host adapter:** supported ABI call sites are evidenced, UI-thread affinity is exercised, queued cancellation and unload prove no host call after shutdown; actual XCGUI/MSVC link succeeds.
+5. **Workspace:** session isolation/history/undo/redo, path/encoding/dry-run/write rules and workspace tool behavior pass existing C++ baseline scenarios.
+6. **Live tools:** all 30 `xc_*` tools preserve schemas/results and required UI routing; never call undocumented ABI branches.
+7. **Plugin integration:** x64 IDE load of all four exports; clean init/exit/re-init; one listener; build/package/binary audit selects the intended DLL.
+8. **Rust cutover:** relevant native acceptance for 92/92 tools, schemas, MCP/HTTP, sessions, host lifetime and package; retain C++ rollback selection until the agreed rollback window closes.
+9. **Retire C++:** only after accepted Rust-only release, rollback window closure, no selector consumer, and retained release evidence.
+
+The checked-in workspace skeleton has only passed Rust metadata and compile checks. It has not passed any product adoption gate above.

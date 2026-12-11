@@ -4,18 +4,19 @@ Use this matrix with `doc/RUST_ARCHITECTURE.md`. “Owner” names the Rust boun
 
 ## Crate and source ownership
 
-| Rust owner / path | Responsibility | Current C++ evidence / migration owner |
-|---|---|---|
-| `rust/crates/xcmcp-core` | stable errors, cancellation/deadline context, tool/session traits, portable domain values | `src/json.hpp`, common contracts in `src/workspace_internal.hpp`; core owns no Windows calls |
-| `rust/crates/xcmcp-plugin` | `cdylib`, four host exports, lifecycle state, composition root | `src/plugin.cpp`, `src/plug_abi.h`, `src/plug_abi.cpp`; sole owner of ABI entry symbols |
-| `rust/crates/xcmcp-transport` (next crate) | HTTP parser/server, instance publication, endpoint guards and health DTO | `src/http.cpp/.hpp`, `src/instance.cpp/.hpp`; `bridge/instances.py` is an independent compatibility consumer |
-| `rust/crates/xcmcp-mcp` (next crate) | JSON-RPC envelope, MCP initialize/notifications/batch, tool catalog protocol | `src/mcp.cpp/.hpp`, `src/json.cpp/.hpp`; schemas currently originate in `src/tools.cpp` and `src/workspace_catalog.hpp` |
-| `rust/crates/xcmcp-host-win` (next crate) | IDE funSet adapter, XCGUI calls, UI dispatch, dialog/log pane adapters | `src/plug_abi.*`, `src/xcgui_min.h`, `src/dialogs.*`, `src/mcp_log.*`, UI dispatcher in `src/tools.cpp`; ABI evidence in `doc/abi.md` |
-| `rust/crates/xcmcp-ide-tools` (next crate) | all 30 `xc_*` tools, exact schemas and outputs | `src/tools.cpp` plus `src/dialogs.cpp`; dialogs tool is `xc_get_dialogs` |
-| `rust/crates/xcmcp-workspace` (next crate) | all 62 `xcide_*` tools, project/session semantics, filesystem/XML and processes | `src/workspace.cpp`, `src/workspace_*.cpp`, `src/workspace_internal.hpp`, `src/workspace_catalog.hpp` |
-| `rust/crates/xcmcp-build` (future build integration) | build/link/package selection and Rust binary audit | `dll/build.ps1`, `dll/package.ps1`, `dll/verify-native.ps1`, `dll/verify.py`; `dll/build.ps1` remains current entrypoint until migrated |
+The seven canonical crates are exactly those listed here; names and paths are also defined in `doc/RUST_ARCHITECTURE.md`. Build/release stays in the existing `dll/` scripts and is not a Cargo crate.
 
-The two future protocol/host crates are separate because MCP/JSON-RPC is portable while IDE/XCGUI is process- and thread-affine. They can be introduced when implementation requires them; until then their boundaries belong to `xcmcp-plugin` and `xcmcp-core`. Never put tool implementations in the transport crate.
+| Canonical Rust owner / exact path | Sole responsibility | Current C++ evidence / owner remains |
+|---|---|---|
+| `xcmcp-core` — `rust/crates/xcmcp-core/` | shared errors, cancellation/deadline context, tool/session traits and portable domain types; no platform calls | common starter contracts; `src/json.hpp` and `src/workspace_internal.hpp` are C++ evidence only |
+| `xcmcp-plugin` — `rust/crates/xcmcp-plugin/` | cdylib, four host ABI exports, lifecycle state and composition root; only this crate defines export symbols | `src/plugin.cpp` lifecycle; `src/plug_abi.h`/`.cpp` ABI definition/evidence |
+| `xcmcp-mcp` — `rust/crates/xcmcp-mcp/` | MCP and JSON-RPC envelopes, methods, notifications and batches; separate from HTTP | `src/mcp.cpp`/`.hpp`, JSON value/parser in `src/json.cpp`/`.hpp` |
+| `xcmcp-transport` — `rust/crates/xcmcp-transport/` | HTTP parser/server, health/instance identity publication, port selection and request guards; invokes an injected MCP handler | `src/http.cpp`/`.hpp`, `src/instance.cpp`/`.hpp`; `bridge/instances.py` is a compatibility consumer |
+| `xcmcp-host-win` — `rust/crates/xcmcp-host-win/` | sole owner of unsafe `funSet`, XCGUI and Win32 host adapters, UI-thread dispatch, and dialog/log pane adapters; presents safe interfaces to tool crates | `src/plug_abi.cpp`/`.h`, `src/xcgui_min.h`, UI dispatch in `src/tools.cpp`, `src/dialogs.cpp`/`.hpp`, `src/mcp_log.cpp`/`.hpp`; ABI evidence in `doc/abi.md` |
+| `xcmcp-ide-tools` — `rust/crates/xcmcp-ide-tools/` | all 30 live `xc_*` handlers, schemas and registry; calls host only through safe `xcmcp-host-win` interfaces | catalog/dispatch in `src/tools.cpp`/`.hpp` and dialogs in `src/dialogs.cpp`; current schema owner remains C++ `tools.cpp` |
+| `xcmcp-workspace` — `rust/crates/xcmcp-workspace/` | workspace domain/session model and all 62 `xcide_*` handlers, including file/XML/process behavior | `src/workspace.cpp`/`.hpp`, `src/workspace_*.cpp`, `src/workspace_internal.hpp`, `src/workspace_catalog.hpp` |
+
+Dependency direction is `xcmcp-plugin -> {xcmcp-mcp, xcmcp-transport, xcmcp-host-win, xcmcp-ide-tools, xcmcp-workspace, xcmcp-core}`, `xcmcp-mcp -> xcmcp-core`, `xcmcp-transport -> xcmcp-core`, `xcmcp-host-win -> xcmcp-core`, `xcmcp-ide-tools -> {xcmcp-host-win, xcmcp-core}`, and `xcmcp-workspace -> {xcmcp-host-win, xcmcp-core}`. `xcmcp-mcp` consumes the `ToolRegistry` interface; HTTP transport receives the MCP request handler from plugin composition. Protocol does not depend on HTTP, and tool crates do not own unsafe adapter code. The plugin defines exports/lifecycle only; `xcmcp-host-win` defines XCGUI/funSet/UI adapters only. Do not make an `xcmcp-build` crate: `dll/build.ps1`, `dll/package.ps1`, `dll/verify-native.ps1`, and `dll/verify.py` remain build/release owners until a staged migration replaces them.
 
 ## Exact tool ownership (92)
 
@@ -38,20 +39,22 @@ Counts by source family: real-time IDE rows total 30; workspace rows total 62. T
 
 ## Migration order and completion evidence
 
-| Order | Slice | Required evidence before next slice |
-|---:|---|---|
-| 0 | Lock the contract and add workspace skeleton (this change) | `cargo metadata`; `cargo check`; no C++ behavior changes |
-| 1 | Core errors, JSON boundary and tool schemas; no host calls | Compare generated `tools/list` names, schema JSON, and count with C++ baseline |
-| 2 | MCP/JSON-RPC handler | Test initialize, ping, list/call, invalid input, batch and notification HTTP-body semantics |
-| 3 | HTTP/health/instance transport, still not production-selected | Local loopback tests, exact health fields, port selection, identity/project guards, two-instance tests |
-| 4 | Session store and filesystem/project model | Existing session/project/editor regressions; path, encoding, atomic write and dry-run parity |
-| 5 | Workspace read-only/catalog tools, then workspace mutations/process tools | Family-specific parity; mutating-call result/readback and process cleanup tests |
-| 6 | IDE adapter and real-time read-only tools, then IDE mutations | UI-thread tests, cancellation and unload tests; never invoke unverified ABI branches |
-| 7 | C ABI entry/lifecycle composition and dual-stack selector | Load/unload/re-init against real IDE; no duplicate listeners/symbol owners |
-| 8 | Switch default to Rust only after all 92-tool, HTTP, ABI, lifecycle and package gates pass | Full selected native acceptance and binary audit; retain C++ rollback selector through window |
-| 9 | Remove C++ path after accepted Rust-only release | No active selector consumer; release evidence and rollback window closed |
+The architecture's adoption gates refer to these same numbered dependency slices; no alternate migration sequence is implied.
 
-Do not parallelize a slice until its owner has stabilized the interface in `xcmcp-core`. At each step C++ remains executable baseline; compare behavior, not implementation shape.
+| Order | Canonical owner/path and dependency slice | Gate before dependent work / cutover |
+|---:|---|---|
+| 0 | Contract and existing skeleton: `doc/RUST_ARCHITECTURE.md`, this matrix, `rust/crates/xcmcp-core/`, `rust/crates/xcmcp-plugin/` | `cargo metadata`; `cargo check`; no C++ behavior changes. Skeleton compile is not a product gate. |
+| 1 | Core and tool catalogs: `xcmcp-core`; catalog adapters in `xcmcp-ide-tools` and `xcmcp-workspace` | Compare exact 30 + 62 tool names and schemas with C++ catalogs. |
+| 2 | MCP protocol: `rust/crates/xcmcp-mcp/` | Exercise initialize, ping, list/call, protocol errors, notification omission and batch semantics; confirm notification-only requests map to an empty body for transport to answer 202. |
+| 3 | HTTP and instance transport: `rust/crates/xcmcp-transport/` | Loopback/port/health/Host/Origin/instance/project guards and two-IDE identity/discovery checks match current behavior. |
+| 4 | Unsafe host/UI adapter: `rust/crates/xcmcp-host-win/` | Only measured ABI branches; real XCGUI/MSVC link; UI-thread affinity, queued cancellation and bounded unload show no host call after shutdown. |
+| 5 | Workspace domain, sessions and tools: `rust/crates/xcmcp-workspace/` | Session isolation/history/undo/redo, paths, encoding, dry-run, writes and process cleanup pass applicable C++ baseline regressions. |
+| 6 | Live IDE tools: `rust/crates/xcmcp-ide-tools/` | All 30 schemas/results and required UI routing match baseline; no unverified ABI calls. |
+| 7 | Plugin exports, lifecycle, composition and build selection: `rust/crates/xcmcp-plugin/` plus `dll/build.ps1`/package/audit scripts | x64 IDE loads all four exports; init/exit/re-init is clean, there is one listener, and package/binary audit selects the intended DLL. |
+| 8 | Rust cutover only after all preceding gates: composition/build selector defaults to Rust | Run relevant native acceptance for 92/92 tools, schemas, MCP/HTTP, sessions, host lifetime and package; retain C++ rollback selection for the agreed window. |
+| 9 | Retire C++ implementation only after accepted Rust-only release | Rollback window closed, no selector consumer, release evidence retained. |
+
+For each slice C++ remains the executable baseline; compare externally visible behavior, not implementation shape. Start a consumer only after the owning crate's interface is stable in `xcmcp-core` or its designated owning crate.
 
 ## File ownership and consumers
 
@@ -59,12 +62,17 @@ Do not parallelize a slice until its owner has stabilized the interface in `xcmc
 |---|---|---|
 | `doc/RUST_ARCHITECTURE.md`, `doc/RUST_MIGRATION_MATRIX.md` | architecture-contract producer; change only through a coordinated contract update | every Rust consumer |
 | `rust/Cargo.toml`, `rust/crates/xcmcp-core/**` | core contract owner | all Rust crates; API changes coordinated before consumers adapt |
-| `rust/crates/xcmcp-plugin/**` | plugin ABI/lifecycle owner | IDE loader and Rust composition root |
+| `rust/crates/xcmcp-plugin/**` | ABI export symbols, lifecycle and composition owner | IDE loader and Rust composition root; no unsafe host adapter implementation |
+| `rust/crates/xcmcp-mcp/**` | MCP/JSON-RPC owner, independent of HTTP | `ToolRegistry` and transport composition |
+| `rust/crates/xcmcp-transport/**` | HTTP/health/instance owner | MCP request handler and `bridge/instances.py` compatibility behavior |
+| `rust/crates/xcmcp-host-win/**` | unsafe XCGUI/funSet/Win32 and UI-thread adapter owner | `xcmcp-plugin`, `xcmcp-ide-tools`, `xcmcp-workspace` via safe interfaces |
+| `rust/crates/xcmcp-ide-tools/**` | 30 live tool behavior owner | MCP registry and safe host adapters |
+| `rust/crates/xcmcp-workspace/**` | workspace domain/session and 62 tool behavior owner | MCP registry and shared core/host interfaces |
 | `src/plugin.cpp`, `src/plug_abi.*` | existing C++ baseline owner, unchanged during Rust migration | C++ baseline and ABI evidence |
 | `src/http.*`, `src/instance.*`, `src/mcp.*`, `src/json.*` | existing C++ baseline owners, unchanged during Rust migration | baseline tests and HTTP clients |
 | `src/tools.cpp`, `src/dialogs.*`, `src/mcp_log.*`, `src/xcgui_min.h` | existing C++ baseline owners; `src/tools.cpp` also owns current 30-tool schemas | IDE host, 30 tool consumers and tests |
 | `src/workspace.cpp`, `src/workspace_*.cpp`, `src/workspace_catalog.hpp` | existing C++ baseline owners; catalog owns current 62 workspace schemas | workspace clients and tests |
-| `dll/build.ps1`, `dll/package.ps1`, `dll/verify-native.ps1`, `dll/verify.py` | build/release owner; unchanged until an explicitly staged Rust build integration | local build and package pipeline |
+| `dll/build.ps1`, `dll/package.ps1`, `dll/verify-native.ps1`, `dll/verify.py` | build/release owner; no Rust crate; unchanged until an explicitly staged Rust build integration | local build and package pipeline |
 | `bridge/**`, `xcbuild/**`, `wait_ready.py`, `mcp.json` | client/tooling owners; not part of DLL rewrite | external consumers; preserve current health/MCP and instance behavior |
 | `test/**`, `doc/abi.md` | current verification/evidence owner; do not rewrite historical observations as Rust facts | parity and release gates |
 

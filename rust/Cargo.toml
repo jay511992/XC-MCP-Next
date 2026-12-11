@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xcmcp-core",
+    "crates/xcmcp-plugin",
+]
+
+[workspace.package]
+edition = "2021"
+license = "UNLICENSED"
+version = "0.1.0"
+rust-version = "1.75"

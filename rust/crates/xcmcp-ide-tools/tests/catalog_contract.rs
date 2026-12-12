@@ -12,7 +12,7 @@ const CPP_TOOL_GOLDEN: &str = include_str!("../../../../test/rust-migration/gold
 fn make_context(cancellation: &Cancellation) -> ToolContext<'_> {
     ToolContext {
         cancellation,
-        deadline: Instant::now() + Duration::from_secs(1),
+        deadline: Some(Instant::now() + Duration::from_secs(1)),
     }
 }
 
@@ -156,7 +156,7 @@ fn cancellation_and_deadlines_stop_dispatch_before_argument_preflight() {
     let cancellation = Cancellation::default();
     let expired = ToolContext {
         cancellation: &cancellation,
-        deadline: Instant::now() - Duration::from_millis(1),
+        deadline: Some(Instant::now() - Duration::from_millis(1)),
     };
     let error = LiveTools::new()
         .call_json("xc_goto_function", "{}", &expired)

@@ -84,7 +84,7 @@ impl WorkspaceHost for RecordingHost {
 fn context(cancellation: &Cancellation) -> ToolContext<'_> {
     ToolContext {
         cancellation,
-        deadline: Instant::now() + Duration::from_secs(2),
+        deadline: Some(Instant::now() + Duration::from_secs(2)),
     }
 }
 

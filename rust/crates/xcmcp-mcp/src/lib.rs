@@ -202,7 +202,7 @@ mod tests {
     fn handle(mcp: &Mcp<Registry>, cancellation: &Cancellation, body: &str) -> Value {
         let context = ToolContext {
             cancellation,
-            deadline: Instant::now() + Duration::from_secs(1),
+            deadline: Some(Instant::now() + Duration::from_secs(1)),
         };
         serde_json::from_str(&mcp.handle(body, &context)).unwrap()
     }
@@ -339,7 +339,7 @@ mod tests {
                 r#"[{"method":"notifications/initialized"}]"#,
                 &ToolContext {
                     cancellation: &cancellation,
-                    deadline: Instant::now() + Duration::from_secs(1)
+                    deadline: Some(Instant::now() + Duration::from_secs(1))
                 }
             ),
             ""
@@ -361,7 +361,7 @@ mod tests {
         );
         let context = ToolContext {
             cancellation: &cancellation,
-            deadline: Instant::now() + Duration::from_secs(1),
+            deadline: Some(Instant::now() + Duration::from_secs(1)),
         };
         assert_eq!(mcp.handle(r#"{"method":"absent"}"#, &context), "");
     }

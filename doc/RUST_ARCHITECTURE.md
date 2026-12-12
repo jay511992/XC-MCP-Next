@@ -57,7 +57,7 @@ There is one plugin runtime and one HTTP instance per IDE process. Runtime state
 
 The listener accepts loopback connections, dispatches requests to connection workers, and serializes IDE-facing request execution with one process-wide dispatch lock. Only the UI thread may perform XCGUI or IDE UI work. The Rust host adapter must marshal those operations to the IDE UI thread; it must not block that thread waiting for work that itself needs the UI thread. A per-request cancellation token signals disconnect, timeout or unload to queued work. Cancellation is cooperative: once a mutating operation has begun, a caller timeout does not prove it did not complete. Return an explicit outcome-unknown error and require readback before retry; never imply rollback or kill a running IDE operation.
 
-Shutdown order is contractual: reject/cancel pending UI work; stop dialog/log dispatchers; mark HTTP unavailable and stop accepting; close active sockets to wake blocked workers; join accept and connection workers; stop/close owned child processes; release host references last. No thread may call host code after unload begins. Never detach threads that capture plugin state. Tool execution and long-running workspace jobs have explicit deadlines; only operations that can safely stop should acknowledge cancellation as completed.
+Shutdown order is contractual: reject/cancel pending UI work; stop dialog/log dispatchers; mark HTTP unavailable and stop accepting; close active sockets to wake blocked workers; join accept and connection workers; stop/close owned child processes; release host references last. No thread may call host code after unload begins. Never detach threads that capture plugin state. ToolContext carries cancellation and an optional deadline (`None` means cancellation-only); set `Some` only for a documented operation-specific limit. HTTP/MCP must not impose a global handler deadline absent from the C++ contract.
 
 ## MCP and tool registration
 
@@ -79,7 +79,7 @@ pub trait SessionStore: Send + Sync {
 }
 ```
 
-The starter's `ToolContext` carries cancellation and deadline; `ToolError` has stable `kind`, message and retry-safety (`SafeToRetry`, `OutcomeUnknown`, `NotRetryable`). Add typed tool DTOs only where a tool family needs them; wire JSON remains the public interface.
+The starter's `ToolContext` carries cancellation and an optional deadline; `ToolError` has stable `kind`, message and retry-safety (`SafeToRetry`, `OutcomeUnknown`, `NotRetryable`). Add typed tool DTOs only where a tool family needs them; wire JSON remains the public interface.
 
 ## Workspace sessions and errors
 

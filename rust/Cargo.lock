@@ -99,6 +99,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "xcmcp-ide-tools"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "xcmcp-core",
+ "xcmcp-mcp",
+]
+
+[[package]]
 name = "xcmcp-mcp"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,472 @@
+[
+  {
+    "name": "xc_status",
+    "inputSchema": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "xc_get_project",
+    "inputSchema": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "xc_parse_status",
+    "inputSchema": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "xc_reset_parse_count",
+    "inputSchema": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "xc_server",
+    "description": "start|stop|status",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "start",
+            "stop",
+            "status"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "xc_ide_log",
+    "description": "写一行到 IDE 面板",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ]
+    }
+  },
+  {
+    "name": "xc_build",
+    "inputSchema": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "xc_menu_cmd",
+    "description": "compile|recompile|compile_all",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "enum": [
+            "compile",
+            "recompile",
+            "compile_all"
+          ]
+        },
+        "menu_id": {
+          "type": "integer"
+        }
+      }
+    }
+  },
+  {
+    "name": "xc_get_output",
+    "description": "调试输出窗格",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tailLines": {
+          "type": "integer"
+        },
+        "clear": {
+          "type": "boolean"
+        },
+        "maxChars": {
+          "type": "integer"
+        }
+      }
+    }
+  },
+  {
+    "name": "xc_get_dialogs",
+    "description": "当前错误提示弹窗;只读,无历史",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "maxChars": {
+          "type": "integer",
+          "default": 16000,
+          "minimum": 128,
+          "maximum": 65536
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "xc_save_all",
+    "inputSchema": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "xc_read_file",
+    "description": "读文本;限工程目录",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "allowOutsideProject": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path"
+      ]
+    }
+  },
+  {
+    "name": "xc_editor_get",
+    "inputSchema": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "xc_editor_set",
+    "description": "写盘;留BOM/CRLF",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "bom": {
+          "type": "string"
+        },
+        "allowOutsideProject": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "text"
+      ]
+    }
+  },
+  {
+    "name": "xc_new_file",
+    "description": "按type建模板",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    }
+  },
+  {
+    "name": "xc_add_file",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "open": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  {
+    "name": "xc_add_dir_files",
+    "description": "按扩展名批量加",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "dir": {
+          "type": "string"
+        },
+        "ext": {
+          "type": "string"
+        },
+        "open": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  {
+    "name": "xc_list_projects",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "root": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "root"
+      ]
+    }
+  },
+  {
+    "name": "xc_open_in_ide",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ]
+    }
+  },
+  {
+    "name": "xc_tree_probe",
+    "description": "dump|select|clean",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  {
+    "name": "xc_symbol",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "lineno": {
+          "type": "integer"
+        }
+      }
+    }
+  },
+  {
+    "name": "xc_goto_function",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    }
+  },
+  {
+    "name": "xc_list_functions",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "filter": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  {
+    "name": "xc_module_info",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  {
+    "name": "xc_module_list",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "limit": {
+          "type": "integer"
+        },
+        "all": {
+          "type": "boolean"
+        },
+        "projectOnly": {
+          "type": "boolean"
+        },
+        "withDeps": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  {
+    "name": "xc_module_search",
+    "description": "dependsOn反查依赖",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "dependsOn": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "all": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  {
+    "name": "xc_module_add",
+    "inputSchema": {}
+  },
+  {
+    "name": "xc_module_remove",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  {
+    "name": "xc_module_create",
+    "description": "生成module_xxx.h/.cpp",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "alias": {
+          "type": "string"
+        },
+        "author": {
+          "type": "string"
+        },
+        "remark": {
+          "type": "string"
+        },
+        "dir": {
+          "type": "string"
+        },
+        "subdir": {
+          "type": "string"
+        },
+        "location": {
+          "type": "string",
+          "enum": [
+            "project",
+            "dev",
+            "main"
+          ]
+        },
+        "libs": {
+          "type": "string"
+        },
+        "libs86": {
+          "type": "string"
+        },
+        "dlls": {
+          "type": "string"
+        },
+        "dlls86": {
+          "type": "string"
+        },
+        "includes": {
+          "type": "string"
+        },
+        "addToProject": {
+          "type": "boolean"
+        },
+        "force": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    }
+  },
+  {
+    "name": "xc_probe_cmd",
+    "description": "需allow_unsafe+confirm",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "cmd_id": {
+          "type": "integer"
+        },
+        "arg0": {
+          "type": "integer"
+        },
+        "allow_unsafe": {
+          "type": "boolean"
+        },
+        "confirm": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "cmd_id"
+      ]
+    }
+  }
+]

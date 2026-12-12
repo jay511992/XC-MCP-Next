@@ -14,9 +14,10 @@ writes, project discovery, source function scanning, tree listing, new-file
 creation, and module XML edits. Project-scoped paths require a host project
 snapshot unless `allowOutsideProject=true` is explicitly supplied. New source
 files receive the C++ BOM/CRLF defaults; an existing empty source file keeps no
-BOM or CRLF, just like any other existing file. Function scans check the tool
-context around bounded reads and throughout long line scans. A project snapshot
-error falls back to `XC_IDE_ROOT` module roots only when the host reports
+BOM or CRLF, just like any other existing file. Function scans read in 64 KiB
+chunks, checking the tool context before and after each read, and use a linear-
+time filter matcher with bounded cancellation checks. A project snapshot error
+falls back to `XC_IDE_ROOT` module roots only when the host reports
 `HostUnavailable`; cancellation and deadlines propagate to the caller.
 
 The current plugin composition has no `UiDispatcher`. As a result, every

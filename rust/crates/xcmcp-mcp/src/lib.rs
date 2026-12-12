@@ -100,11 +100,26 @@ impl<R: ToolRegistry + ?Sized> Mcp<R> {
                 let arguments = encode(&arguments);
                 let result = match self.registry.call_json(name, &arguments, context) {
                     Ok(text) => {
-                        json!({"content": [{"type": "text", "text": sanitize_utf8(text.as_bytes())}]})
+                        let is_error = serde_json::from_str::<Value>(&text)
+                            .ok()
+                            .and_then(|value| value.get("ok").and_then(Value::as_bool))
+                            == Some(false);
+                        let mut result = json!({"content": [{"type": "text", "text": text}]});
+                        if is_error {
+                            result["isError"] = Value::Bool(true);
+                        }
+                        result
                     }
-                    Err(error) => {
-                        json!({"content": [{"type": "text", "text": sanitize_utf8(error.message.as_bytes())}], "isError": true})
-                    }
+                    Err(error) => json!({
+                        "content": [{
+                            "type": "text",
+                            "text": encode(&json!({
+                                "ok": false,
+                                "error": sanitize_utf8(error.message.as_bytes())
+                            }))
+                        }],
+                        "isError": true
+                    }),
                 };
                 Some(result)
             }
@@ -172,6 +187,8 @@ mod tests {
                     "failed",
                     RetrySafety::NotRetryable,
                 ))
+            } else if name == "business_error" {
+                Ok(r#"{"ok":false,"error":"business failure","detail":{"code":17}}"#.into())
             } else {
                 Ok(format!("{{\"name\":\"{name}\",\"arguments\":{arguments}}}"))
             }
@@ -267,6 +284,42 @@ mod tests {
                 r#"{"id":4,"method":"tools/call","params":{"name":"bad"}}"#
             )["result"]["isError"],
             true
+        );
+    }
+
+    #[test]
+    fn tool_business_errors_preserve_json_and_mark_mcp_error() {
+        let (mcp, cancellation) = mcp();
+        let call = handle(
+            &mcp,
+            &cancellation,
+            r#"{"id":5,"method":"tools/call","params":{"name":"business_error"}}"#,
+        );
+        assert_eq!(call["result"]["isError"], true);
+        assert_eq!(
+            call["result"]["content"][0]["text"],
+            r#"{"ok":false,"error":"business failure","detail":{"code":17}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(call["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()["detail"]["code"],
+            17
+        );
+    }
+
+    #[test]
+    fn registry_errors_use_the_established_tool_json_envelope() {
+        let (mcp, cancellation) = mcp();
+        let call = handle(
+            &mcp,
+            &cancellation,
+            r#"{"id":6,"method":"tools/call","params":{"name":"bad"}}"#,
+        );
+        assert_eq!(call["result"]["isError"], true);
+        assert_eq!(
+            serde_json::from_str::<Value>(call["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap(),
+            json!({"ok": false, "error": "failed"})
         );
     }
 

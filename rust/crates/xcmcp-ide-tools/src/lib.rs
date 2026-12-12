@@ -16,9 +16,11 @@ use xcmcp_host_win::{HostContext, KeyCommand, MenuCommand, ModuleLookup};
 
 const LIVE_TOOL_CATALOG: &str = include_str!("catalog.json");
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const FILE_READ_CHUNK_BYTES: usize = 64 * 1024;
 const DEFAULT_OUTPUT_CHARS: usize = 60_000;
 const DEFAULT_OUTPUT_LINES: usize = 200;
 const FUNCTION_SCAN_CHECK_BYTES: usize = 16 * 1024;
+const FUNCTION_MATCH_CHECK_STEPS: usize = 16 * 1024;
 
 /// Registry for the canonical 30 live tools.
 pub struct LiveTools {
@@ -523,10 +525,13 @@ impl LiveTools {
                 continue;
             }
             context.check()?;
-            let read_result = read_bounded(&path);
+            let read_result = read_bounded_with_check(&path, || context.check());
             context.check()?;
             let raw = match read_result {
                 Ok(raw) => raw,
+                Err(error) if matches!(error.kind, ErrorKind::Cancelled | ErrorKind::TimedOut) => {
+                    return Err(error);
+                }
                 Err(error) => {
                     if first_error.is_none() {
                         first_error = Some(error.message);
@@ -1819,6 +1824,45 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, ToolError> {
     }
     fs::read(path).map_err(io_error)
 }
+fn read_bounded_with_check(
+    path: &Path,
+    mut check: impl FnMut() -> Result<(), ToolError>,
+) -> Result<Vec<u8>, ToolError> {
+    check()?;
+    let metadata = fs::metadata(path).map_err(io_error)?;
+    check()?;
+    if metadata.len() > MAX_FILE_BYTES {
+        return Err(operation("文件超过 64MB，拒绝读取"));
+    }
+
+    check()?;
+    let file = fs::File::open(path).map_err(io_error)?;
+    check()?;
+    read_bounded_reader(file, check)
+}
+
+fn read_bounded_reader(
+    mut reader: impl Read,
+    mut check: impl FnMut() -> Result<(), ToolError>,
+) -> Result<Vec<u8>, ToolError> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0; FILE_READ_CHUNK_BYTES];
+
+    loop {
+        check()?;
+        let read_result = reader.read(&mut chunk);
+        check()?;
+        let read = read_result.map_err(io_error)?;
+        if read == 0 {
+            return Ok(bytes);
+        }
+        if bytes.len() as u64 + read as u64 > MAX_FILE_BYTES {
+            return Err(operation("文件超过 64MB，拒绝读取"));
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+}
+
 fn scan_function_lines(
     content: &str,
     filter: &str,
@@ -1972,26 +2016,63 @@ fn contains_with_check(
 ) -> Result<bool, ToolError> {
     let haystack = haystack.as_bytes();
     let needle = needle.as_bytes();
+    check()?;
     if needle.is_empty() {
         return Ok(true);
     }
     if haystack.len() < needle.len() {
         return Ok(false);
     }
-    let search_end = haystack.len() - needle.len() + 1;
-    let mut search_start = 0;
-    while search_start < search_end {
-        check()?;
-        let chunk_end = (search_start + FUNCTION_SCAN_CHECK_BYTES).min(search_end);
-        let overlap_end = chunk_end + needle.len() - 1;
-        if haystack[search_start..overlap_end]
-            .windows(needle.len())
-            .any(|window| window == needle)
-        {
-            return Ok(true);
+
+    let mut prefix_lengths = Vec::with_capacity(needle.len());
+    prefix_lengths.push(0);
+    let mut prefix_length = 0;
+    let mut steps_since_check = 0;
+    for index in 1..needle.len() {
+        while prefix_length > 0 && needle[index] != needle[prefix_length] {
+            prefix_length = prefix_lengths[prefix_length - 1];
+            steps_since_check += 1;
+            if steps_since_check >= FUNCTION_MATCH_CHECK_STEPS {
+                check()?;
+                steps_since_check = 0;
+            }
         }
-        search_start = chunk_end;
+        if needle[index] == needle[prefix_length] {
+            prefix_length += 1;
+        }
+        prefix_lengths.push(prefix_length);
+        steps_since_check += 1;
+        if steps_since_check >= FUNCTION_MATCH_CHECK_STEPS {
+            check()?;
+            steps_since_check = 0;
+        }
     }
+
+    let mut matched = 0;
+    steps_since_check = 0;
+    for &byte in haystack {
+        while matched > 0 && byte != needle[matched] {
+            matched = prefix_lengths[matched - 1];
+            steps_since_check += 1;
+            if steps_since_check >= FUNCTION_MATCH_CHECK_STEPS {
+                check()?;
+                steps_since_check = 0;
+            }
+        }
+        if byte == needle[matched] {
+            matched += 1;
+            if matched == needle.len() {
+                check()?;
+                return Ok(true);
+            }
+        }
+        steps_since_check += 1;
+        if steps_since_check >= FUNCTION_MATCH_CHECK_STEPS {
+            check()?;
+            steps_since_check = 0;
+        }
+    }
+    check()?;
     Ok(false)
 }
 
@@ -2556,6 +2637,34 @@ fn json_map(value: Value) -> Map<String, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    struct CancelAfterFirstChunk<'a> {
+        cancellation: &'a xcmcp_core::Cancellation,
+        read_calls: &'a Cell<usize>,
+    }
+
+    impl Read for CancelAfterFirstChunk<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.read_calls.set(self.read_calls.get() + 1);
+            buffer.fill(b'x');
+            self.cancellation.cancel();
+            Ok(buffer.len())
+        }
+    }
+
+    struct FilledReader {
+        remaining: u64,
+    }
+
+    impl Read for FilledReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let read = buffer.len().min(self.remaining as usize);
+            buffer[..read].fill(b'x');
+            self.remaining -= read as u64;
+            Ok(read)
+        }
+    }
 
     #[test]
     fn function_scanning_keeps_filter_and_crlf_line_numbers() {
@@ -2588,6 +2697,129 @@ mod tests {
             assert_eq!(error.message, "scan interrupted");
             assert_eq!(checks, 3);
         }
+    }
+
+    #[test]
+    fn bounded_reader_stops_when_cancelled_between_chunks() {
+        let cancellation = xcmcp_core::Cancellation::default();
+        let context = ToolContext {
+            cancellation: &cancellation,
+            deadline: None,
+        };
+        let read_calls = Cell::new(0);
+        let reader = CancelAfterFirstChunk {
+            cancellation: &cancellation,
+            read_calls: &read_calls,
+        };
+
+        let error = read_bounded_reader(reader, || context.check()).unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::Cancelled);
+        assert_eq!(read_calls.get(), 1);
+    }
+
+    #[test]
+    fn bounded_reader_propagates_timeout_after_a_chunk() {
+        let mut checks = 0;
+        let error = read_bounded_reader(
+            FilledReader {
+                remaining: (FILE_READ_CHUNK_BYTES * 2) as u64,
+            },
+            || {
+                checks += 1;
+                if checks == 2 {
+                    Err(ToolError::new(
+                        ErrorKind::TimedOut,
+                        "read timed out",
+                        RetrySafety::OutcomeUnknown,
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::TimedOut);
+        assert_eq!(checks, 2);
+    }
+
+    #[test]
+    fn bounded_reader_rejects_files_over_64_mib() {
+        let error = read_bounded_reader(
+            FilledReader {
+                remaining: MAX_FILE_BYTES + 1,
+            },
+            || Ok(()),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::OperationFailed);
+        assert_eq!(error.message, "文件超过 64MB，拒绝读取");
+    }
+
+    #[test]
+    fn function_filter_handles_long_repeated_prefix_nonmatch() {
+        let needle = format!("{}b", "a".repeat(FUNCTION_MATCH_CHECK_STEPS * 4));
+        let haystack = "a".repeat(FUNCTION_MATCH_CHECK_STEPS * 8);
+        let mut check = || Ok(());
+
+        assert!(!contains_with_check(&haystack, &needle, &mut check).unwrap());
+    }
+
+    #[test]
+    fn function_filter_matches_across_a_read_chunk_boundary() {
+        let needle = "cross-boundary-pattern";
+        let mut haystack = "x".repeat(FILE_READ_CHUNK_BYTES - needle.len() / 2);
+        haystack.push_str(needle);
+        let mut check = || Ok(());
+
+        assert!(contains_with_check(&haystack, needle, &mut check).unwrap());
+    }
+
+    #[test]
+    fn function_filter_propagates_cancellation_during_matching() {
+        let cancellation = xcmcp_core::Cancellation::default();
+        let context = ToolContext {
+            cancellation: &cancellation,
+            deadline: None,
+        };
+        let haystack = "a".repeat(FUNCTION_MATCH_CHECK_STEPS * 2);
+        let mut checks = 0;
+        let error = contains_with_check(&haystack, "z", &mut || {
+            checks += 1;
+            if checks == 2 {
+                cancellation.cancel();
+            }
+            context.check()
+        })
+        .unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::Cancelled);
+        assert_eq!(checks, 2);
+    }
+
+    #[test]
+    fn function_filter_propagates_timeout_during_preprocessing() {
+        let needle = format!("{}b", "a".repeat(FUNCTION_MATCH_CHECK_STEPS * 3));
+        let haystack = "a".repeat(needle.len());
+        let mut checks = 0;
+        let error = contains_with_check(&haystack, &needle, &mut || {
+            checks += 1;
+            if checks == 2 {
+                Err(ToolError::new(
+                    ErrorKind::TimedOut,
+                    "filter preprocessing timed out",
+                    RetrySafety::OutcomeUnknown,
+                ))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::TimedOut);
+        assert_eq!(checks, 2);
     }
 
     #[test]

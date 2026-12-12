@@ -409,8 +409,13 @@ dependencies = [
 name = "xcmcp-plugin"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "xcmcp-core",
  "xcmcp-host-win",
+ "xcmcp-ide-tools",
+ "xcmcp-mcp",
+ "xcmcp-transport",
+ "xcmcp-workspace",
 ]
 
 [[package]]

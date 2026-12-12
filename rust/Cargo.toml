@@ -5,6 +5,7 @@ members = [
     "crates/xcmcp-host-win",
     "crates/xcmcp-plugin",
     "crates/xcmcp-mcp",
+    "crates/xcmcp-transport",
     "crates/xcmcp-ide-tools",
     "crates/xcmcp-workspace",
 ]

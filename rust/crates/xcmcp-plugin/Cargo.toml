@@ -7,7 +7,9 @@ rust-version.workspace = true
 
 [lib]
 crate-type = ["cdylib"]
+name = "plug_xcmcp"
 path = "src/lib.rs"
 
 [dependencies]
 xcmcp-core = { path = "../xcmcp-core" }
+xcmcp-host-win = { path = "../xcmcp-host-win" }

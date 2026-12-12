@@ -92,6 +92,13 @@ name = "xcmcp-core"
 version = "0.1.0"
 
 [[package]]
+name = "xcmcp-host-win"
+version = "0.1.0"
+dependencies = [
+ "xcmcp-core",
+]
+
+[[package]]
 name = "xcmcp-mcp"
 version = "0.1.0"
 dependencies = [
@@ -105,6 +112,7 @@ name = "xcmcp-plugin"
 version = "0.1.0"
 dependencies = [
  "xcmcp-core",
+ "xcmcp-host-win",
 ]
 
 [[package]]

@@ -139,9 +139,11 @@ impl FileSystem for LocalFileSystem {
 mod tests {
     use super::*;
     use std::io;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Barrier};
     use std::thread;
-    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static NEXT_TEST_ROOT: AtomicU64 = AtomicU64::new(0);
 
     struct FailReplacement;
 
@@ -169,16 +171,16 @@ mod tests {
     }
 
     fn root() -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "xcmcp-workspace-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&path).unwrap();
-        path
+        loop {
+            let id = NEXT_TEST_ROOT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("xcmcp-workspace-test-{}-{id}", std::process::id(),));
+            match fs::create_dir(&path) {
+                Ok(()) => return path,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("cannot create test root {}: {error}", path.display()),
+            }
+        }
     }
 
     #[test]

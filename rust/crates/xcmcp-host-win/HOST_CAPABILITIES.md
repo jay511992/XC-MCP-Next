@@ -74,6 +74,12 @@ Types 3 and 4 write a 48-byte record inline at `&Data.v[1]` and `&Data.v[2]`,
 respectively. `SymbolInfo` maps that record to the established `xc_symbol`
 field names as follows:
 
+The requested operation selects the slot: type 3 uses `v[1]`, while type 4
+uses `v[2]`; the returned `Data.type` is not used to select it. The first
+eight bytes are the `kind` and `line` fields, not a record pointer. The host
+return code signals not-found, so a successful result with `kind == 0` and
+`line == 0` is still decoded when its `name` pointer is non-null.
+
 | `SymbolInfo` field | `xc_symbol` JSON key | Inline record offset |
 |---|---|---:|
 | `kind` | `symbol_type` | `0x00` |

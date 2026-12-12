@@ -117,25 +117,39 @@ struct SymbolRecord {
     file: *const core::ffi::c_void,
 }
 
-fn symbol_record_slot(data_type: i32) -> usize {
-    match data_type {
-        3 => 1,
-        4 => 2,
-        _ => unreachable!("symbol records only use measured type 3 and type 4"),
+fn symbol_record_slot(has_location: bool) -> usize {
+    if has_location {
+        2
+    } else {
+        1
     }
 }
 
-fn symbol_record_start(data: &Data) -> *const SymbolRecord {
-    let slot = symbol_record_slot(data.r#type);
+fn symbol_record_start(data: &Data, slot: usize) -> *const SymbolRecord {
     core::ptr::addr_of!(data.v[slot]).cast()
 }
 
-fn read_inline_symbol_record(data: &Data) -> SymbolRecord {
-    let address = symbol_record_start(data);
+fn read_inline_symbol_record(data: &Data, slot: usize) -> SymbolRecord {
+    let address = symbol_record_start(data, slot);
     // SAFETY: The host writes into this local Data payload synchronously. The
     // measured x64 slots v[1] and v[2] each have at least 48 bytes of inline
     // storage remaining, and SymbolRecord has the matching repr(C) layout.
     unsafe { address.read_unaligned() }
+}
+
+fn decode_symbol_record_result(
+    data: &Data,
+    host_result: i32,
+    record_slot: usize,
+) -> Result<SymbolRecord, ToolError> {
+    if host_result == 0 {
+        return Err(ToolError::new(
+            ErrorKind::OperationFailed,
+            "IDE symbol was not found",
+            xcmcp_core::RetrySafety::SafeToRetry,
+        ));
+    }
+    Ok(read_inline_symbol_record(data, record_slot))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -770,8 +784,10 @@ mod abi {
         let name_wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
         let path_wide =
             location.map(|(path, _)| path.encode_utf16().chain(Some(0)).collect::<Vec<_>>());
+        let has_location = location.is_some();
+        let record_slot = symbol_record_slot(has_location);
         let mut data = Data::zeroed(
-            if location.is_some() { 4 } else { 3 },
+            if has_location { 4 } else { 3 },
             location.map_or(0, |(_, line)| line),
         );
         if let Some(path) = path_wide.as_ref() {
@@ -780,18 +796,8 @@ mod abi {
         } else {
             data.v[0] = name_wide.as_ptr() as *mut c_void;
         }
-        if call(handles, &mut data)? == 0 {
-            return Err(ToolError::new(
-                ErrorKind::OperationFailed,
-                "IDE symbol was not found",
-                xcmcp_core::RetrySafety::SafeToRetry,
-            ));
-        }
-        let record_slot = symbol_record_slot(data.r#type);
-        if data.v[record_slot].is_null() {
-            return Err(host_unavailable("IDE symbol lookup returned no record"));
-        }
-        let record = read_inline_symbol_record(&data);
+        let host_result = call(handles, &mut data)?;
+        let record = decode_symbol_record_result(&data, host_result, record_slot)?;
         Ok(SymbolInfo {
             kind: record.kind,
             line: record.line,
@@ -1085,13 +1091,15 @@ mod tests {
         }
     }
 
-    fn assert_inline_symbol_record(data_type: i32, expected_slot: usize) {
+    fn assert_inline_symbol_record(has_location: bool, expected_slot: usize) {
         assert_eq!(size_of::<usize>(), 8, "the measured symbol record is x64");
         assert_eq!(size_of::<SymbolRecord>(), 48);
 
+        let data_type = if has_location { 4 } else { 3 };
         let mut data = Data::zeroed(data_type, 0);
+        assert_eq!(symbol_record_slot(has_location), expected_slot);
         data.v[0] = 0x1111usize as *mut _;
-        if data_type == 4 {
+        if has_location {
             data.v[1] = 0x2222usize as *mut _;
         }
 
@@ -1110,11 +1118,11 @@ mod tests {
         write_record_field(record_start, 0x28, file);
 
         assert_eq!(
-            symbol_record_start(&data),
+            symbol_record_start(&data, expected_slot),
             core::ptr::addr_of!(data.v[expected_slot]).cast::<SymbolRecord>()
         );
         assert_eq!(
-            read_inline_symbol_record(&data),
+            read_inline_symbol_record(&data, expected_slot),
             SymbolRecord {
                 kind: 1002,
                 line: 16,
@@ -1154,12 +1162,42 @@ mod tests {
 
     #[test]
     fn type3_symbol_decodes_inline_record_at_v1() {
-        assert_inline_symbol_record(3, 1);
+        assert_inline_symbol_record(false, 1);
     }
 
     #[test]
     fn type4_symbol_decodes_inline_record_at_v2() {
-        assert_inline_symbol_record(4, 2);
+        assert_inline_symbol_record(true, 2);
+    }
+
+    #[test]
+    fn zero_kind_and_line_with_name_is_a_found_inline_record() {
+        assert_eq!(size_of::<usize>(), 8, "the measured symbol record is x64");
+
+        for (has_location, input_type, mutated_type) in [(false, 3, 4), (true, 4, 3)] {
+            let record_slot = symbol_record_slot(has_location);
+            let mut data = Data::zeroed(input_type, 0);
+            let name = 0x1234usize as *const core::ffi::c_void;
+            let record_start = core::ptr::addr_of_mut!(data.v[record_slot]).cast::<u8>();
+            write_record_field(record_start, 0x00, 0_i32);
+            write_record_field(record_start, 0x04, 0_i32);
+            write_record_field(record_start, 0x18, name);
+
+            // The host may change the input fields; slot selection must remain
+            // tied to the requested lookup operation, not this output value.
+            data.r#type = mutated_type;
+            let record = decode_symbol_record_result(&data, 1, record_slot).unwrap();
+
+            assert_eq!(record.kind, 0);
+            assert_eq!(record.line, 0);
+            assert_eq!(record.name, name);
+            assert_eq!(
+                decode_symbol_record_result(&data, 0, record_slot)
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::OperationFailed
+            );
+        }
     }
 
     #[test]

@@ -6,6 +6,13 @@
 //! removes it before return, and a callback that has started must finish before
 //! dispatch returns. The callback type is `Send`, which makes the temporary
 //! cross-thread access sound.
+//!
+//! Shutdown is deliberately owner-thread-only. `DestroyWindow` synchronously
+//! invokes the window procedure on that same thread, so a successful shutdown
+//! returns only after the dispatcher WndProc and its `DefWindowProcW` call have
+//! unwound. An off-thread shutdown is rejected before it changes dispatcher
+//! state; callers must arrange shutdown on the owner thread and keep the DLL
+//! loaded until that call returns successfully.
 
 use crate::{host_unavailable, HostHandles, UiDispatcher};
 use std::collections::HashMap;
@@ -50,19 +57,21 @@ impl UiThreadDispatcher {
     }
 }
 
-/// Explicit lifecycle owner for the UI dispatcher. Shut it down before
-/// invalidating host handles or unloading the plugin DLL.
+/// Explicit lifecycle owner for the UI dispatcher. Shut it down on the owning
+/// UI thread before invalidating host handles or unloading the plugin DLL.
 #[derive(Clone)]
 pub struct UiDispatcherShutdown {
     inner: Arc<DispatcherInner>,
 }
 
 impl UiDispatcherShutdown {
-    /// Rejects new work, cancels queued callers, waits for an already-started
-    /// callback to finish, and destroys the message-only window on its owner
-    /// thread. If called reentrantly from inside a callback, it closes the
-    /// queue and returns an error; call it again after that callback unwinds
-    /// before unloading the plugin.
+    /// Rejects new work, cancels queued callers, and synchronously destroys the
+    /// message-only window on its owner thread. It returns `HostUnavailable`
+    /// without changing dispatcher state when called from any other thread;
+    /// marshal the call to the owner thread and keep the DLL loaded until it
+    /// returns `Ok(())`. If called reentrantly from inside a callback, it closes
+    /// the queue and returns an error; retry only after that callback and its
+    /// WndProc have unwound.
     pub fn shutdown(&self) -> Result<(), ToolError> {
         #[cfg(windows)]
         {
@@ -81,7 +90,6 @@ struct DispatcherInner {
     window: std::sync::atomic::AtomicPtr<std::ffi::c_void>,
     ui_thread_id: u32,
     state: Mutex<DispatcherState>,
-    changed: Condvar,
     #[cfg(windows)]
     class_registered: std::sync::atomic::AtomicBool,
     #[cfg(windows)]
@@ -90,7 +98,6 @@ struct DispatcherInner {
 
 struct DispatcherState {
     shutting_down: bool,
-    destroy_posted: bool,
     next_id: usize,
     pending: HashMap<usize, Arc<DispatchRequest>>,
     running: usize,
@@ -129,12 +136,10 @@ impl DispatcherInner {
             ui_thread_id,
             state: Mutex::new(DispatcherState {
                 shutting_down: false,
-                destroy_posted: false,
                 next_id: 0,
                 pending: HashMap::new(),
                 running: 0,
             }),
-            changed: Condvar::new(),
             #[cfg(windows)]
             class_registered: std::sync::atomic::AtomicBool::new(false),
             #[cfg(windows)]
@@ -167,7 +172,6 @@ impl DispatcherInner {
     fn finish_running(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.running = state.running.saturating_sub(1);
-            self.changed.notify_all();
         }
     }
 
@@ -455,8 +459,12 @@ fn install_on_hwnd(
 
 #[cfg(windows)]
 fn shutdown_inner(inner: &Arc<DispatcherInner>) -> Result<(), ToolError> {
-    let current_thread = current_thread_id();
-    let on_ui_thread = current_thread == inner.ui_thread_id;
+    if current_thread_id() != inner.ui_thread_id {
+        return Err(host_unavailable(
+            "IDE UI dispatcher shutdown must run on its owning UI thread",
+        ));
+    }
+
     {
         let mut state = inner
             .state
@@ -470,95 +478,24 @@ fn shutdown_inner(inner: &Arc<DispatcherInner>) -> Result<(), ToolError> {
                 request.changed.notify_all();
             }
         }
-        inner.changed.notify_all();
-        if on_ui_thread && state.running != 0 {
+        if state.running != 0 {
             return Err(host_unavailable(
                 "UI dispatcher shutdown must finish after the active callback unwinds",
             ));
         }
     }
 
-    if !on_ui_thread {
-        let mut state = inner
-            .state
-            .lock()
-            .map_err(|_| host_unavailable("IDE UI dispatcher state is unavailable"))?;
-        while state.running != 0 {
-            state = inner
-                .changed
-                .wait(state)
-                .map_err(|_| host_unavailable("IDE UI dispatcher state is unavailable"))?;
-        }
+    let window = inner.window.load(std::sync::atomic::Ordering::Acquire);
+    if window.is_null() {
+        return Ok(());
     }
-
-    if on_ui_thread {
-        let window = {
-            let mut state = inner
-                .state
-                .lock()
-                .map_err(|_| host_unavailable("IDE UI dispatcher state is unavailable"))?;
-            let window = inner.window.load(std::sync::atomic::Ordering::Acquire);
-            if window.is_null() {
-                return Ok(());
-            }
-            // Coordinate direct UI-thread destruction with a concurrent
-            // off-thread shutdown. If that thread already posted WM_UI_DESTROY,
-            // the post is complete before it releases this same lock; destroying
-            // now is safe and the queued message will be discarded with HWND.
-            state.destroy_posted = true;
-            window
-        };
-        // SAFETY: The caller is the owning UI thread; shutdown has stopped all
-        // new work and verified no callback is active.
-        if unsafe { win32::DestroyWindow(window) } == 0 {
-            return Err(host_unavailable(
-                "IDE UI dispatcher window could not be destroyed",
-            ));
-        }
-    } else {
-        let should_wait = {
-            let mut state = inner
-                .state
-                .lock()
-                .map_err(|_| host_unavailable("IDE UI dispatcher state is unavailable"))?;
-            if !state.destroy_posted {
-                state.destroy_posted = true;
-                let window = inner.window.load(std::sync::atomic::Ordering::Acquire);
-                if window.is_null() {
-                    false
-                } else {
-                    // SAFETY: The dispatcher owns this window; WM_UI_DESTROY is
-                    // handled on its owner thread. Posting under `state` makes
-                    // the one-shot claim indivisible from UI-thread destruction,
-                    // preventing a post to a destroyed/reused HWND.
-                    if unsafe { win32::PostMessageW(window, WM_UI_DESTROY, 0, 0) } == 0 {
-                        state.destroy_posted = false;
-                        return Err(host_unavailable(
-                            "IDE UI dispatcher shutdown could not reach the UI thread",
-                        ));
-                    }
-                    true
-                }
-            } else {
-                true
-            }
-        };
-        if should_wait {
-            let mut state = inner
-                .state
-                .lock()
-                .map_err(|_| host_unavailable("IDE UI dispatcher state is unavailable"))?;
-            while !inner
-                .window
-                .load(std::sync::atomic::Ordering::Acquire)
-                .is_null()
-            {
-                state = inner
-                    .changed
-                    .wait(state)
-                    .map_err(|_| host_unavailable("IDE UI dispatcher state is unavailable"))?;
-            }
-        }
+    // SAFETY: The caller is the owning UI thread. `DestroyWindow` synchronously
+    // dispatches WM_NCDESTROY here and does not return until this window's
+    // WndProc has returned, including its final DefWindowProcW call.
+    if unsafe { win32::DestroyWindow(window) } == 0 {
+        return Err(host_unavailable(
+            "IDE UI dispatcher window could not be destroyed",
+        ));
     }
     Ok(())
 }
@@ -583,8 +520,6 @@ pub(crate) fn install_for_test(
 
 #[cfg(windows)]
 const WM_UI_DISPATCH: u32 = 0x8000 + 0x4D45;
-#[cfg(windows)]
-const WM_UI_DESTROY: u32 = 0x8000 + 0x4D46;
 
 #[cfg(windows)]
 mod win32 {
@@ -603,6 +538,34 @@ mod win32 {
     ];
 
     type WindowProc = unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize;
+
+    #[cfg(test)]
+    std::thread_local! {
+        static WINDOW_PROC_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    struct WindowProcDepthGuard;
+
+    #[cfg(test)]
+    impl WindowProcDepthGuard {
+        fn enter() -> Self {
+            WINDOW_PROC_DEPTH.with(|depth| depth.set(depth.get() + 1));
+            Self
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for WindowProcDepthGuard {
+        fn drop(&mut self) {
+            WINDOW_PROC_DEPTH.with(|depth| depth.set(depth.get() - 1));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn window_proc_depth() -> usize {
+        WINDOW_PROC_DEPTH.with(std::cell::Cell::get)
+    }
 
     #[repr(C)]
     struct WindowClassW {
@@ -817,6 +780,9 @@ mod win32 {
         wparam: usize,
         lparam: isize,
     ) -> isize {
+        #[cfg(test)]
+        let _depth = WindowProcDepthGuard::enter();
+
         if message == WM_NCCREATE {
             // SAFETY: Windows sends a valid CREATESTRUCTW during WM_NCCREATE;
             // `lpCreateParams` was set to an Arc-owned DispatcherInner pointer.
@@ -850,13 +816,6 @@ mod win32 {
                 }
                 0
             }
-            WM_UI_DESTROY => {
-                if inner.ui_thread_id == current_thread_id() {
-                    // SAFETY: The dispatcher window belongs to this thread.
-                    unsafe { DestroyWindow(window) };
-                }
-                0
-            }
             WM_NCDESTROY => {
                 // SAFETY: This is the same HWND stored in the dispatcher's
                 // user-data slot; clear it before releasing its owned Arc.
@@ -865,7 +824,6 @@ mod win32 {
                     inner
                         .window
                         .store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
-                    inner.changed.notify_all();
                 }
                 if inner
                     .class_registered
@@ -1105,7 +1063,8 @@ mod tests {
 
         fn stop(&mut self) {
             if let Some(thread) = self.thread.take() {
-                self.shutdown.shutdown().unwrap();
+                let shutdown = self.shutdown.clone();
+                self.on_ui(move |_, _| shutdown.shutdown().unwrap());
                 // SAFETY: The UI thread's queue is live and WM_QUIT is handled
                 // by its message loop without dispatching host callbacks.
                 assert_ne!(
@@ -1333,7 +1292,7 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_cancels_queued_callers_and_waits_for_running_work() {
+    fn off_thread_shutdown_is_rejected_before_teardown() {
         let mut ui = UiLoop::new();
         let (started_sender, started_receiver) = mpsc::channel();
         let (release_sender, release_receiver) = mpsc::channel();
@@ -1365,29 +1324,128 @@ mod tests {
         ui.wait_for_queue(1);
 
         let shutdown = ui.shutdown.clone();
-        let (shutdown_sender, shutdown_receiver) = mpsc::channel();
-        let shutdown_thread = std::thread::spawn(move || {
-            let _ = shutdown_sender.send(shutdown.shutdown());
-        });
-        wait_until(|| {
-            ui.shutdown
-                .inner
-                .state
-                .lock()
-                .is_ok_and(|state| state.shutting_down)
-        });
+        let error = std::thread::spawn(move || shutdown.shutdown())
+            .join()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::HostUnavailable);
+        assert_eq!(
+            error.message,
+            "IDE UI dispatcher shutdown must run on its owning UI thread"
+        );
+        let state = ui.shutdown.inner.state.lock().unwrap();
+        assert!(!state.shutting_down);
+        assert_eq!(state.pending.len(), 1);
+        assert!(!ui
+            .shutdown
+            .inner
+            .window
+            .load(std::sync::atomic::Ordering::Acquire)
+            .is_null());
+        drop(state);
 
-        let queued_error = worker_result(queued).unwrap_err();
-        assert_eq!(queued_error.kind, ErrorKind::HostUnavailable);
-        assert!(!called.load(Ordering::Acquire));
         release_sender.send(()).unwrap();
         worker_result(running).unwrap();
-        shutdown_receiver
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
-        shutdown_thread.join().unwrap();
+        worker_result(queued).unwrap();
+        assert!(called.load(Ordering::Acquire));
+
+        let shutdown = ui.shutdown.clone();
+        ui.on_ui(move |_, _| {
+            assert_eq!(win32::window_proc_depth(), 0);
+            shutdown.shutdown().unwrap();
+            assert_eq!(win32::window_proc_depth(), 0);
+        });
+        assert!(ui
+            .shutdown
+            .inner
+            .window
+            .load(std::sync::atomic::Ordering::Acquire)
+            .is_null());
+        ui.stop();
+    }
+
+    #[test]
+    fn owner_shutdown_cancels_queued_work_and_returns_after_wndproc_unwinds() {
+        let mut ui = UiLoop::new();
+        let called = Arc::new(AtomicBool::new(false));
+        let called_in_operation = Arc::clone(&called);
+        let queued = worker_dispatch(
+            Arc::clone(&ui.dispatcher),
+            Arc::new(Cancellation::default()),
+            None,
+            move || {
+                called_in_operation.store(true, Ordering::Release);
+                Ok(())
+            },
+        );
+
+        let shutdown = ui.shutdown.clone();
+        ui.on_ui(move |_, _| {
+            wait_until(|| {
+                shutdown
+                    .inner
+                    .state
+                    .lock()
+                    .is_ok_and(|state| state.pending.len() == 1)
+            });
+            assert_eq!(win32::window_proc_depth(), 0);
+            shutdown.shutdown().unwrap();
+            assert_eq!(win32::window_proc_depth(), 0);
+            assert!(shutdown
+                .inner
+                .window
+                .load(std::sync::atomic::Ordering::Acquire)
+                .is_null());
+        });
+
+        let error = worker_result(queued).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::HostUnavailable);
         assert!(!called.load(Ordering::Acquire));
+        ui.stop();
+    }
+
+    #[test]
+    fn reentrant_owner_shutdown_must_be_retried_after_callback_and_wndproc_unwind() {
+        let mut ui = UiLoop::new();
+        let (result_sender, result_receiver) = mpsc::channel();
+        let shutdown = ui.shutdown.clone();
+        let worker = worker_dispatch(
+            Arc::clone(&ui.dispatcher),
+            Arc::new(Cancellation::default()),
+            None,
+            move || {
+                let depth_in_callback = win32::window_proc_depth();
+                let error = shutdown.shutdown().unwrap_err();
+                let window_still_exists = !shutdown
+                    .inner
+                    .window
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    .is_null();
+                let _ = result_sender.send((depth_in_callback, error, window_still_exists));
+                Ok(())
+            },
+        );
+
+        worker_result(worker).unwrap();
+        let (depth_in_callback, error, window_still_exists) = result_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(depth_in_callback, 1);
+        assert_eq!(error.kind, ErrorKind::HostUnavailable);
+        assert!(error.message.contains("active callback unwinds"));
+        assert!(window_still_exists);
+
+        let shutdown = ui.shutdown.clone();
+        ui.on_ui(move |_, _| {
+            assert_eq!(win32::window_proc_depth(), 0);
+            shutdown.shutdown().unwrap();
+            assert_eq!(win32::window_proc_depth(), 0);
+            assert!(shutdown
+                .inner
+                .window
+                .load(std::sync::atomic::Ordering::Acquire)
+                .is_null());
+        });
         ui.stop();
     }
 
@@ -1442,7 +1500,8 @@ mod tests {
     #[test]
     fn no_callback_runs_after_shutdown() {
         let mut ui = UiLoop::new();
-        ui.shutdown.shutdown().unwrap();
+        let shutdown = ui.shutdown.clone();
+        ui.on_ui(move |_, _| shutdown.shutdown().unwrap());
         let called = Arc::new(AtomicBool::new(false));
         let called_in_operation = Arc::clone(&called);
         let error = worker_result(worker_dispatch(

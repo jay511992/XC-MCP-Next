@@ -269,3 +269,133 @@ fn named_sessions_do_not_fall_back_to_the_active_ide_project() {
         None
     );
 }
+
+#[test]
+fn every_default_tool_gets_the_active_project_but_named_sessions_do_not() {
+    let active = "C:/ide/active.xcproj";
+    let host = std::sync::Arc::new(RecordingHost {
+        current_project: Some(active.to_owned()),
+        ..RecordingHost::default()
+    });
+    let registry = WorkspaceTools::new(host.clone());
+
+    for (tool, arguments) in [
+        ("xcide_module_remove", json!({"module_file": "module_x.h"})),
+        ("xcide_editor_read", json!({"path": "relative.xc"})),
+        ("xcide_module_list", json!({"project_only": true})),
+    ] {
+        assert_eq!(call(&registry, tool, arguments)["ok"], true);
+    }
+    let calls = host.calls.lock().unwrap();
+    assert!(calls
+        .iter()
+        .all(|call| call.project.as_deref() == Some(active)));
+    drop(calls);
+
+    let named = call(
+        &registry,
+        "xcide_editor_read",
+        json!({"path": "relative.xc", "workspace_session": "client_a"}),
+    );
+    assert_eq!(named["ok"], true);
+    assert_eq!(host.calls.lock().unwrap().last().unwrap().project, None);
+}
+
+struct BlockingSelectionHost {
+    active_project: String,
+    open_started: std::sync::mpsc::Sender<()>,
+    release_open: Mutex<std::sync::mpsc::Receiver<()>>,
+    fallback_project: std::sync::mpsc::Sender<()>,
+    observed: Mutex<Vec<Option<String>>>,
+}
+
+impl WorkspaceHost for BlockingSelectionHost {
+    fn current_project(&self, _context: &ToolContext<'_>) -> Result<Option<String>, ToolError> {
+        self.fallback_project.send(()).unwrap();
+        Ok(Some(self.active_project.clone()))
+    }
+
+    fn execute(
+        &self,
+        request: WorkspaceRequest<'_>,
+        _context: &ToolContext<'_>,
+    ) -> Result<Value, ToolError> {
+        if request.tool == "xcide_project_open" {
+            self.open_started.send(()).unwrap();
+            self.release_open.lock().unwrap().recv().unwrap();
+            return Ok(json!({
+                "project_file": request.arguments["project_file"],
+            }));
+        }
+        self.observed
+            .lock()
+            .unwrap()
+            .push(request.project.map(str::to_owned));
+        Ok(json!({"ok": true}))
+    }
+}
+
+#[test]
+fn one_session_serializes_snapshot_operation_and_selection_commit() {
+    let (open_started_tx, open_started_rx) = std::sync::mpsc::channel();
+    let (release_open_tx, release_open_rx) = std::sync::mpsc::channel();
+    let (fallback_tx, fallback_rx) = std::sync::mpsc::channel();
+    let host = std::sync::Arc::new(BlockingSelectionHost {
+        active_project: "C:/ide/active.xcproj".into(),
+        open_started: open_started_tx,
+        release_open: Mutex::new(release_open_rx),
+        fallback_project: fallback_tx,
+        observed: Mutex::new(Vec::new()),
+    });
+    let sessions = std::sync::Arc::new(xcmcp_workspace::domain::MemorySessionStore::default());
+    let registry = std::sync::Arc::new(WorkspaceTools::with_sessions(
+        host.clone(),
+        sessions.clone(),
+    ));
+    let opened_registry = registry.clone();
+    let opened = std::thread::spawn(move || {
+        call(
+            &opened_registry,
+            "xcide_project_open",
+            json!({"project_file": "C:/work/opened.xcproj"}),
+        )
+    });
+    open_started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+
+    let independent_registry = WorkspaceTools::with_sessions(host.clone(), sessions.clone());
+    let (independent_done_tx, independent_done_rx) = std::sync::mpsc::channel();
+    let independent = std::thread::spawn(move || {
+        let result = call(
+            &independent_registry,
+            "xcide_module_list",
+            json!({"workspace_session": "client_b"}),
+        );
+        independent_done_tx.send(result).unwrap();
+    });
+    let independent_result = independent_done_rx
+        .recv_timeout(Duration::from_millis(150))
+        .expect("a different session must not wait on the default session lock");
+
+    let second_registry = WorkspaceTools::with_sessions(host.clone(), sessions);
+    let (second_started_tx, second_started_rx) = std::sync::mpsc::channel();
+    let following = std::thread::spawn(move || {
+        second_started_tx.send(()).unwrap();
+        call(&second_registry, "xcide_module_list", json!({}))
+    });
+    second_started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    let used_stale_fallback = fallback_rx.recv_timeout(Duration::from_millis(150)).is_ok();
+    release_open_tx.send(()).unwrap();
+
+    assert_eq!(opened.join().unwrap()["ok"], true);
+    assert_eq!(independent_result["ok"], true);
+    independent.join().unwrap();
+    assert_eq!(following.join().unwrap()["ok"], true);
+    assert!(!used_stale_fallback);
+    let observed = host.observed.lock().unwrap();
+    assert!(observed.contains(&Some("C:/work/opened.xcproj".to_owned())));
+    assert!(observed.contains(&None));
+}

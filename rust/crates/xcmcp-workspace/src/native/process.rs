@@ -1,8 +1,7 @@
 use super::project::Project;
 use super::{
-    assert_not_install_write, bool_arg, canonical_path, host_unavailable, invalid, operation,
-    path_text, read_bytes, read_text, sha256, str_arg, unique, with_project, write_atomic, Call,
-    MAX_FILE_BYTES,
+    bool_arg, canonical_path, host_unavailable, invalid, operation, path_text, read_bytes,
+    read_text, sha256, str_arg, unique, with_project, write_atomic, Call, MAX_FILE_BYTES,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -10,11 +9,24 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
-use xcmcp_core::{ErrorKind, RetrySafety, ToolError, ToolRegistry};
+use xcmcp_core::{ErrorKind, RetrySafety, ToolError};
 
 const MAX_PROCESS_OUTPUT: usize = 4 * 1024 * 1024;
 
+pub(super) fn uses_process_dry_run_plan(tool: &str) -> bool {
+    matches!(
+        tool,
+        "xcide_build" | "xcide_runtime_run" | "xcide_runtime_test" | "xcide_ide_call"
+    )
+}
+
 pub(super) type PrivateInstance = (String, std::sync::Arc<std::sync::Mutex<PrivateIde>>);
+type OutputReader = thread::JoinHandle<Result<CapturedOutput, ToolError>>;
+
+struct OutputReaders {
+    stdout: OutputReader,
+    stderr: OutputReader,
+}
 
 #[derive(Default)]
 pub(super) struct OwnedState {
@@ -24,6 +36,9 @@ pub(super) struct OwnedState {
     >,
     private_instances:
         std::collections::BTreeMap<String, std::sync::Arc<std::sync::Mutex<PrivateIde>>>,
+    output_readers: std::collections::BTreeMap<u64, Vec<OutputReaders>>,
+    http_cancellations:
+        std::collections::BTreeMap<u64, xcmcp_host_win::workspace_native::PrivateHttpCancellation>,
 }
 
 impl OwnedState {
@@ -37,6 +52,69 @@ impl OwnedState {
 
     pub(super) fn unregister(&mut self, id: u64) {
         self.jobs.remove(&id);
+    }
+
+    pub(super) fn register_output_readers(
+        &mut self,
+        id: u64,
+        stdout: OutputReader,
+        stderr: OutputReader,
+    ) {
+        self.output_readers
+            .entry(id)
+            .or_default()
+            .push(OutputReaders { stdout, stderr });
+    }
+
+    pub(super) fn finish_output_process(
+        &mut self,
+        id: u64,
+    ) -> Result<(CapturedOutput, CapturedOutput), ToolError> {
+        if let Some(tree) = self.jobs.get(&id) {
+            tree.terminate()?;
+            tree.wait_terminated(5000)?;
+        }
+        let readers = self.output_readers.remove(&id);
+        let mut output = None;
+        let mut first_error = None;
+        if let Some(readers) = readers {
+            for readers in readers {
+                match join_output_readers(readers) {
+                    Ok(joined) if output.is_none() => output = Some(joined),
+                    Ok(_) => {}
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+        }
+        self.jobs.remove(&id);
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        output.ok_or_else(|| operation("Runtime output readers are unavailable"))
+    }
+
+    pub(super) fn register_http_cancellation(
+        &mut self,
+        id: u64,
+        cancellation: xcmcp_host_win::workspace_native::PrivateHttpCancellation,
+    ) -> Result<(), ToolError> {
+        if !self.jobs.contains_key(&id) {
+            return Err(operation("Private IDE process ownership is unavailable"));
+        }
+        self.http_cancellations.insert(id, cancellation);
+        Ok(())
+    }
+
+    pub(super) fn unregister_http_cancellation(&mut self, id: u64) {
+        self.http_cancellations.remove(&id);
+    }
+
+    pub(super) fn cancel_http_requests(&self) {
+        for cancellation in self.http_cancellations.values() {
+            cancellation.cancel();
+        }
     }
 
     pub(super) fn insert_private(
@@ -73,8 +151,30 @@ impl OwnedState {
     }
 
     pub(super) fn finish_shutdown(&mut self) -> Result<(), ToolError> {
-        let instances = self.private_instances();
         let mut first_error = None;
+        let reader_ids = self.output_readers.keys().copied().collect::<Vec<_>>();
+        for id in reader_ids {
+            if let Err(error) = self.finish_output_process(id) {
+                first_error.get_or_insert(error);
+            }
+        }
+        let private_processes = self
+            .jobs
+            .iter()
+            .filter(|(id, _)| !self.output_readers.contains_key(id))
+            .map(|(id, tree)| (*id, tree.clone()))
+            .collect::<Vec<_>>();
+        for (id, tree) in private_processes {
+            match tree.terminate() {
+                Ok(()) => {
+                    self.jobs.remove(&id);
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        let instances = self.private_instances();
         for (key, instance) in instances {
             match instance.lock() {
                 Ok(mut ide) => {
@@ -84,9 +184,6 @@ impl OwnedState {
                             self.forget_reaped_private(&key, &instance, process_owner_id);
                         }
                         Err(error) => {
-                            if ide.child.exited() {
-                                self.jobs.remove(&process_owner_id);
-                            }
                             first_error.get_or_insert(error);
                         }
                     }
@@ -120,11 +217,11 @@ impl OwnedState {
     }
 
     pub(super) fn shutdown(&mut self) -> Result<(), ToolError> {
-        let jobs = std::mem::take(&mut self.jobs);
+        self.cancel_http_requests();
+        let jobs = self.jobs.values().cloned().collect::<Vec<_>>();
         let mut first_error = None;
-        for (id, tree) in jobs {
+        for tree in jobs {
             if let Err(error) = tree.terminate() {
-                self.jobs.insert(id, tree);
                 first_error.get_or_insert(error);
             }
         }
@@ -134,6 +231,16 @@ impl OwnedState {
             Ok(())
         }
     }
+}
+
+fn join_output_readers(
+    readers: OutputReaders,
+) -> Result<(CapturedOutput, CapturedOutput), ToolError> {
+    let stdout = readers.stdout.join();
+    let stderr = readers.stderr.join();
+    let stdout = stdout.map_err(|_| operation("Runtime stdout reader did not finish"))?;
+    let stderr = stderr.map_err(|_| operation("Runtime stderr reader did not finish"))?;
+    Ok((stdout?, stderr?))
 }
 
 pub(super) fn start_idle_reaper(
@@ -432,18 +539,30 @@ impl PrivateIde {
             .map_err(|_| operation("Private IDE request could not be encoded"))?;
         self.touched = Instant::now();
         let timeout_ms = timeout.as_millis().min(u128::from(u32::MAX)).max(1) as u32;
+        let cancellation = xcmcp_host_win::workspace_native::PrivateHttpCancellation::new();
+        call.owner
+            .register_http_cancellation(self.process_owner_id, cancellation.clone())?;
+        let sender_cancellation = cancellation.clone();
         let sender = thread::Builder::new()
             .name("xcide-private-ide-request".to_owned())
             .spawn(move || {
-                xcmcp_host_win::workspace_native::private_http_request(
+                xcmcp_host_win::workspace_native::private_http_request_cancellable(
                     port,
                     "/mcp",
                     &instance_id,
                     Some(&body),
                     timeout_ms,
+                    &sender_cancellation,
                 )
-            })
-            .map_err(|_| operation("Private IDE request worker could not be started"))?;
+            });
+        let sender = match sender {
+            Ok(sender) => sender,
+            Err(_) => {
+                call.owner
+                    .unregister_http_cancellation(self.process_owner_id);
+                return Err(operation("Private IDE request worker could not be started"));
+            }
+        };
         let deadline = Instant::now() + timeout;
         let mut failure = None;
         while !sender.is_finished() {
@@ -472,7 +591,10 @@ impl PrivateIde {
             }
         }
         if let Some(error) = failure {
+            cancellation.cancel();
             let response = sender.join();
+            call.owner
+                .unregister_http_cancellation(self.process_owner_id);
             let message = match response {
                 Ok(Ok(_)) => error.message,
                 Ok(Err(response_error)) => format!(
@@ -493,18 +615,30 @@ impl PrivateIde {
         let response = match sender.join() {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
+                call.owner
+                    .unregister_http_cancellation(self.process_owner_id);
                 return Err(self.abort_after_uncertain_call(outcome_unknown(format!(
                     "Private IDE response was not received after tool call: {}",
                     error.message
                 ))));
             }
             Err(_) => {
+                call.owner
+                    .unregister_http_cancellation(self.process_owner_id);
                 return Err(self.abort_after_uncertain_call(outcome_unknown(
                     "Private IDE request worker panicked before returning a result",
                 )));
             }
         };
-        call.check()?;
+        call.owner
+            .unregister_http_cancellation(self.process_owner_id);
+        if let Err(error) = call.check() {
+            return Err(self.abort_after_uncertain_call(ToolError::new(
+                error.kind,
+                error.message,
+                RetrySafety::OutcomeUnknown,
+            )));
+        }
         self.decode_tool_response(&response)
     }
 
@@ -627,7 +761,7 @@ impl PrivateIde {
             call.check()?;
         }
         if self.child.pump(0, false)? {
-            return Ok(());
+            return self.child.terminate();
         }
         let pid = self.child.pid();
         if let (Some(port), Some(instance_id)) = (
@@ -677,7 +811,7 @@ impl PrivateIde {
                 call.check()?;
             }
             if self.child.pump(50, false)? {
-                return Ok(());
+                return self.child.terminate();
             }
         }
         let dialogs = match call {
@@ -694,14 +828,14 @@ impl PrivateIde {
         let mut status = "stopped";
         if let Err(close_error) = self.close_for_reaper() {
             status = "terminated";
-            if !self.child.exited() {
-                self.child.terminate().map_err(|terminate_error| {
-                    outcome_unknown(format!(
-                        "Idle private IDE could not be closed or reaped: {}; {}",
-                        close_error.message, terminate_error.message
-                    ))
-                })?;
-            }
+            self.child.terminate().map_err(|terminate_error| {
+                outcome_unknown(format!(
+                    "Idle private IDE could not be closed or reaped: {}; {}",
+                    close_error.message, terminate_error.message
+                ))
+            })?;
+        } else {
+            self.child.terminate()?;
         }
         let persist = self.persist(status);
         let cleanup = self.cleanup();
@@ -710,14 +844,12 @@ impl PrivateIde {
 
     fn stop(&mut self, call: &Call<'_>) -> Result<Value, ToolError> {
         let close_error = self.close(call).err();
-        if !self.child.exited() {
-            self.child.terminate().map_err(|error| {
-                outcome_unknown(format!(
-                    "Private IDE close failed and its owned process could not be reaped: {}",
-                    error.message
-                ))
-            })?;
-        }
+        self.child.terminate().map_err(|error| {
+            outcome_unknown(format!(
+                "Private IDE close failed and its owned process could not be reaped: {}",
+                error.message
+            ))
+        })?;
         let status = if close_error.is_some() {
             "terminated"
         } else {
@@ -732,9 +864,7 @@ impl PrivateIde {
     }
 
     fn terminate_for_cleanup(&mut self, status: &str) -> Result<(), ToolError> {
-        if !self.child.exited() {
-            self.child.terminate()?;
-        }
+        self.child.terminate()?;
         self.persist(status)?;
         self.cleanup()
     }
@@ -755,9 +885,7 @@ impl PrivateIde {
 
 impl Drop for PrivateIde {
     fn drop(&mut self) {
-        if !self.child.exited() {
-            let _ = self.child.terminate();
-        }
+        let _ = self.child.terminate();
         let _ = self.cleanup();
     }
 }
@@ -918,6 +1046,9 @@ fn cleanup_private(base: &Path, junctions: &[PathBuf]) -> Result<(), ToolError> 
 }
 
 pub(super) fn handle(tool: &str, call: super::Call<'_>) -> Result<Value, ToolError> {
+    if call.dry_run && uses_process_dry_run_plan(tool) {
+        return Ok(dry_run_plan(tool, &call));
+    }
     match tool {
         "xcide_build" => build(&call),
         "xcide_runtime_run" => runtime_run(&call),
@@ -937,8 +1068,24 @@ pub(super) fn handle(tool: &str, call: super::Call<'_>) -> Result<Value, ToolErr
     }
 }
 
+fn dry_run_plan(tool: &str, call: &super::Call<'_>) -> Value {
+    let mut plan = call
+        .arguments
+        .clone()
+        .into_iter()
+        .collect::<serde_json::Map<_, _>>();
+    plan.insert(
+        "operation".to_owned(),
+        Value::String(tool.strip_prefix("xcide_").unwrap_or(tool).to_owned()),
+    );
+    if let Some(project) = call.project {
+        plan.insert("project".to_owned(), Value::String(path_text(project)));
+    }
+    Value::Object(plan)
+}
+
 fn ide_tools() -> Result<Value, ToolError> {
-    let catalog: Value = serde_json::from_str(&xcmcp_ide_tools::LiveTools::new().list_json()?)
+    let catalog: Value = serde_json::from_str(xcmcp_core::LIVE_TOOL_CATALOG_JSON)
         .map_err(|_| operation("IDE tool catalog is invalid"))?;
     let tools = catalog
         .as_array()
@@ -960,7 +1107,6 @@ fn ide_start(call: &Call<'_>) -> Result<Value, ToolError> {
     let idle_timeout = seconds_argument(call, "idle_timeout", 1800.0, 10.0, 86400.0)?;
     let startup_timeout = seconds_argument(call, "timeout", 120.0, 5.0, 180.0)?;
     let directory = session_directory(call)?;
-    super::assert_not_install_write(&directory, call.ide)?;
     if directory.exists() {
         return Err(operation("Private IDE session directory already exists"));
     }
@@ -1235,7 +1381,6 @@ fn build(call: &Call<'_>) -> Result<Value, ToolError> {
     if call.dry_run {
         return Ok(result);
     }
-    super::assert_not_install_write(&expected, call.ide)?;
     let timeout = seconds_argument(call, "timeout", 240.0, 30.0, 1200.0)?;
     let before = fs::metadata(&expected).ok().and_then(|metadata| {
         metadata
@@ -1755,7 +1900,6 @@ fn runtime_run(call: &Call<'_>) -> Result<Value, ToolError> {
             "planned_output": path_text(&output_root),
         }));
     }
-    assert_not_install_write(&output_root, call.ide)?;
     call.check()?;
     fs::create_dir_all(&output_root)
         .map_err(|_| operation("Runtime output directory cannot be created"))?;
@@ -1790,6 +1934,18 @@ fn runtime_run(call: &Call<'_>) -> Result<Value, ToolError> {
         true,
     )?;
     let process_id = child.pid();
+    let (stdout, stderr) = match child.take_pipes() {
+        Ok(pipes) => pipes,
+        Err(error) => {
+            if let Err(cleanup) = child.terminate() {
+                return Err(outcome_unknown(format!(
+                    "Runtime output pipes were unavailable and the owned process could not be reaped: {}",
+                    cleanup.message
+                )));
+            }
+            return Err(error);
+        }
+    };
     let owner_id = match call.owner.register_process(child.process_tree()) {
         Ok(id) => id,
         Err(error) => {
@@ -1802,9 +1958,10 @@ fn runtime_run(call: &Call<'_>) -> Result<Value, ToolError> {
             return Err(error);
         }
     };
-    let (stdout, stderr) = child.take_pipes()?;
     let stdout_reader = thread::spawn(move || read_capped(stdout));
     let stderr_reader = thread::spawn(move || read_capped(stderr));
+    call.owner
+        .register_output_readers(owner_id, stdout_reader, stderr_reader);
     let deadline = Instant::now() + Duration::from_secs_f64(timeout.min(1200.0));
     let mut timed_out = false;
     let mut failure = None;
@@ -1826,21 +1983,22 @@ fn runtime_run(call: &Call<'_>) -> Result<Value, ToolError> {
             }
         }
     }
-    if !child.exited() {
-        if let Err(error) = child.terminate() {
-            return Err(outcome_unknown(format!(
-                "Owned runtime process could not be reaped: {}",
+    let termination = child.terminate();
+    let (stdout, stderr) = call
+        .owner
+        .finish_output_process(owner_id)
+        .map_err(|error| {
+            outcome_unknown(format!(
+                "Owned runtime output cleanup failed: {}",
                 error.message
-            )));
-        }
+            ))
+        })?;
+    if let Err(error) = termination {
+        return Err(outcome_unknown(format!(
+            "Owned runtime process could not be reaped: {}",
+            error.message
+        )));
     }
-    call.owner.unregister_process(owner_id);
-    let stdout = stdout_reader
-        .join()
-        .map_err(|_| operation("Runtime stdout reader did not finish"))??;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| operation("Runtime stderr reader did not finish"))??;
     if let Some(error) = failure.as_ref().filter(|error| is_context_stop(error)) {
         return Err(error.clone());
     }
@@ -1896,7 +2054,7 @@ fn outcome_unknown(message: impl Into<String>) -> ToolError {
     )
 }
 
-struct CapturedOutput {
+pub(super) struct CapturedOutput {
     bytes: Vec<u8>,
     truncated: bool,
 }
@@ -2309,7 +2467,6 @@ fn runtime_test(call: &Call<'_>) -> Result<Value, ToolError> {
             "planned": true,
         }));
     }
-    assert_not_install_write(&output_root, call.ide)?;
     call.check()?;
     fs::create_dir_all(&output_root)
         .map_err(|_| operation("Runtime output directory cannot be created"))?;
@@ -2349,6 +2506,18 @@ fn runtime_test(call: &Call<'_>) -> Result<Value, ToolError> {
         true,
     )?;
     let pid = child.pid();
+    let (stdout, stderr) = match child.take_pipes() {
+        Ok(pipes) => pipes,
+        Err(error) => {
+            if let Err(cleanup) = child.terminate() {
+                return Err(outcome_unknown(format!(
+                    "Runtime scenario output pipes were unavailable and the owned process could not be reaped: {}",
+                    cleanup.message
+                )));
+            }
+            return Err(error);
+        }
+    };
     let owner_id = match call.owner.register_process(child.process_tree()) {
         Ok(id) => id,
         Err(error) => {
@@ -2361,9 +2530,10 @@ fn runtime_test(call: &Call<'_>) -> Result<Value, ToolError> {
             return Err(error);
         }
     };
-    let (stdout, stderr) = child.take_pipes()?;
     let stdout_reader = thread::spawn(move || read_capped(stdout));
     let stderr_reader = thread::spawn(move || read_capped(stderr));
+    call.owner
+        .register_output_readers(owner_id, stdout_reader, stderr_reader);
     let deadline = Instant::now() + Duration::from_secs_f64(timeout.min(1200.0));
     let mut completed_steps = Vec::new();
     let mut failure = None;
@@ -2593,30 +2763,26 @@ fn runtime_test(call: &Call<'_>) -> Result<Value, ToolError> {
             failure = Some(operation("Runtime process raised an unhandled exception"));
         }
     }
-    if failure.as_ref().is_some_and(is_context_stop) {
-        if let Err(cleanup) = child.terminate() {
-            return Err(outcome_unknown(format!(
-                "Cancelled runtime scenario could not reap its child: {}",
-                cleanup.message
-            )));
-        }
-        return Err(failure.expect("failure was checked"));
+    let context_stopped = failure.as_ref().is_some_and(is_context_stop);
+    let termination = child.terminate();
+    let (stdout, stderr) = call
+        .owner
+        .finish_output_process(owner_id)
+        .map_err(|error| {
+            outcome_unknown(format!(
+                "Runtime scenario output cleanup failed: {}",
+                error.message
+            ))
+        })?;
+    if let Err(cleanup) = termination {
+        return Err(outcome_unknown(format!(
+            "Runtime scenario child could not be reaped: {}",
+            cleanup.message
+        )));
     }
-    if !child.exited() {
-        if let Err(cleanup) = child.terminate() {
-            return Err(outcome_unknown(format!(
-                "Runtime scenario child could not be reaped: {}",
-                cleanup.message
-            )));
-        }
+    if context_stopped {
+        return Err(failure.expect("context stop was checked"));
     }
-    call.owner.unregister_process(owner_id);
-    let stdout = stdout_reader
-        .join()
-        .map_err(|_| operation("Runtime stdout reader did not finish"))??;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| operation("Runtime stderr reader did not finish"))??;
     let mut report = json!({
         "ok": failure.is_none(),
         "scenario": path_text(&path),
@@ -2813,7 +2979,9 @@ fn preview_capture(call: &Call<'_>) -> Result<Value, ToolError> {
     let info = project.info(call.context)?;
     let mut warnings = Vec::new();
     let mut fingerprint = project.original.clone();
-    let exe = if recipe == "executable" {
+    fingerprint.extend_from_slice(format!("|{recipe}").as_bytes());
+    let mut executable_metadata = None;
+    if recipe == "executable" {
         let root = project
             .file
             .parent()
@@ -2828,17 +2996,25 @@ fn preview_capture(call: &Call<'_>) -> Result<Value, ToolError> {
         if executables.len() == 1 {
             let metadata = inspect_pe(&executables[0])?;
             fingerprint.extend_from_slice(metadata["sha256"].as_str().unwrap_or("").as_bytes());
-            Some(metadata)
+            executable_metadata = Some(metadata.clone());
         } else {
             warnings.push(format!(
                 "Expected one unambiguous executable; found {}",
                 executables.len()
             ));
-            None
+            let candidates = Value::Array(
+                executables
+                    .iter()
+                    .map(|path| Value::String(path_text(path)))
+                    .collect(),
+            );
+            fingerprint.extend_from_slice(
+                serde_json::to_string(&candidates)
+                    .map_err(|_| operation("Preview candidates could not be encoded"))?
+                    .as_bytes(),
+            );
         }
-    } else {
-        None
-    };
+    }
     if let Some(entries) = info["entrypoints"].as_array() {
         for entry in entries {
             call.check()?;
@@ -2850,7 +3026,6 @@ fn preview_capture(call: &Call<'_>) -> Result<Value, ToolError> {
             }
         }
     }
-    fingerprint.extend_from_slice(recipe.as_bytes());
     let fingerprint = sha256(&fingerprint);
     let root = preview_root(call, &project)?;
     let index = preview_index(&project.file, recipe);
@@ -2875,11 +3050,13 @@ fn preview_capture(call: &Call<'_>) -> Result<Value, ToolError> {
         "bundle_id": bundle_id,
         "recipe": recipe,
         "project": info,
-        "exe": exe,
         "bundle_dir": path_text(&bundle),
         "manifest_path": path_text(&bundle.join("report.json")),
         "artifacts": artifacts,
     });
+    if recipe == "executable" {
+        result["exe"] = executable_metadata.unwrap_or(Value::Null);
+    }
     if call.dry_run {
         return Ok(result);
     }
@@ -2895,7 +3072,6 @@ fn preview_capture(call: &Call<'_>) -> Result<Value, ToolError> {
     write_atomic(&bundle.join("report.json"), &bytes, false)?;
     write_atomic(&index_path, &bytes, true)?;
     call.check()?;
-    result["created"] = Value::Bool(true);
     Ok(result)
 }
 
@@ -2939,20 +3115,13 @@ fn preview_root(call: &Call<'_>, project: &Project) -> Result<PathBuf, ToolError
         .map(canonical_path)
         .transpose()?
         .unwrap_or(canonical_path(&default)?);
-    if super::is_within(&root, call.ide) {
-        return Err(ToolError::new(
-            ErrorKind::PolicyDenied,
-            "Installation files are read-only",
-            RetrySafety::NotRetryable,
-        ));
-    }
     Ok(root)
 }
 
 fn preview_index(project: &Path, recipe: &str) -> String {
     format!(
         "{}.json",
-        sha256(format!("{}|{}", path_text(project), recipe).as_bytes())
+        sha256(format!("{}|{}", path_text(project).to_lowercase(), recipe).as_bytes())
     )
 }
 
@@ -3044,5 +3213,71 @@ mod tests {
         assert_eq!(compiler["diagnostics"][0]["message"], "message");
         assert_eq!(compiler["diagnostics"][1]["file"], "other.cpp");
         assert_eq!(compiler["diagnostics"][1]["message"], "注意");
+    }
+
+    #[test]
+    fn shutdown_cancels_owned_stalled_http_before_joining_the_idle_reaper() {
+        use std::io::{Read, Write};
+        use std::net::{Ipv4Addr, TcpListener};
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                if socket.read(&mut byte).unwrap_or(0) == 0 {
+                    return;
+                }
+                request.push(byte[0]);
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: keep-alive\r\n\r\n",
+                )
+                .unwrap();
+            accepted_tx.send(()).unwrap();
+            let _ = socket.read(&mut byte);
+        });
+        let cancellation = xcmcp_host_win::workspace_native::PrivateHttpCancellation::new();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(OwnedState::default()));
+        state
+            .lock()
+            .unwrap()
+            .http_cancellations
+            .insert(1, cancellation.clone());
+        let stop = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let reaper = start_idle_reaper(std::sync::Arc::downgrade(&state), stop.clone()).unwrap();
+        let request_cancellation = cancellation.clone();
+        let request = thread::spawn(move || {
+            xcmcp_host_win::workspace_native::private_http_request_cancellable(
+                port,
+                "/mcp",
+                "fixture",
+                Some(b"{}"),
+                5000,
+                &request_cancellation,
+            )
+        });
+        accepted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let started = Instant::now();
+        state.lock().unwrap().shutdown().unwrap();
+        assert!(request.join().unwrap().is_err());
+        *stop.0.lock().unwrap() = true;
+        stop.1.notify_all();
+        reaper.join().unwrap();
+        server.join().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(300));
+    }
+
+    #[test]
+    fn preview_index_matches_cpp_lowercase_project_key() {
+        let upper = preview_index(Path::new("C:/Work/DEMO.XCPROJ"), "project");
+        let lower = preview_index(Path::new("c:/work/demo.xcproj"), "project");
+        assert_eq!(upper, lower);
     }
 }

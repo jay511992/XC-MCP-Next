@@ -26,6 +26,6 @@ Call `shutdown()` while the plugin's `HostContext` and UI dispatcher are still v
 
 The existing `WorkspaceTools::new(host)` and default unavailable registry constructors remain available. The concrete adapter needs Windows for private IDEs, compiler execution, runtime process control, and desktop automation; it returns an explicit error when those operations cannot be performed. File and project operations remain local and do not require the live IDE selection when the call supplies a project.
 
-`dry_run: true` validates a plan without starting processes or writing project, installation, session, report, or preview files. Workspace operations reject writes under the installation. Private IDE sessions use a disposable copy and share installed catalogs through directory junctions.
+`dry_run: true` validates a plan without starting processes or writing project, session, report, or preview files. Path checks follow each operation's project and outside-project rules; an explicitly permitted path may be under the configured installation. Private IDE sessions use a disposable copy and share installed catalogs through directory junctions.
 
 The offline suite covers temporary workspace files and isolated owned-process fixtures. It does not yet exercise startup of a private copy of the installed IDE, IDE-tool calls, or a real compiler run; those require acceptance after the Rust plugin is composed in the host. That acceptance must stay on the private copy and must not reload the user's IDE or replace the installed plugin.

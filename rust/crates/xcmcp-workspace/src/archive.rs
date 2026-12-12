@@ -113,7 +113,7 @@ pub fn inspect_zip(bytes: &[u8], max_uncompressed: u64) -> Result<ArchiveIndex, 
         let name = std::str::from_utf8(&bytes[cursor + 46..cursor + 46 + name_len])
             .map_err(|_| invalid("ZIP entry name is not UTF-8"))?
             .to_owned();
-        if unsafe_name(&name) || !names.insert(name.to_lowercase()) {
+        if unsafe_name(&name) || !safe_archive_name(&name) || !names.insert(name.to_lowercase()) {
             return Err(invalid("ZIP contains unsafe or duplicate paths"));
         }
         let host = made_by >> 8;
@@ -426,7 +426,12 @@ fn safe_archive_name(name: &str) -> bool {
         return false;
     }
     trimmed.split('/').all(|part| {
-        if part.is_empty() || part == "." || part == ".." || part.ends_with([' ', '.']) {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.starts_with(' ')
+            || part.ends_with([' ', '.'])
+        {
             return false;
         }
         if part.chars().any(|ch| ch < ' ' || "<>:\"|?*".contains(ch)) {
@@ -543,5 +548,17 @@ mod tests {
         assert!(read_zip_member(&normalized, "dir/file.txt", 10)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn leading_space_segments_are_unsafe_and_not_extractable() {
+        let archive = zip("dir/ file.txt");
+        let entries = catalog_zip(&archive).unwrap();
+        assert!(entries[0]
+            .problems
+            .iter()
+            .any(|problem| problem == "unsafe-path"));
+        assert!(read_zip_member(&archive, "dir/ file.txt", 10).is_err());
+        assert!(inspect_zip(&archive, 10).is_err());
     }
 }

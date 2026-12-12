@@ -307,10 +307,14 @@ fn concrete_host_preview_cache_and_session_validation_use_real_files() {
     );
     assert_eq!(latest["ok"], true, "{latest}");
     assert_eq!(latest["fingerprint"], captured["fingerprint"]);
+    assert!(captured.get("exe").is_none());
+    assert!(captured.get("created").is_none());
+    assert!(latest.get("exe").is_none());
+    assert!(latest.get("created").is_none());
 }
 
 #[test]
-fn concrete_host_never_writes_to_the_ide_installation() {
+fn explicitly_permitted_fixture_installation_write_matches_cpp_path_rules() {
     let temporary = tempdir().unwrap();
     let install = temporary.path().join("ide");
     std::fs::create_dir_all(install.join("data")).unwrap();
@@ -332,9 +336,217 @@ fn concrete_host_never_writes_to_the_ide_installation() {
             "workspace_ide": install,
         }),
     );
-    assert_eq!(result["ok"], false);
-    assert_eq!(result["error_code"], "policy_denied");
-    assert_eq!(std::fs::read(protected).unwrap(), b"original");
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(std::fs::read(protected).unwrap(), b"replacement");
+}
+
+#[test]
+fn default_session_uses_the_active_project_for_module_and_relative_editor_calls() {
+    let temporary = tempdir().unwrap();
+    let install = temporary.path().join("ide");
+    std::fs::create_dir_all(install.join("data/XC-Module")).unwrap();
+    std::fs::write(install.join("炫彩IDE.exe"), b"fixture").unwrap();
+    std::fs::write(
+        install.join("data/XC-Module/module_fixture.h"),
+        "//@模块名称 示例模块\n//@模块信息结束\n",
+    )
+    .unwrap();
+    let project = fixture_project(temporary.path(), "default-active-project");
+    std::fs::write(
+        &project,
+        concat!(
+            "<project name=\"default-active-project\"><modules>",
+            "<item path=\"module_fixture.h\" name=\"Fixture\"/>",
+            "</modules><vc config=\"Debug\" platform=\"x64\"><setting>",
+            "<config name=\"Debug\"><x64><common type=\"exe\" debug=\"1\"/>",
+            "<out name=\"default-active-project\"/></x64></config></setting></vc>",
+            "<codeExpand><item file=\"main.xc\" state=\"1,\"/></codeExpand></project>"
+        ),
+    )
+    .unwrap();
+    let input = temporary.path().join("replacement.txt");
+    std::fs::write(&input, "updated").unwrap();
+    let tools = registry(&project, &install);
+
+    let modules = call(
+        &tools,
+        "xcide_module_list",
+        json!({"project_only": true, "workspace_ide": install}),
+    );
+    assert_eq!(modules["ok"], true, "{modules}");
+    assert_eq!(modules["modules"][0]["in_project"], true);
+
+    let relative = call(
+        &tools,
+        "xcide_editor_write",
+        json!({
+            "path": "nested/../written.txt",
+            "input_file": input,
+            "workspace_ide": install,
+        }),
+    );
+    assert_eq!(relative["ok"], true, "{relative}");
+    assert_eq!(
+        std::fs::read(project.parent().unwrap().join("written.txt")).unwrap(),
+        b"updated"
+    );
+
+    let removed = call(
+        &tools,
+        "xcide_module_remove",
+        json!({"module_file": "module_fixture.h", "workspace_ide": install}),
+    );
+    assert_eq!(removed["ok"], true, "{removed}");
+    assert_eq!(removed["removed"], true);
+    let project_bytes = std::fs::read(&project).unwrap();
+    assert!(!String::from_utf8_lossy(&project_bytes).contains("module_fixture.h"));
+}
+
+#[test]
+fn process_dry_runs_return_cpp_operation_plans_before_filesystem_or_owner_checks() {
+    let temporary = tempdir().unwrap();
+    let install = temporary.path().join("ide");
+    std::fs::create_dir(&install).unwrap();
+    std::fs::write(install.join("炫彩IDE.exe"), b"fixture").unwrap();
+    let host = NativeWorkspaceHost::new(Arc::new(TestHost {
+        project: String::new(),
+    }));
+    let project = temporary.path().join("not-created.xcproj");
+    let absent_exe = temporary.path().join("not-created.exe");
+    let absent_scenario = temporary.path().join("not-created.json");
+    let output = temporary.path().join("must-not-exist");
+    let cancellation = Cancellation::default();
+    let context = ToolContext {
+        cancellation: &cancellation,
+        deadline: None,
+    };
+
+    for (tool, operation, extra) in [
+        ("xcide_build", "build", json!({})),
+        (
+            "xcide_runtime_run",
+            "runtime_run",
+            json!({"exe": absent_exe, "output": output}),
+        ),
+        (
+            "xcide_runtime_test",
+            "runtime_test",
+            json!({"exe": absent_exe, "scenario": absent_scenario, "output": output}),
+        ),
+        (
+            "xcide_ide_call",
+            "ide_call",
+            json!({"instance": temporary.path().join("unowned"), "tool": "xc_status"}),
+        ),
+    ] {
+        let mut arguments = extra.as_object().unwrap().clone();
+        arguments.insert("dry_run".into(), Value::Bool(true));
+        let arguments = Value::Object(arguments);
+        let result = host
+            .execute(
+                xcmcp_workspace::WorkspaceRequest {
+                    tool,
+                    arguments: &arguments,
+                    session: "default",
+                    project: Some(project.to_str().unwrap()),
+                    workspace_ide: Some(install.to_str().unwrap()),
+                    dry_run: true,
+                },
+                &context,
+            )
+            .unwrap();
+        assert_eq!(result["operation"], operation, "{tool}: {result}");
+        assert_eq!(result["project"], project.to_string_lossy().as_ref());
+        assert_eq!(result["dry_run"], true);
+    }
+    assert!(!output.exists());
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn preview_fingerprint_includes_ambiguous_executable_candidates() {
+    let temporary = tempdir().unwrap();
+    let install = temporary.path().join("ide");
+    std::fs::create_dir(&install).unwrap();
+    std::fs::write(install.join("炫彩IDE.exe"), b"fixture").unwrap();
+    let project_root = temporary.path().join("project-root");
+    std::fs::create_dir(&project_root).unwrap();
+    let project = fixture_project(&project_root, "preview-candidates");
+    let root = temporary.path().join("preview-output");
+    std::fs::write(project_root.join("first.exe"), b"not a PE").unwrap();
+    std::fs::write(project_root.join("second.exe"), b"not a PE").unwrap();
+    let tools = registry(&project, &install);
+
+    let two = call(
+        &tools,
+        "xcide_preview_capture",
+        json!({
+            "recipe": "executable",
+            "root_dir": root,
+            "workspace_ide": install,
+        }),
+    );
+    assert_eq!(two["ok"], true, "{two}");
+    assert_eq!(
+        two["warnings"][0],
+        "Expected one unambiguous executable; found 2"
+    );
+
+    std::fs::write(project_root.join("third.exe"), b"not a PE").unwrap();
+    let three = call(
+        &tools,
+        "xcide_preview_capture",
+        json!({
+            "recipe": "executable",
+            "root_dir": root,
+            "workspace_ide": install,
+        }),
+    );
+    assert_eq!(three["ok"], true, "{three}");
+    assert_eq!(
+        three["warnings"][0],
+        "Expected one unambiguous executable; found 3"
+    );
+    assert_ne!(two["fingerprint"], three["fingerprint"]);
+    assert_eq!(three["cached"], false);
+}
+
+#[test]
+fn preview_latest_discovers_a_cpp_index_keyed_by_lowercased_project_path() {
+    let temporary = tempdir().unwrap();
+    let install = temporary.path().join("ide");
+    std::fs::create_dir(&install).unwrap();
+    std::fs::write(install.join("炫彩IDE.exe"), b"fixture").unwrap();
+    let project = fixture_project(temporary.path(), "preview-existing-index");
+    let root = temporary.path().join("existing-preview");
+    std::fs::create_dir(&root).unwrap();
+    let resolved_project = std::fs::canonicalize(&project)
+        .unwrap()
+        .to_string_lossy()
+        .trim_start_matches("\\\\?\\")
+        .to_owned();
+    let key = format!("{}|project", resolved_project.to_lowercase());
+    let index_name = ring::digest::digest(&ring::digest::SHA256, key.as_bytes())
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    std::fs::write(
+        root.join(format!("{index_name}.json")),
+        r#"{"status":"ok","source":"cpp-index"}"#,
+    )
+    .unwrap();
+    let latest = call(
+        &registry(&project, &install),
+        "xcide_preview_latest",
+        json!({
+            "target_project": project,
+            "root_dir": root,
+            "workspace_ide": install,
+        }),
+    );
+    assert_eq!(latest["ok"], true, "{latest}");
+    assert_eq!(latest["source"], "cpp-index");
 }
 
 #[test]
@@ -396,7 +608,7 @@ fn concrete_host_routes_every_non_session_catalog_operation() {
 }
 
 #[test]
-fn private_ide_plans_are_read_only_and_installation_paths_are_refused() {
+fn private_ide_dry_run_plans_do_not_write_installation_paths() {
     let temporary = tempdir().unwrap();
     let install = temporary.path().join("ide");
     std::fs::create_dir_all(install.join("data")).unwrap();
@@ -435,7 +647,7 @@ fn private_ide_plans_are_read_only_and_installation_paths_are_refused() {
         "directory": install.join("data/private-instance"),
         "dry_run": true,
     });
-    let error = host
+    let plan = host
         .execute(
             xcmcp_workspace::WorkspaceRequest {
                 tool: "xcide_ide_start",
@@ -447,8 +659,14 @@ fn private_ide_plans_are_read_only_and_installation_paths_are_refused() {
             },
             &context,
         )
-        .unwrap_err();
-    assert_eq!(error.kind, ErrorKind::PolicyDenied);
+        .unwrap();
+    assert_eq!(
+        plan["directory"],
+        install
+            .join("data/private-instance")
+            .to_string_lossy()
+            .replace('/', "\\")
+    );
     assert!(!install.join("data/private-instance").exists());
     host.shutdown().unwrap();
 }
@@ -569,6 +787,74 @@ fn concrete_runtime_timeout_terminates_the_owned_process_tree() {
 
 #[cfg(windows)]
 #[test]
+#[allow(clippy::zombie_processes)] // This fixture must exit while its child keeps the inherited pipes open.
+fn native_pipe_holding_descendant_fixture() {
+    if std::env::args().any(|argument| argument == "native_pipe_holding_descendant_fixture") {
+        let descendant = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "native_pipe_grandchild_fixture", "--nocapture"])
+            .env("XCMCP_PIPE_HOLDER_FIXTURE", "1")
+            .spawn()
+            .unwrap();
+        drop(descendant);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn native_pipe_grandchild_fixture() {
+    if std::env::var_os("XCMCP_PIPE_HOLDER_FIXTURE").is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(15));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn runtime_terminates_pipe_holding_descendants_after_the_root_exits() {
+    let temporary = tempdir().unwrap();
+    let install = temporary.path().join("ide");
+    std::fs::create_dir(&install).unwrap();
+    std::fs::write(install.join("炫彩IDE.exe"), b"fixture").unwrap();
+    let command = std::env::current_exe().unwrap();
+    let concrete = NativeWorkspaceHost::new(Arc::new(TestHost {
+        project: String::new(),
+    }));
+    let cancellation = Cancellation::default();
+    let context = ToolContext {
+        cancellation: &cancellation,
+        deadline: None,
+    };
+    let args = json!({
+        "exe": command,
+        "arguments": ["--exact", "native_pipe_holding_descendant_fixture", "--nocapture"],
+        "output": temporary.path().join("descendant-output"),
+        "timeout": 10,
+        "expected_exit_code": 0,
+    });
+    let started = std::time::Instant::now();
+    let result = concrete
+        .execute(
+            xcmcp_workspace::WorkspaceRequest {
+                tool: "xcide_runtime_run",
+                arguments: &args,
+                session: "default",
+                project: None,
+                workspace_ide: Some(install.to_str().unwrap()),
+                dry_run: false,
+            },
+            &context,
+        )
+        .unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "runtime readers waited for a descendant: {:?}",
+        started.elapsed()
+    );
+    concrete.shutdown().unwrap();
+}
+
+#[cfg(windows)]
+#[test]
 fn concrete_shutdown_terminates_an_active_owned_runtime_process() {
     let temporary = tempdir().unwrap();
     let install = temporary.path().join("ide");
@@ -635,6 +921,16 @@ fn concrete_shutdown_terminates_an_active_owned_runtime_process() {
 fn native_runtime_debug_fixture() {
     if std::env::var_os("CLI_ANYTHING_XCIDE_TEST_TOKEN").is_some() {
         xcmcp_host_win::workspace_native::output_debug_string("XCMCP runtime debug fixture ✓");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn native_runtime_cancel_fixture() {
+    if let Some(directory) = std::env::var_os("CLI_ANYTHING_XCIDE_TEST_DIR") {
+        let directory = Path::new(&directory);
+        std::fs::write(directory.join("started"), b"ready").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(30));
     }
 }
 
@@ -708,4 +1004,81 @@ fn concrete_runtime_scenario_failure_writes_a_report_and_keeps_its_error() {
         .contains("before requested state"));
     assert_eq!(result["steps"].as_array().unwrap().len(), 0);
     assert!(Path::new(result["report"].as_str().unwrap()).is_file());
+}
+
+#[cfg(windows)]
+#[test]
+fn cancelled_runtime_scenario_joins_its_output_readers() {
+    let temporary = tempdir().unwrap();
+    let install = temporary.path().join("ide");
+    std::fs::create_dir(&install).unwrap();
+    std::fs::write(install.join("炫彩IDE.exe"), b"fixture").unwrap();
+    let command = std::env::current_exe().unwrap();
+    let scenario = temporary.path().join("cancel-scenario.json");
+    std::fs::write(
+        &scenario,
+        r#"{"version":1,"steps":[{"action":"assert_debug","contains":"never emitted","timeout":30},{"action":"wait_exit","timeout":30}]}"#,
+    )
+    .unwrap();
+    let output = temporary.path().join("cancel-output");
+    let host = Arc::new(NativeWorkspaceHost::new(Arc::new(TestHost {
+        project: String::new(),
+    })));
+    let cancellation = Arc::new(Cancellation::default());
+    let running_host = host.clone();
+    let running_cancellation = cancellation.clone();
+    let install_text = install.to_string_lossy().into_owned();
+    let scenario_text = scenario.to_string_lossy().into_owned();
+    let command_text = command.to_string_lossy().into_owned();
+    let output_text = output.to_string_lossy().into_owned();
+    let (completed_tx, completed_rx) = std::sync::mpsc::channel();
+    let runner = std::thread::spawn(move || {
+        let args = json!({
+            "scenario": scenario_text,
+            "exe": command_text,
+            "arguments": ["--exact", "native_runtime_cancel_fixture", "--nocapture"],
+            "output": output_text,
+            "timeout": 60,
+        });
+        let context = ToolContext {
+            cancellation: &running_cancellation,
+            deadline: None,
+        };
+        let result = running_host.execute(
+            xcmcp_workspace::WorkspaceRequest {
+                tool: "xcide_runtime_test",
+                arguments: &args,
+                session: "default",
+                project: None,
+                workspace_ide: Some(&install_text),
+                dry_run: false,
+            },
+            &context,
+        );
+        completed_tx.send(result).unwrap();
+    });
+
+    let started = std::time::Instant::now();
+    let mut marker_found = false;
+    while !marker_found && started.elapsed() < std::time::Duration::from_secs(10) {
+        marker_found = std::fs::read_dir(&output)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .any(|entry| entry.path().join("started").is_file());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if marker_found {
+        cancellation.cancel();
+    }
+    let result = completed_rx.recv_timeout(std::time::Duration::from_secs(5));
+    if result.is_err() {
+        let _ = host.shutdown();
+    }
+    let result = result.expect("cancelled runtime scenario did not join its readers");
+    runner.join().unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(error.retry_safety, RetrySafety::OutcomeUnknown);
+    host.shutdown().unwrap();
 }

@@ -57,12 +57,12 @@ impl NativeWorkspaceHost {
     /// Stop all process jobs, private IDEs and helper threads owned by this adapter.
     pub fn shutdown(&self) -> Result<(), ToolError> {
         self.closing.store(true, Ordering::Release);
-        let reaper_result = self.stop_reaper();
+        self.wake_reaper()?;
         let mut owned = self
             .owned
             .lock()
             .map_err(|_| operation("Workspace process state is unavailable"))?;
-        let shutdown_result = owned.shutdown();
+        let _ = owned.shutdown();
         drop(owned);
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -87,15 +87,14 @@ impl NativeWorkspaceHost {
                 ));
             }
         }
+        self.stop_reaper()?;
         let mut owned = self
             .owned
             .lock()
             .map_err(|_| operation("Workspace process state is unavailable"))?;
         let private_shutdown_result = owned.finish_shutdown();
         drop(owned);
-        shutdown_result
-            .and(private_shutdown_result)
-            .and(reaper_result)
+        private_shutdown_result
     }
 
     fn ensure_open(&self) -> Result<(), ToolError> {
@@ -186,14 +185,7 @@ impl NativeWorkspaceHost {
     }
 
     fn stop_reaper(&self) -> Result<(), ToolError> {
-        let mut stopped = self
-            .reaper_stop
-            .0
-            .lock()
-            .map_err(|_| operation("Workspace idle reaper state is unavailable"))?;
-        *stopped = true;
-        self.reaper_stop.1.notify_all();
-        drop(stopped);
+        self.wake_reaper()?;
         let mut reaper = self
             .reaper
             .lock()
@@ -206,9 +198,62 @@ impl NativeWorkspaceHost {
         Ok(())
     }
 
+    fn wake_reaper(&self) -> Result<(), ToolError> {
+        let mut stopped = self
+            .reaper_stop
+            .0
+            .lock()
+            .map_err(|_| operation("Workspace idle reaper state is unavailable"))?;
+        *stopped = true;
+        self.reaper_stop.1.notify_all();
+        Ok(())
+    }
+
     pub(in crate::native) fn unregister_process(&self, id: u64) {
         if let Ok(mut owned) = self.owned.lock() {
             owned.unregister(id);
+        }
+    }
+
+    pub(in crate::native) fn register_output_readers(
+        &self,
+        id: u64,
+        stdout: std::thread::JoinHandle<Result<process::CapturedOutput, ToolError>>,
+        stderr: std::thread::JoinHandle<Result<process::CapturedOutput, ToolError>>,
+    ) {
+        let mut owned = self
+            .owned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        owned.register_output_readers(id, stdout, stderr);
+    }
+
+    pub(in crate::native) fn finish_output_process(
+        &self,
+        id: u64,
+    ) -> Result<(process::CapturedOutput, process::CapturedOutput), ToolError> {
+        let mut owned = self
+            .owned
+            .lock()
+            .map_err(|_| operation("Workspace process state is unavailable"))?;
+        owned.finish_output_process(id)
+    }
+
+    pub(in crate::native) fn register_http_cancellation(
+        &self,
+        id: u64,
+        cancellation: xcmcp_host_win::workspace_native::PrivateHttpCancellation,
+    ) -> Result<(), ToolError> {
+        let mut owned = self
+            .owned
+            .lock()
+            .map_err(|_| operation("Workspace process state is unavailable"))?;
+        owned.register_http_cancellation(id, cancellation)
+    }
+
+    pub(in crate::native) fn unregister_http_cancellation(&self, id: u64) {
+        if let Ok(mut owned) = self.owned.lock() {
+            owned.unregister_http_cancellation(id);
         }
     }
 
@@ -282,7 +327,9 @@ impl WorkspaceHost for NativeWorkspaceHost {
             .map(|value| canonical_path(Path::new(value)))
             .transpose()?;
         if let Some(project) = &project {
-            let _ = Project::load(project, context)?;
+            if !(request.dry_run && process::uses_process_dry_run_plan(request.tool)) {
+                let _ = Project::load(project, context)?;
+            }
         }
         let call = Call {
             arguments,
@@ -439,12 +486,8 @@ pub(super) fn path_from_text(value: &str) -> Result<PathBuf, ToolError> {
 }
 
 pub(super) fn canonical_path(path: &Path) -> Result<PathBuf, ToolError> {
-    if path.as_os_str().is_empty()
-        || path
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(invalid("Path traversal is not allowed"));
+    if path.as_os_str().is_empty() {
+        return Err(invalid("Path is empty"));
     }
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -453,18 +496,30 @@ pub(super) fn canonical_path(path: &Path) -> Result<PathBuf, ToolError> {
             .map_err(|_| operation("Current directory is unavailable"))?
             .join(path)
     };
-    let mut missing = Vec::new();
-    let mut current = absolute.as_path();
-    while !current.exists() {
-        let name = current.file_name().ok_or_else(|| invalid("Invalid path"))?;
-        missing.push(name.to_os_string());
-        current = current.parent().ok_or_else(|| invalid("Invalid path"))?;
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                resolved.push(component.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Some(parent) = resolved.parent() {
+                    resolved = parent.to_path_buf();
+                } else if !resolved.is_absolute() {
+                    resolved.push(component.as_os_str());
+                }
+            }
+            Component::Normal(_) => {
+                resolved.push(component.as_os_str());
+                if resolved.exists() {
+                    resolved = fs::canonicalize(&resolved)
+                        .map_err(|_| operation("Path cannot be resolved"))?;
+                }
+            }
+        }
     }
-    let mut result = fs::canonicalize(current).map_err(|_| operation("Path cannot be resolved"))?;
-    for part in missing.iter().rev() {
-        result.push(part);
-    }
-    Ok(normalize_windows_path(result))
+    Ok(normalize_windows_path(resolved))
 }
 
 fn normalize_windows_path(path: PathBuf) -> PathBuf {
@@ -812,17 +867,6 @@ pub(super) fn validate_source_path(path: &str) -> Result<PathBuf, ToolError> {
         return Err(invalid("Expected .xc or .xcs source"));
     }
     Ok(PathBuf::from(normalized))
-}
-
-pub(super) fn assert_not_install_write(path: &Path, ide: &Path) -> Result<(), ToolError> {
-    if is_within(path, ide) {
-        return Err(ToolError::new(
-            ErrorKind::PolicyDenied,
-            "Installation files are read-only",
-            RetrySafety::NotRetryable,
-        ));
-    }
-    Ok(())
 }
 
 pub(super) fn verify_file_unchanged(path: &Path, original: &[u8]) -> Result<(), ToolError> {

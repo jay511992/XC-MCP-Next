@@ -1,6 +1,6 @@
 # Live IDE tools
 
-`xcmcp-ide-tools` owns the 30 `xc_*` names and their MCP schemas. The published inventory in `src/catalog.json` is checked against `tests/fixtures/live_tool_inventory.json` and the C++ migration manifest, including descriptions and exact schema values.
+`xcmcp-ide-tools` owns the 30 `xc_*` names and their MCP schemas. The canonical raw JSON inventory is shared from `xcmcp-core/src/live_catalog.json` and checked against `tests/fixtures/live_tool_inventory.json` and the C++ migration manifest, including descriptions and exact schema values.
 
 ## Runtime boundary
 

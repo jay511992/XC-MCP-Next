@@ -2,7 +2,11 @@
 //!
 //! This module is the single boundary for workspace-specific Win32/CRT FFI.
 
-use std::sync::Arc;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use xcmcp_core::{ErrorKind, RetrySafety, ToolError};
 
 #[cfg(windows)]
@@ -106,6 +110,21 @@ impl ProcessTree {
     }
 
     pub fn terminate(&self) -> Result<(), ToolError> {
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        // A finished root may still have descendants holding its pipes. Check
+        // whether the whole job is empty before deciding that no cleanup is
+        // needed.
+        match unsafe { WaitForSingleObject(self.handle, 0) } {
+            WAIT_OBJECT_0 => return Ok(()),
+            WAIT_TIMEOUT => {}
+            _ => {
+                return Err(unavailable(
+                    "Windows could not inspect the owned process tree",
+                ));
+            }
+        }
         // SAFETY: The job is retained for this call and owns only this adapter's
         // spawned process tree.
         if unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.handle, 1) }
@@ -113,6 +132,21 @@ impl ProcessTree {
         {
             return Err(unavailable(
                 "Windows could not terminate the owned process tree",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn wait_terminated(&self, timeout_ms: u32) -> Result<(), ToolError> {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        // Job objects become signaled only when every attached process exits.
+        // This is deliberately separate from terminate() so a debugged root can
+        // continue receiving/acknowledging its final debug events while owned.
+        if unsafe { WaitForSingleObject(self.handle, timeout_ms) } != WAIT_OBJECT_0 {
+            return Err(unavailable(
+                "Owned process descendants did not exit within 5 seconds",
             ));
         }
         Ok(())
@@ -250,7 +284,71 @@ pub fn remove_junction(_link: &std::path::Path) -> Result<(), ToolError> {
     ))
 }
 
-/// Make a loopback-only HTTP request to the MCP endpoint of a private IDE.
+/// Cancellation handle shared with an in-flight private IDE loopback request.
+#[derive(Clone, Default)]
+pub struct PrivateHttpCancellation {
+    inner: Arc<PrivateHttpCancellationInner>,
+}
+
+#[derive(Default)]
+struct PrivateHttpCancellationInner {
+    cancelled: AtomicBool,
+    active_socket: Mutex<Option<TcpStream>>,
+}
+
+impl PrivateHttpCancellation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Interrupt the current exchange, if one has reached the socket stage.
+    pub fn cancel(&self) {
+        self.inner.cancelled.store(true, Ordering::Release);
+        if let Ok(active) = self.inner.active_socket.lock() {
+            if let Some(socket) = active.as_ref() {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    fn check(&self) -> Result<(), ToolError> {
+        if self.inner.cancelled.load(Ordering::Acquire) {
+            Err(ToolError::new(
+                ErrorKind::Cancelled,
+                "Private IDE HTTP request cancelled",
+                RetrySafety::OutcomeUnknown,
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn register(&self, socket: &TcpStream) -> Result<(), ToolError> {
+        let stream = socket.try_clone().map_err(|_| {
+            unavailable("Private IDE HTTP cancellation handle could not be created")
+        })?;
+        let mut active = self
+            .inner
+            .active_socket
+            .lock()
+            .map_err(|_| unavailable("Private IDE HTTP cancellation state is unavailable"))?;
+        if self.inner.cancelled.load(Ordering::Acquire) {
+            let _ = stream.shutdown(Shutdown::Both);
+            return self.check();
+        }
+        *active = Some(stream);
+        Ok(())
+    }
+
+    fn clear(&self) {
+        if let Ok(mut active) = self.inner.active_socket.lock() {
+            *active = None;
+        }
+    }
+}
+
+/// Make a total-deadline, cancellable HTTP request to the private IDE's
+/// loopback-only MCP endpoint.
 pub fn private_http_request(
     port: u16,
     path: &str,
@@ -258,173 +356,344 @@ pub fn private_http_request(
     body: Option<&[u8]>,
     timeout_ms: u32,
 ) -> Result<Vec<u8>, ToolError> {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Foundation::GetLastError;
-        use windows_sys::Win32::Networking::WinHttp::{
-            WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-            WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-            WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_NO_PROXY,
-            WINHTTP_DISABLE_REDIRECTS, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_QUERY_STATUS_CODE,
-        };
+    private_http_request_cancellable(
+        port,
+        path,
+        instance_id,
+        body,
+        timeout_ms,
+        &PrivateHttpCancellation::new(),
+    )
+}
 
-        struct HttpHandle(*mut std::ffi::c_void);
-        impl Drop for HttpHandle {
-            fn drop(&mut self) {
-                // SAFETY: WinHTTP owns each handle wrapped here.
-                unsafe { WinHttpCloseHandle(self.0) };
-            }
+pub fn private_http_request_cancellable(
+    port: u16,
+    path: &str,
+    instance_id: &str,
+    body: Option<&[u8]>,
+    timeout_ms: u32,
+    cancellation: &PrivateHttpCancellation,
+) -> Result<Vec<u8>, ToolError> {
+    cancellation.check()?;
+    if port == 0
+        || !matches!(path, "/health" | "/mcp")
+        || path.contains(['\r', '\n', '\0'])
+        || instance_id.contains(['\r', '\n', '\0'])
+    {
+        return Err(unavailable("Invalid private IDE loopback request"));
+    }
+    let timeout = Duration::from_millis(u64::from(timeout_ms.max(1)));
+    let deadline = Instant::now() + timeout;
+    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(private_http_timeout());
+    }
+    let mut socket = TcpStream::connect_timeout(&address, remaining)
+        .map_err(|_| unavailable("Private IDE loopback connection failed"))?;
+    cancellation.register(&socket)?;
+    let response = (|| {
+        cancellation.check()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(private_http_timeout());
         }
-        let agent = nul_terminated("XC-MCP-Native/1.4");
-        let host = nul_terminated("127.0.0.1");
-        let path_wide = nul_terminated(path);
-        let method = nul_terminated(if body.is_some() { "POST" } else { "GET" });
-        let headers = nul_terminated(&format!(
-            "Content-Type: application/json\r\nAccept: application/json\r\n{}",
-            if instance_id.is_empty() {
-                String::new()
-            } else {
-                format!("X-XC-Instance: {instance_id}\r\n")
-            }
-        ));
-        // SAFETY: All strings are nul-terminated and WinHTTP handles are closed
-        // through HttpHandle on both success and failure paths.
-        let session = HttpHandle(unsafe {
-            WinHttpOpen(
-                agent.as_ptr(),
-                WINHTTP_ACCESS_TYPE_NO_PROXY,
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-            )
-        });
-        if session.0.is_null() {
-            return Err(unavailable(&format!(
-                "Private IDE HTTP open failed: {}",
-                unsafe { GetLastError() }
-            )));
+        let poll = remaining.min(Duration::from_millis(40));
+        socket
+            .set_read_timeout(Some(poll))
+            .and_then(|()| socket.set_write_timeout(Some(poll)))
+            .map_err(|_| unavailable("Private IDE socket timeout setup failed"))?;
+
+        let is_get = body.is_none() && path == "/health";
+        let body = body.unwrap_or_default();
+        if body.len() > 16 * 1024 * 1024 {
+            return Err(unavailable("Private IDE request body exceeds 16 MiB"));
         }
-        let timeout = timeout_ms.min(i32::MAX as u32) as i32;
-        // SAFETY: The session handle is valid and retained for the request.
-        if unsafe { WinHttpSetTimeouts(session.0, 1000, 1000, timeout, timeout) } == 0 {
-            return Err(unavailable("Private IDE HTTP timeout setup failed"));
-        }
-        // SAFETY: The session is valid; endpoint is strictly loopback.
-        let connection = HttpHandle(unsafe { WinHttpConnect(session.0, host.as_ptr(), port, 0) });
-        if connection.0.is_null() {
-            return Err(unavailable("Private IDE loopback connection failed"));
-        }
-        // SAFETY: The path and method are nul-terminated; no redirect or
-        // external host is accepted for this local private endpoint.
-        let request = HttpHandle(unsafe {
-            WinHttpOpenRequest(
-                connection.0,
-                method.as_ptr(),
-                path_wide.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-            )
-        });
-        if request.0.is_null() {
-            return Err(unavailable("Private IDE HTTP request could not be created"));
-        }
-        let disabled = WINHTTP_DISABLE_REDIRECTS;
-        // SAFETY: `disabled` is the API-defined option value.
-        if unsafe {
-            WinHttpSetOption(
-                request.0,
-                WINHTTP_OPTION_DISABLE_FEATURE,
-                (&disabled as *const u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-            )
-        } == 0
-        {
-            return Err(unavailable("Private IDE HTTP redirect protection failed"));
-        }
-        let (body_ptr, body_length) = match body {
-            Some(body) => (
-                if body.is_empty() {
-                    std::ptr::null()
-                } else {
-                    body.as_ptr().cast()
-                },
-                u32::try_from(body.len())
-                    .map_err(|_| unavailable("Private IDE request body is too large"))?,
-            ),
-            None => (std::ptr::null(), 0),
+        let method = if is_get { "GET" } else { "POST" };
+        let instance_header = if instance_id.is_empty() {
+            String::new()
+        } else {
+            format!("X-XC-Instance: {instance_id}\r\n")
         };
-        // SAFETY: Request strings/body remain alive through this synchronous call.
-        if unsafe {
-            WinHttpSendRequest(
-                request.0,
-                headers.as_ptr(),
-                headers.len().saturating_sub(1) as u32,
-                body_ptr,
-                body_length,
-                body_length,
-                0,
-            )
-        } == 0
-            || unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) } == 0
-        {
-            return Err(unavailable(&format!(
-                "Private IDE HTTP exchange failed: {}",
-                unsafe { GetLastError() }
-            )));
+        let mut request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: XC-MCP-Native/1.4\r\nContent-Type: application/json\r\nAccept: application/json\r\n{instance_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len(),
+        )
+        .into_bytes();
+        request.extend_from_slice(body);
+        write_all_with_deadline(&mut socket, &request, deadline, cancellation)?;
+        read_http_response(&mut socket, deadline, cancellation)
+    })();
+    cancellation.clear();
+    response
+}
+
+fn write_all_with_deadline(
+    socket: &mut TcpStream,
+    mut bytes: &[u8],
+    deadline: Instant,
+    cancellation: &PrivateHttpCancellation,
+) -> Result<(), ToolError> {
+    while !bytes.is_empty() {
+        cancellation.check()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(private_http_timeout());
         }
-        let mut status = 0u32;
-        let mut status_size = std::mem::size_of::<u32>() as u32;
-        // SAFETY: `status` is writable and the query requests a numeric status.
-        if unsafe {
-            WinHttpQueryHeaders(
-                request.0,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                std::ptr::null(),
-                (&mut status as *mut u32).cast(),
-                &mut status_size,
-                std::ptr::null_mut(),
-            )
-        } == 0
-        {
-            return Err(unavailable("Private IDE HTTP status could not be read"));
-        }
-        if status != 200 {
-            return Err(unavailable(&format!("Private IDE HTTP status {status}")));
-        }
-        let mut response = Vec::new();
-        let mut buffer = [0u8; 16 * 1024];
-        loop {
-            let mut received = 0u32;
-            // SAFETY: The output buffer is writable and request remains valid.
-            if unsafe {
-                WinHttpReadData(
-                    request.0,
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len() as u32,
-                    &mut received,
-                )
-            } == 0
-            {
-                return Err(unavailable("Private IDE HTTP response read failed"));
+        socket
+            .set_write_timeout(Some(remaining.min(Duration::from_millis(40))))
+            .map_err(|_| unavailable("Private IDE socket timeout setup failed"))?;
+        match socket.write(bytes) {
+            Ok(0) => return Err(unavailable("Private IDE request write failed")),
+            Ok(written) => {
+                bytes = &bytes[written..];
+                if Instant::now() >= deadline {
+                    return Err(private_http_timeout());
+                }
             }
-            if received == 0 {
-                return Ok(response);
-            }
-            if response.len() + received as usize > 16 * 1024 * 1024 {
-                return Err(unavailable("Private IDE response exceeds 16 MiB"));
-            }
-            response.extend_from_slice(&buffer[..received as usize]);
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return Err(unavailable("Private IDE request write failed")),
         }
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (port, path, instance_id, body, timeout_ms);
-        Err(unavailable(
-            "Private IDE HTTP is unavailable on this platform",
-        ))
+    Ok(())
+}
+
+fn read_http_response(
+    socket: &mut TcpStream,
+    deadline: Instant,
+    cancellation: &PrivateHttpCancellation,
+) -> Result<Vec<u8>, ToolError> {
+    const MAX_HEADER_BYTES: usize = 64 * 1024;
+    const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+    let mut response = Vec::new();
+    let mut header_end = None;
+    let mut content_length = None;
+    let mut chunked = false;
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        cancellation.check()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(private_http_timeout());
+        }
+        socket
+            .set_read_timeout(Some(remaining.min(Duration::from_millis(40))))
+            .map_err(|_| unavailable("Private IDE socket timeout setup failed"))?;
+        match socket.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                if Instant::now() >= deadline {
+                    return Err(private_http_timeout());
+                }
+                if response.len().saturating_add(read) > MAX_RESPONSE_BYTES + MAX_HEADER_BYTES {
+                    return Err(unavailable("Private IDE response exceeds 16 MiB"));
+                }
+                response.extend_from_slice(&buffer[..read]);
+                if header_end.is_none() {
+                    if response.len() > MAX_HEADER_BYTES {
+                        return Err(unavailable("Private IDE response headers exceed 64 KiB"));
+                    }
+                    if let Some(end) = find_bytes(&response, b"\r\n\r\n") {
+                        let (status, length, is_chunked) = parse_http_headers(&response[..end])?;
+                        if status != 200 {
+                            return Err(unavailable(&format!("Private IDE HTTP status {status}")));
+                        }
+                        content_length = length;
+                        chunked = is_chunked;
+                        header_end = Some(end + 4);
+                    }
+                }
+                if let (Some(end), Some(length)) = (header_end, content_length) {
+                    if response.len().saturating_sub(end) >= length {
+                        response.truncate(end + length);
+                        break;
+                    }
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return Err(unavailable("Private IDE HTTP response read failed")),
+        }
+    }
+    let end = header_end.ok_or_else(|| unavailable("Private IDE HTTP status could not be read"))?;
+    let body = response[end..].to_vec();
+    if let Some(length) = content_length {
+        if body.len() < length {
+            return Err(unavailable("Private IDE HTTP response ended early"));
+        }
+        if body.len() != length {
+            return Err(unavailable("Private IDE HTTP response length is invalid"));
+        }
+        Ok(body)
+    } else if chunked {
+        decode_chunked(&body)
+    } else if body.len() <= MAX_RESPONSE_BYTES {
+        Ok(body)
+    } else {
+        Err(unavailable("Private IDE response exceeds 16 MiB"))
+    }
+}
+
+fn parse_http_headers(headers: &[u8]) -> Result<(u16, Option<usize>, bool), ToolError> {
+    let headers = std::str::from_utf8(headers)
+        .map_err(|_| unavailable("Private IDE HTTP headers are invalid"))?;
+    let mut lines = headers.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|status| status.parse::<u16>().ok())
+        .ok_or_else(|| unavailable("Private IDE HTTP status could not be read"))?;
+    let mut content_length = None;
+    let mut chunked = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
+            content_length = Some(
+                value
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| unavailable("Private IDE HTTP response length is invalid"))?,
+            );
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            chunked = value.trim().eq_ignore_ascii_case("chunked");
+        }
+    }
+    Ok((status, content_length, chunked))
+}
+
+fn decode_chunked(bytes: &[u8]) -> Result<Vec<u8>, ToolError> {
+    let mut decoded = Vec::new();
+    let mut remaining = bytes;
+    loop {
+        let line_end = find_bytes(remaining, b"\r\n")
+            .ok_or_else(|| unavailable("Private IDE chunked response is invalid"))?;
+        let line = std::str::from_utf8(&remaining[..line_end])
+            .map_err(|_| unavailable("Private IDE chunked response is invalid"))?;
+        let size = usize::from_str_radix(line.split(';').next().unwrap_or(""), 16)
+            .map_err(|_| unavailable("Private IDE chunked response is invalid"))?;
+        remaining = &remaining[line_end + 2..];
+        if size == 0 {
+            return Ok(decoded);
+        }
+        let end = size
+            .checked_add(2)
+            .filter(|end| *end <= remaining.len())
+            .ok_or_else(|| unavailable("Private IDE chunked response is truncated"))?;
+        if &remaining[size..end] != b"\r\n" {
+            return Err(unavailable("Private IDE chunked response is invalid"));
+        }
+        if decoded.len().saturating_add(size) > 16 * 1024 * 1024 {
+            return Err(unavailable("Private IDE response exceeds 16 MiB"));
+        }
+        decoded.extend_from_slice(&remaining[..size]);
+        remaining = &remaining[end..];
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn private_http_timeout() -> ToolError {
+    ToolError::new(
+        ErrorKind::TimedOut,
+        "Private IDE HTTP request timed out",
+        RetrySafety::OutcomeUnknown,
+    )
+}
+
+#[cfg(test)]
+mod private_http_tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+
+    fn receive_request(stream: &mut TcpStream) {
+        let mut request = Vec::new();
+        let mut byte = [0u8; 1];
+        while !request.ends_with(b"\r\n\r\n") {
+            if stream.read(&mut byte).unwrap_or(0) == 0 {
+                break;
+            }
+            request.push(byte[0]);
+            assert!(request.len() < 16 * 1024);
+        }
+    }
+
+    #[test]
+    fn streaming_peer_cannot_extend_the_total_http_timeout() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            receive_request(&mut socket);
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 80\r\nConnection: keep-alive\r\n\r\n",
+                )
+                .unwrap();
+            for _ in 0..20 {
+                thread::sleep(Duration::from_millis(40));
+                if socket.write_all(b"x").is_err() {
+                    break;
+                }
+            }
+        });
+
+        let started = Instant::now();
+        let response = private_http_request(port, "/health", "fixture", None, 120);
+        let elapsed = started.elapsed();
+        assert!(response.is_err());
+        assert!(elapsed < Duration::from_millis(400), "elapsed: {elapsed:?}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cancellation_closes_a_stalled_loopback_exchange_before_join() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            receive_request(&mut socket);
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: keep-alive\r\n\r\n",
+                )
+                .unwrap();
+            accepted_tx.send(()).unwrap();
+            thread::sleep(Duration::from_millis(250));
+        });
+        let cancellation = PrivateHttpCancellation::new();
+        let request_cancellation = cancellation.clone();
+        let request = thread::spawn(move || {
+            private_http_request_cancellable(
+                port,
+                "/health",
+                "fixture",
+                None,
+                5000,
+                &request_cancellation,
+            )
+        });
+        accepted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let stopped = Instant::now();
+        cancellation.cancel();
+        assert!(request.join().unwrap().is_err());
+        assert!(stopped.elapsed() < Duration::from_millis(250));
+        server.join().unwrap();
     }
 }
 
@@ -1397,20 +1666,19 @@ impl OwnedChild {
     }
 
     pub fn terminate(&mut self) -> Result<(), ToolError> {
-        if self.exited {
-            return Ok(());
-        }
-        self.terminated = true;
+        let root_exited = self.exited;
         self.tree.terminate()?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !self.exited && std::time::Instant::now() < deadline {
-            self.pump(20, false)?;
+        if !root_exited {
+            self.terminated = true;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !self.exited && std::time::Instant::now() < deadline {
+                self.pump(20, false)?;
+            }
+            if !self.exited {
+                return Err(unavailable("Owned child did not exit within 5 seconds"));
+            }
         }
-        if self.exited {
-            Ok(())
-        } else {
-            Err(unavailable("Owned child did not exit within 5 seconds"))
-        }
+        self.tree.wait_terminated(5000)
     }
 
     pub fn exited(&self) -> bool {
@@ -1437,9 +1705,7 @@ impl OwnedChild {
 #[cfg(windows)]
 impl Drop for OwnedChild {
     fn drop(&mut self) {
-        if !self.exited {
-            let _ = self.terminate();
-        }
+        let _ = self.terminate();
         // SAFETY: Both handles are owned by this process wrapper.
         unsafe {
             windows_sys::Win32::Foundation::CloseHandle(self.thread);
@@ -1524,9 +1790,13 @@ impl ProcessTree {
     }
 
     pub fn terminate(&self) -> Result<(), ToolError> {
-        Err(unavailable(
-            "Owned process trees are unavailable on this platform",
-        ))
+        let _ = self;
+        Ok(())
+    }
+
+    pub fn wait_terminated(&self, _timeout_ms: u32) -> Result<(), ToolError> {
+        let _ = self;
+        Ok(())
     }
 }
 

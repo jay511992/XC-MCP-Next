@@ -33,12 +33,6 @@ pub fn validate_path(root: &Path, input: &str) -> Result<PathBuf, ToolError> {
         return Err(invalid("Path is empty or contains NUL"));
     }
     let candidate = Path::new(input);
-    if candidate
-        .components()
-        .any(|part| matches!(part, Component::ParentDir))
-    {
-        return Err(invalid("Path traversal is not allowed"));
-    }
     let root =
         std::fs::canonicalize(root).map_err(|_| operation("Workspace root is unavailable"))?;
     let joined = if candidate.is_absolute() {
@@ -54,17 +48,45 @@ pub fn validate_path(root: &Path, input: &str) -> Result<PathBuf, ToolError> {
 }
 
 fn canonicalize_missing(path: &Path) -> Result<PathBuf, ToolError> {
-    let mut missing = Vec::new();
-    let mut current = path;
-    while !current.exists() {
-        let name = current.file_name().ok_or_else(|| invalid("Invalid path"))?;
-        missing.push(name.to_os_string());
-        current = current.parent().ok_or_else(|| invalid("Invalid path"))?;
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                resolved.push(component.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Some(parent) = resolved.parent() {
+                    resolved = parent.to_path_buf();
+                } else if !resolved.is_absolute() {
+                    resolved.push(component.as_os_str());
+                }
+            }
+            Component::Normal(_) => {
+                resolved.push(component.as_os_str());
+                if resolved.exists() {
+                    resolved = std::fs::canonicalize(&resolved)
+                        .map_err(|_| operation("Path cannot be resolved"))?;
+                }
+            }
+        }
     }
-    let mut result =
-        std::fs::canonicalize(current).map_err(|_| operation("Path cannot be resolved"))?;
-    for name in missing.into_iter().rev() {
-        result.push(name);
+    Ok(resolved)
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn safe_parent_segments_normalize_before_root_policy_is_applied() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+
+        let resolved = validate_path(&root, "nested/../notes.txt").unwrap();
+        assert_eq!(resolved, root.join("notes.txt"));
+        assert!(validate_path(&root, "../outside.txt").is_err());
     }
-    Ok(result)
 }

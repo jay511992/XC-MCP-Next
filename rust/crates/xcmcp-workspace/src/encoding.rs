@@ -76,6 +76,9 @@ pub fn decode(bytes: &[u8], gb18030: Option<&dyn LegacyCodec>) -> Result<TextDoc
             .ok_or_else(|| operation("GB18030 codec is unavailable"))?
             .decode_gb18030(content)?,
     };
+    if text.contains('\0') {
+        return Err(invalid("Binary file is not text"));
+    }
     Ok(TextDocument {
         newline: detect_newline(&text),
         text,
@@ -88,6 +91,9 @@ pub fn encode(
     document: &TextDocument,
     gb18030: Option<&dyn LegacyCodec>,
 ) -> Result<Vec<u8>, ToolError> {
+    if document.text.contains('\0') {
+        return Err(invalid("Binary file is not text"));
+    }
     let normalized = normalize_newlines(&document.text, document.newline);
     let mut bytes = match document.encoding {
         TextEncoding::Utf8 => normalized.into_bytes(),
@@ -124,8 +130,6 @@ pub fn encode(
 fn detect_newline(text: &str) -> Newline {
     if text.contains("\r\n") {
         Newline::CrLf
-    } else if text.contains('\r') {
-        Newline::Cr
     } else {
         Newline::Lf
     }
@@ -135,7 +139,7 @@ fn normalize_newlines(text: &str, newline: Newline) -> String {
     match newline {
         Newline::Lf => lf,
         Newline::CrLf => lf.replace('\n', "\r\n"),
-        Newline::Cr => lf.replace('\n', "\r"),
+        Newline::Cr => lf,
     }
 }
 
@@ -162,5 +166,21 @@ mod tests {
     fn malformed_and_unsupported_encodings_fail_explicitly() {
         assert!(decode(&[0xff, 0xfe, 0x00], None).is_err());
         assert!(decode(&[0xff], None).is_err());
+    }
+
+    #[test]
+    fn decoded_nul_is_binary_and_cr_only_text_writes_lf() {
+        assert!(decode(b"text\0binary", None).is_err());
+        let document = decode(b"first\rsecond", None).unwrap();
+        assert_eq!(document.newline, Newline::Lf);
+        assert_eq!(encode(&document, None).unwrap(), b"first\nsecond");
+
+        let invalid = TextDocument {
+            text: "text\0binary".into(),
+            encoding: TextEncoding::Utf8,
+            bom: false,
+            newline: Newline::Lf,
+        };
+        assert!(encode(&invalid, None).is_err());
     }
 }

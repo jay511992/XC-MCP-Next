@@ -1,10 +1,9 @@
 use super::assets;
 use super::xml::{parse_xml, XmlNode};
 use super::{
-    assert_not_install_write, bool_arg, canonical_path, copy_tree, files, generic_path, invalid,
-    is_within, lower, number_arg, operation, path_from_text, path_text, read_bytes, read_text,
-    same_path, sha256, str_arg, unique, valid_name, verify_file_unchanged, write_atomic, Call,
-    MAX_FILE_BYTES,
+    bool_arg, canonical_path, copy_tree, files, generic_path, invalid, is_within, lower,
+    number_arg, operation, path_from_text, path_text, read_bytes, read_text, same_path, sha256,
+    str_arg, unique, valid_name, verify_file_unchanged, write_atomic, Call, MAX_FILE_BYTES,
 };
 use crate::encoding::TextDocument;
 use serde_json::{json, Map, Value};
@@ -119,8 +118,7 @@ impl Project {
         Ok(bytes)
     }
 
-    pub fn save(&mut self, dry_run: bool, ide: &Path) -> Result<(), ToolError> {
-        assert_not_install_write(&self.file, ide)?;
+    pub fn save(&mut self, dry_run: bool) -> Result<(), ToolError> {
         let bytes = self.serialized(true)?;
         if dry_run {
             return Ok(());
@@ -216,7 +214,6 @@ fn project_new(call: &Call<'_>) -> Result<Value, ToolError> {
     if destination.exists() {
         return Err(operation("Project destination exists"));
     }
-    assert_not_install_write(&destination, call.ide)?;
     let root = call.ide.join("data/template/项目模板/炫语言");
     let mut template_file = root.join("空白窗口程序/空白窗口程序/project/template.xcproj");
     if let Some(template_id) = call.arguments.get("template_id").and_then(Value::as_str) {
@@ -372,9 +369,6 @@ fn editor(call: &Call<'_>, write: bool) -> Result<Value, ToolError> {
         bool_arg(call.arguments, "allow_outside_project"),
     )?;
     let existed = path.exists();
-    if write {
-        assert_not_install_write(&path, call.ide)?;
-    }
     let mut format = if existed {
         read_text(&read_bytes(&path, MAX_FILE_BYTES)?)?
     } else {
@@ -508,7 +502,7 @@ fn config_set(call: &Call<'_>) -> Result<Value, ToolError> {
     let mut project = super::with_project(call)?;
     configure(&mut project, call.arguments)?;
     if !call.dry_run {
-        project.save(false, call.ide)?;
+        project.save(false)?;
     }
     config_result(&project)
 }
@@ -633,7 +627,7 @@ fn source_mutation(call: &Call<'_>, remove: bool) -> Result<Value, ToolError> {
         .map(XmlNode::attributes)
         .collect::<Vec<_>>();
     if changed && !call.dry_run {
-        project.save(false, call.ide)?;
+        project.save(false)?;
     }
     Ok(json!({
         (if remove {"removed"} else {"added"}): changed,
@@ -787,7 +781,7 @@ fn debug_mutation(call: &Call<'_>, kind: &str, remove: bool) -> Result<Value, To
     }
     let changed = if remove { existed } else { !existed };
     if changed && !call.dry_run {
-        project.save(false, call.ide)?;
+        project.save(false)?;
     }
     Ok(json!({
         "changed": changed,

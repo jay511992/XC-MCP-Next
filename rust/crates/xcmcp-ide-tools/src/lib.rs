@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 use xcmcp_core::{ErrorKind, RetrySafety, ToolContext, ToolError, ToolRegistry};
 use xcmcp_host_win::{HostContext, KeyCommand, MenuCommand, ModuleLookup};
 
-const LIVE_TOOL_CATALOG: &str = include_str!("catalog.json");
+use xcmcp_core::LIVE_TOOL_CATALOG_JSON as LIVE_TOOL_CATALOG;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const FILE_READ_CHUNK_BYTES: usize = 64 * 1024;
 const DEFAULT_OUTPUT_CHARS: usize = 60_000;

@@ -20,10 +20,39 @@ trait object for `HostContextHandle` plus a distinct lifecycle handle:
 let (dispatcher, ui_shutdown) = UiThreadDispatcher::install(&handles)?;
 let host = HostContextHandle::new(handles, Some(dispatcher));
 
-// Plugin unload: stop UI work before invalidating host handles.
+// On the owning UI thread, outside a dispatcher callback:
 ui_shutdown.shutdown()?;
 host.invalidate();
 ```
+
+Shutdown is **owner/UI-thread-only**. A call from any other thread returns
+`HostUnavailable` with `IDE UI dispatcher shutdown must run on its owning UI
+thread` before changing the shutdown state, cancelling queued callers, or
+destroying the window. The caller must marshal the call to the owner thread and
+keep the DLL loaded until shutdown returns `Ok(())`; if it cannot arrange that,
+it must fail the unload rather than unload with the dispatcher still installed.
+On the owner thread, `DestroyWindow` runs synchronously, and shutdown returns
+only after the dispatch window's `WM_NCDESTROY`/`DefWindowProcW` WndProc stack
+has unwound. A null HWND alone is not the completion condition.
+
+If shutdown is called reentrantly from a dispatcher callback on the owner
+thread, it closes the queue and cancels queued callers but returns
+`HostUnavailable` (`UI dispatcher shutdown must finish after the active callback
+unwinds`) without destroying the window. Retry only after that callback and its
+WndProc have returned, then wait for that successful owner-thread call before
+unloading. A successful shutdown therefore means no dispatcher WndProc code
+from this DLL remains on the owner thread's stack.
+
+The measured IDE ABI identifies `OnExitPlug`/`OnPlugExit`, but neither
+`doc/abi.md` nor the checked-in exit-entry source establishes that the host
+invokes them on the UI thread. The current C++ `exitEntry` calls
+`tools::shutdownUi()` without an owner-thread check; that C++ path is outside
+this crate's scope and is not evidence that off-thread unload is safe. The Rust
+plugin composition is still disabled for host UI dispatch (`HostContextHandle`
+is constructed with `None`), so real IDE unload behavior has not been accepted.
+Before enabling this dispatcher in the plugin, its unload path must prove or
+arrange owner-thread shutdown; until then, an off-thread shutdown error is a
+hard stop and the DLL must remain loaded.
 
 Dispatch calls run inline on the UI thread or post to its message queue from a
 worker. At most 32 requests may be queued; a full queue returns
@@ -38,16 +67,19 @@ its callback starts. A callback that has begun is allowed to finish; the
 dispatcher keeps its caller blocked so the borrowed operation cannot outlive
 its stack frame. If cancellation or a deadline expires after it starts, the
 result is `Cancelled` or `TimedOut` with `OutcomeUnknown`. `deadline: None`
-continues to mean cancellation-only. Shutdown rejects new work, wakes queued
-callers, waits for started work, then destroys the message-only window on its
-owning UI thread. A shutdown call made reentrantly from inside a callback
-returns `HostUnavailable`; call it again after that callback unwinds before
-unloading the plugin.
+continues to mean cancellation-only. Owner-thread shutdown rejects new work,
+wakes queued callers, and destroys the message-only window synchronously;
+off-thread shutdown is rejected before teardown. A reentrant shutdown returns
+`HostUnavailable`; retry on the owner thread only after the callback and WndProc
+unwind.
 
 The Windows message-loop tests exercise inline dispatch, worker marshalling,
 queued cancellation/deadline, queued shutdown, the 32-request limit, timeout
-after a started callback, and rejection after shutdown. These tests use real
-Win32 windows and `GetMessageW`/`DispatchMessageW`, not a fake dispatcher.
+after a started callback, off-thread shutdown rejection without teardown,
+owner-thread queued cancellation, and reentrant shutdown followed by retry only
+after WndProc unwind. They assert that owner-thread shutdown returns with no
+dispatcher WndProc frame active. These tests use real Win32 windows and
+`GetMessageW`/`DispatchMessageW`, not a fake dispatcher.
 
 ## Live health metadata
 

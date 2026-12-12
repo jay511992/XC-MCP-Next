@@ -37,8 +37,9 @@ listener, including one configured with port 0.
   `X-XC-Project` value that does not match the current absolute Windows project
   path. Token headers are ignored: `.token`, `tokenFile`, `XC_MCP_TOKEN`,
   `X-XC-Token`, and `Authorization` remain compatibility metadata, not auth.
-- Limits headers to 64 KiB and `Content-Length` bodies to 4 MiB. Unframed POST
-  bodies are read until the client closes its write side. Socket reads and
+- Limits headers to 64 KiB and `Content-Length` bodies to 4 MiB. For an
+  unframed POST, only bytes already buffered when header parsing completes are
+  consumed; one response is sent and the connection closes. Socket reads and
   writes time out after 15 seconds; handlers receive a cancellation context
   without a transport-wide deadline.
 - The metadata provider receives a `ToolContext`: startup uses a lifecycle

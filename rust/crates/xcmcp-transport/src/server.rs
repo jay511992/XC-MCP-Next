@@ -8,7 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use xcmcp_core::{Cancellation, ToolContext};
@@ -46,14 +46,15 @@ struct Starting {
 enum Lifecycle {
     Starting(Starting),
     Running(Running),
+    Stopping,
 }
 
 pub(crate) struct TransportInner {
     config: TransportConfig,
     handler: RequestHandler,
     dispatch: Arc<Mutex<()>>,
-    starting: Mutex<()>,
     running: Mutex<Option<Lifecycle>>,
+    lifecycle_changed: Condvar,
 }
 
 struct Runtime {
@@ -156,6 +157,7 @@ impl Headers {
     }
 }
 
+#[derive(Debug)]
 struct Response {
     status: u16,
     body: String,
@@ -214,37 +216,44 @@ impl TransportInner {
             config,
             handler,
             dispatch,
-            starting: Mutex::new(()),
             running: Mutex::new(None),
+            lifecycle_changed: Condvar::new(),
         }
     }
 
     pub(crate) fn start(&self) -> Result<ServerInfo, TransportError> {
-        let _starting = lock(&self.starting);
-        match lock(&self.running).as_ref() {
-            Some(Lifecycle::Running(running))
-                if !running.runtime.stopped.load(Ordering::Acquire) =>
-            {
-                return Ok(running.info.clone());
-            }
-            Some(Lifecycle::Running(_)) => {
-                return Err(TransportError::new(
-                    "the stopped MCP server still has workers; call stop to join them before restarting",
-                ));
-            }
-            Some(Lifecycle::Starting(_)) => {
-                return Err(TransportError::new(
-                    "MCP server startup is already in progress",
-                ));
-            }
-            None => {}
-        }
-
         let cancellation = Arc::new(Cancellation::default());
-        *lock(&self.running) = Some(Lifecycle::Starting(Starting {
-            cancellation: Arc::clone(&cancellation),
-            metadata_thread: None,
-        }));
+        {
+            let mut state = lock(&self.running);
+            match state.as_ref() {
+                Some(Lifecycle::Running(running))
+                    if !running.runtime.stopped.load(Ordering::Acquire) =>
+                {
+                    return Ok(running.info.clone());
+                }
+                Some(Lifecycle::Running(_)) => {
+                    return Err(TransportError::new(
+                        "the stopped MCP server still has workers; call stop to join them before restarting",
+                    ));
+                }
+                Some(Lifecycle::Starting(_)) => {
+                    return Err(TransportError::new(
+                        "MCP server startup is already in progress",
+                    ));
+                }
+                Some(Lifecycle::Stopping) => {
+                    return Err(TransportError::new(
+                        "MCP server is stopping; wait for stop to finish before restarting",
+                    ));
+                }
+                None => {
+                    *state = Some(Lifecycle::Starting(Starting {
+                        cancellation: Arc::clone(&cancellation),
+                        metadata_thread: None,
+                    }));
+                }
+            }
+        }
 
         let process_guard = PROCESS_LISTENER.get_or_init(|| Mutex::new(Weak::new()));
         let mut active_listener = lock(process_guard);
@@ -311,13 +320,17 @@ impl TransportInner {
             Err(_) => Err("host metadata worker stopped unexpectedly".to_string()),
         };
         let mut state = lock(&self.running);
-        let Some(Lifecycle::Starting(mut startup)) = state.take() else {
-            return Err(TransportError::new("MCP startup was cancelled by stop"));
+        let mut startup = match state.take() {
+            Some(Lifecycle::Starting(startup))
+                if Arc::ptr_eq(&startup.cancellation, &cancellation) =>
+            {
+                startup
+            }
+            other => {
+                *state = other;
+                return Err(TransportError::new("MCP startup was cancelled by stop"));
+            }
         };
-        if !Arc::ptr_eq(&startup.cancellation, &cancellation) {
-            *state = Some(Lifecycle::Starting(startup));
-            return Err(TransportError::new("MCP startup generation changed"));
-        }
         if let Some(metadata_thread) = startup.metadata_thread.take() {
             let _ = metadata_thread.join();
         }
@@ -403,13 +416,30 @@ impl TransportInner {
             match lifecycle {
                 Lifecycle::Starting(startup) => startup.cancellation.cancel(),
                 Lifecycle::Running(running) => running.runtime.stop_accepting(),
+                Lifecycle::Stopping => {}
             }
         }
     }
 
     pub(crate) fn stop(&self) {
-        let Some(lifecycle) = lock(&self.running).take() else {
-            return;
+        let lifecycle = {
+            let mut state = lock(&self.running);
+            loop {
+                match state.take() {
+                    Some(Lifecycle::Stopping) => {
+                        *state = Some(Lifecycle::Stopping);
+                        state = self
+                            .lifecycle_changed
+                            .wait(state)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    Some(lifecycle) => {
+                        *state = Some(Lifecycle::Stopping);
+                        break lifecycle;
+                    }
+                    None => return,
+                }
+            }
         };
         match lifecycle {
             Lifecycle::Starting(startup) => {
@@ -432,7 +462,13 @@ impl TransportInner {
                     running.info.instance_id
                 ));
             }
+            Lifecycle::Stopping => {}
         }
+        let mut state = lock(&self.running);
+        if matches!(state.as_ref(), Some(Lifecycle::Stopping)) {
+            *state = None;
+        }
+        self.lifecycle_changed.notify_all();
     }
 
     pub(crate) fn is_running(&self) -> bool {
@@ -441,6 +477,7 @@ impl TransportInner {
             .is_some_and(|lifecycle| match lifecycle {
                 Lifecycle::Starting(_) => false,
                 Lifecycle::Running(running) => !running.runtime.stopped.load(Ordering::Acquire),
+                Lifecycle::Stopping => false,
             })
     }
 
@@ -450,6 +487,7 @@ impl TransportInner {
             .and_then(|lifecycle| match lifecycle {
                 Lifecycle::Starting(_) => None,
                 Lifecycle::Running(running) => Some(running.info.clone()),
+                Lifecycle::Stopping => None,
             })
     }
 }
@@ -768,7 +806,7 @@ fn connection_loop(stream: &mut TcpStream, runtime: &Arc<Runtime>, connection_id
         }
         let force_close = request_number + 1 == MAX_REQUESTS_PER_CONNECTION
             || lock(&runtime.connections).len() > KEEP_ALIVE_CONNECTION_LIMIT;
-        let keep_alive = request.keep_alive && !request.body_until_eof && !force_close;
+        let keep_alive = should_keep_alive(&request, force_close);
         let path = request.target.split('?').next().unwrap_or(&request.target);
         let logged_method = match request.method.as_str() {
             "GET" | "POST" | "OPTIONS" => request.method.as_str(),
@@ -810,8 +848,6 @@ fn read_request(
     let deadline = Instant::now() + READ_TIMEOUT;
     let mut header_end = None;
     let mut head = None;
-    let mut body_until_eof = false;
-    let mut unframed_eof = false;
 
     loop {
         if runtime.stopped.load(Ordering::Acquire) {
@@ -829,7 +865,6 @@ fn read_request(
                 {
                     return Err(Response::new(413, "payload too large (max 4MB)"));
                 }
-                body_until_eof = parsed.content_length.is_none() && parsed.method == "POST";
                 head = Some(parsed);
                 header_end = Some(end + 4);
             } else if buffer.len() > HEADER_LIMIT {
@@ -846,23 +881,14 @@ fn read_request(
                     return Ok(Some(build_request(buffer, end, length, parsed, false)));
                 }
                 head = Some(parsed);
-            } else if unframed_eof {
-                let length = buffer.len().saturating_sub(end);
-                return Ok(Some(build_request(buffer, end, length, parsed, true)));
-            } else if !body_until_eof {
-                return Ok(Some(build_request(buffer, end, 0, parsed, false)));
             } else {
-                head = Some(parsed);
+                return Ok(Some(build_unframed_request(buffer, end, parsed)));
             }
         }
 
         let mut chunk = [0u8; 8192];
         match stream.read(&mut chunk) {
             Ok(0) => {
-                if body_until_eof && header_end.is_some() {
-                    unframed_eof = true;
-                    continue;
-                }
                 if buffer.is_empty() && header_end.is_none() {
                     return Ok(None);
                 }
@@ -1009,6 +1035,20 @@ fn build_request(
     }
 }
 
+fn build_unframed_request(buffer: &mut Vec<u8>, body_start: usize, head: RequestHead) -> Request {
+    let body_until_eof = head.method == "POST";
+    let body_length = if body_until_eof {
+        buffer.len().saturating_sub(body_start)
+    } else {
+        0
+    };
+    build_request(buffer, body_start, body_length, head, body_until_eof)
+}
+
+fn should_keep_alive(request: &Request, force_close: bool) -> bool {
+    request.keep_alive && !request.body_until_eof && !force_close
+}
+
 fn handle_request(
     stream: &mut TcpStream,
     request: &Request,
@@ -1050,13 +1090,7 @@ fn handle_request(
         cancellation: &cancellation,
         deadline: None,
     };
-    let Some(_dispatch) = wait_for_dispatch(
-        &runtime.dispatch,
-        stream,
-        runtime,
-        &context,
-        request.body_until_eof,
-    ) else {
+    let Some(_dispatch) = wait_for_dispatch(&runtime.dispatch, stream, runtime, &context) else {
         cancellation.cancel();
         if runtime.stopped.load(Ordering::Acquire) || runtime.cancelled.load(Ordering::Acquire) {
             return Response::new(503, "this IDE MCP instance has stopped");
@@ -1068,7 +1102,7 @@ fn handle_request(
         return Response::new(503, "this IDE MCP instance has stopped");
     }
 
-    let host = match host_metadata(stream, runtime, &context, request.body_until_eof) {
+    let host = match host_metadata(stream, runtime, &context) {
         WorkOutcome::Completed(Ok(host)) => host,
         WorkOutcome::Completed(Err(error)) => {
             crate::logging::log(format_args!(
@@ -1099,8 +1133,7 @@ fn handle_request(
     if request.method == "GET" && path == "/health" {
         let info = lock(&runtime.identity).info(&host);
         if let Some(expected) = project_header {
-            match project_still_matches(stream, runtime, expected, &context, request.body_until_eof)
-            {
+            match project_still_matches(stream, runtime, expected, &context) {
                 WorkOutcome::Completed(true) => {}
                 WorkOutcome::Completed(false) => {
                     return Response::new(
@@ -1132,13 +1165,7 @@ fn handle_request(
         return Response::new(400, "request body must be valid UTF-8");
     };
 
-    let outcome = invoke_handler(
-        stream,
-        runtime,
-        &context,
-        body.to_string(),
-        request.body_until_eof,
-    );
+    let outcome = invoke_handler(stream, runtime, &context, body.to_string());
     let output = match outcome {
         WorkOutcome::Completed(output) => output,
         WorkOutcome::Disconnected => return Response::new(499, "client disconnected"),
@@ -1147,7 +1174,7 @@ fn handle_request(
     };
 
     if let Some(expected) = project_header {
-        match project_still_matches(stream, runtime, expected, &context, request.body_until_eof) {
+        match project_still_matches(stream, runtime, expected, &context) {
             WorkOutcome::Completed(true) => {}
             WorkOutcome::Completed(false) => {
                 return Response::new(
@@ -1174,13 +1201,12 @@ fn wait_for_dispatch<'a>(
     stream: &TcpStream,
     runtime: &Runtime,
     context: &ToolContext<'_>,
-    allow_write_half_close: bool,
 ) -> Option<MutexGuard<'a, ()>> {
     loop {
         if runtime.stopped.load(Ordering::Acquire)
             || runtime.cancelled.load(Ordering::Acquire)
             || context.cancellation.is_cancelled()
-            || (!allow_write_half_close && peer_closed(stream))
+            || peer_reset(stream)
         {
             return None;
         }
@@ -1205,16 +1231,11 @@ fn host_metadata(
     stream: &TcpStream,
     runtime: &Runtime,
     context: &ToolContext<'_>,
-    allow_write_half_close: bool,
 ) -> WorkOutcome<Result<HostMetadata, String>> {
     let provider = Arc::clone(&runtime.host_metadata);
-    invoke_cancelable(
-        stream,
-        runtime,
-        context,
-        allow_write_half_close,
-        move |context| host_metadata_from_provider(&provider, context),
-    )
+    invoke_cancelable(stream, runtime, context, move |context| {
+        host_metadata_from_provider(&provider, context)
+    })
 }
 
 fn project_still_matches(
@@ -1222,9 +1243,8 @@ fn project_still_matches(
     runtime: &Runtime,
     expected: &str,
     context: &ToolContext<'_>,
-    allow_write_half_close: bool,
 ) -> WorkOutcome<bool> {
-    match host_metadata(stream, runtime, context, allow_write_half_close) {
+    match host_metadata(stream, runtime, context) {
         WorkOutcome::Completed(Ok(current)) => {
             WorkOutcome::Completed(matches_project(expected, &current.project_file))
         }
@@ -1255,7 +1275,6 @@ fn invoke_cancelable<T, F>(
     stream: &TcpStream,
     runtime: &Runtime,
     context: &ToolContext<'_>,
-    allow_write_half_close: bool,
     operation: F,
 ) -> WorkOutcome<T>
 where
@@ -1280,7 +1299,7 @@ where
                         termination
                     } else if context.cancellation.is_cancelled() {
                         Some(TerminationReason::Stopped)
-                    } else if !allow_write_half_close && peer_closed(stream) {
+                    } else if peer_reset(stream) {
                         context.cancellation.cancel();
                         Some(TerminationReason::Disconnected)
                     } else {
@@ -1309,10 +1328,7 @@ where
                         termination = Some(TerminationReason::Stopped);
                     } else if termination.is_none() && context.cancellation.is_cancelled() {
                         termination = Some(TerminationReason::Stopped);
-                    } else if !allow_write_half_close
-                        && termination.is_none()
-                        && peer_closed(stream)
-                    {
+                    } else if termination.is_none() && peer_reset(stream) {
                         context.cancellation.cancel();
                         termination = Some(TerminationReason::Disconnected);
                     }
@@ -1327,22 +1343,20 @@ fn invoke_handler(
     runtime: &Runtime,
     context: &ToolContext<'_>,
     body: String,
-    allow_write_half_close: bool,
 ) -> WorkOutcome<String> {
     let handler = Arc::clone(&runtime.handler);
-    invoke_cancelable(
-        stream,
-        runtime,
-        context,
-        allow_write_half_close,
-        move |context| handler(&body, context),
-    )
+    invoke_cancelable(stream, runtime, context, move |context| {
+        handler(&body, context)
+    })
 }
 
-fn peer_closed(stream: &TcpStream) -> bool {
+fn peer_reset(stream: &TcpStream) -> bool {
     let mut byte = [0u8; 1];
     match stream.peek(&mut byte) {
-        Ok(0) => true,
+        // A FIN closes only the peer's sending half. It is valid for an HTTP
+        // client to half-close after a complete request while still waiting
+        // for the response, so EOF from peek is not a cancellation signal.
+        Ok(0) => false,
         Ok(_) => false,
         Err(error)
             if matches!(
@@ -1516,6 +1530,128 @@ mod tests {
             host_header(port),
             body.len()
         )
+    }
+
+    #[cfg(windows)]
+    fn close_abortively(stream: TcpStream) {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{setsockopt, LINGER, SOL_SOCKET, SO_LINGER};
+
+        let linger = LINGER {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        let result = unsafe {
+            setsockopt(
+                stream.as_raw_socket() as usize,
+                SOL_SOCKET,
+                SO_LINGER,
+                (&linger as *const LINGER).cast(),
+                std::mem::size_of::<LINGER>() as i32,
+            )
+        };
+        assert_eq!(result, 0);
+        drop(stream);
+    }
+
+    #[test]
+    fn unframed_request_uses_buffered_post_bytes_and_forces_close() {
+        let wire = b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:18766\r\nConnection: keep-alive\r\n\r\n{\"jsonrpc\":\"2.0\"}";
+        let header_end = find_header_end(wire).unwrap();
+        let head = parse_header(&wire[..header_end]).expect("valid HTTP header");
+        let mut buffer = wire.to_vec();
+
+        let parsed = build_unframed_request(&mut buffer, header_end + 4, head);
+
+        assert_eq!(parsed.body, b"{\"jsonrpc\":\"2.0\"}");
+        assert!(parsed.body_until_eof);
+        assert!(parsed.keep_alive);
+        assert!(!should_keep_alive(&parsed, false));
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn unframed_get_does_not_consume_buffered_bytes() {
+        let wire = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1:18766\r\n\r\nignored";
+        let header_end = find_header_end(wire).unwrap();
+        let head = parse_header(&wire[..header_end]).expect("valid HTTP header");
+        let mut buffer = wire.to_vec();
+
+        let parsed = build_unframed_request(&mut buffer, header_end + 4, head);
+
+        assert!(parsed.body.is_empty());
+        assert!(!parsed.body_until_eof);
+        assert!(parsed.keep_alive);
+        assert!(should_keep_alive(&parsed, false));
+        assert_eq!(buffer, b"ignored");
+    }
+
+    #[test]
+    fn unframed_post_closes_after_its_response() {
+        let _environment = environment_lock();
+        let (transport, directory) = test_transport(
+            18766,
+            Arc::new(Mutex::new("C:\\Projects\\Demo.xcproj".to_string())),
+            request_handler(|body, _context| format!(r#"{{"length":{}}}"#, body.len())),
+        );
+        let info = transport.start().unwrap();
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, info.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nConnection: keep-alive\r\n\r\n",
+            host_header(info.port)
+        )
+        .unwrap();
+
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert_eq!(
+            response.split_once("\r\n\r\n").unwrap().1,
+            r#"{"length":0}"#
+        );
+        transport.stop();
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn get_and_content_length_post_survive_client_write_half_close() {
+        let _environment = environment_lock();
+        let (transport, directory) = test_transport(
+            18766,
+            Arc::new(Mutex::new("C:\\Projects\\Demo.xcproj".to_string())),
+            request_handler(|body, _context| format!(r#"{{"forwarded":{body}}}"#)),
+        );
+        let info = transport.start().unwrap();
+
+        for wire in [
+            request(info.port, "GET", "/health", "", ""),
+            request(
+                info.port,
+                "POST",
+                "/mcp",
+                "Content-Type: application/json\r\n",
+                "{}",
+            ),
+        ] {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, info.port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream.write_all(wire.as_bytes()).unwrap();
+            stream.shutdown(Shutdown::Write).unwrap();
+
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        }
+
+        transport.stop();
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
@@ -1759,55 +1895,6 @@ mod tests {
     }
 
     #[test]
-    fn unframed_post_over_eight_mib_reaches_handler_after_write_close() {
-        let _environment = environment_lock();
-        let received_length = Arc::new(AtomicUsize::new(0));
-        let handler_received_length = Arc::clone(&received_length);
-        let handler = request_handler(move |body, _context| {
-            handler_received_length.store(body.len(), Ordering::SeqCst);
-            format!(r#"{{"received":{}}}"#, body.len())
-        });
-        let (transport, directory) = test_transport(
-            18766,
-            Arc::new(Mutex::new("C:\\Projects\\Demo.xcproj".to_string())),
-            handler,
-        );
-        let info = transport.start().unwrap();
-        let body = format!(r#"{{"payload":"{}"}}"#, "x".repeat(8 * 1024 * 1024 + 1));
-        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, info.port)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        write!(
-            stream,
-            "POST /mcp HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
-            host_header(info.port)
-        )
-        .unwrap();
-        stream.write_all(body.as_bytes()).unwrap();
-        stream.shutdown(Shutdown::Write).unwrap();
-
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        let (headers, response_body) = response.split_once("\r\n\r\n").unwrap();
-        let status = headers
-            .lines()
-            .next()
-            .unwrap()
-            .split_whitespace()
-            .nth(1)
-            .unwrap()
-            .parse::<u16>()
-            .unwrap();
-        assert_eq!(status, 200);
-        assert_eq!(received_length.load(Ordering::SeqCst), body.len());
-        let result: Value = serde_json::from_str(response_body).unwrap();
-        assert_eq!(result["received"], body.len());
-        transport.stop();
-        let _ = std::fs::remove_dir_all(directory);
-    }
-
-    #[test]
     fn http_11_keep_alive_serves_multiple_health_requests() {
         let _environment = environment_lock();
         let (transport, directory) = test_transport(
@@ -1998,6 +2085,84 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_stops_wait_until_workers_have_been_joined() {
+        let _environment = environment_lock();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (cancelled_tx, cancelled_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let handler_release = Arc::clone(&release_rx);
+        let handler = request_handler(move |_, context| {
+            entered_tx.send(()).unwrap();
+            while !context.cancellation.is_cancelled() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            cancelled_tx.send(()).unwrap();
+            lock(&handler_release).recv().unwrap();
+            String::new()
+        });
+        let (transport, directory) = test_transport(
+            18766,
+            Arc::new(Mutex::new("C:\\Projects\\Demo.xcproj".to_string())),
+            handler,
+        );
+        let transport = Arc::new(transport);
+        let info = transport.start().unwrap();
+        let port = info.port;
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let _ = stream.write_all(
+                request(
+                    port,
+                    "POST",
+                    "/mcp",
+                    "Content-Type: application/json\r\n",
+                    "{}",
+                )
+                .as_bytes(),
+            );
+            let mut response = Vec::new();
+            let _ = stream.read_to_end(&mut response);
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let first_transport = Arc::clone(&transport);
+        let (first_done_tx, first_done_rx) = mpsc::channel();
+        let first_stop = thread::spawn(move || {
+            first_transport.stop();
+            first_done_tx.send(()).unwrap();
+        });
+        cancelled_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let second_transport = Arc::clone(&transport);
+        let (second_entered_tx, second_entered_rx) = mpsc::channel();
+        let (second_done_tx, second_done_rx) = mpsc::channel();
+        let second_stop = thread::spawn(move || {
+            second_entered_tx.send(()).unwrap();
+            second_transport.stop();
+            second_done_tx.send(()).unwrap();
+        });
+        second_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(second_done_rx
+            .recv_timeout(Duration::from_millis(100))
+            .is_err());
+
+        release_tx.send(()).unwrap();
+        first_done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        second_done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        first_stop.join().unwrap();
+        second_stop.join().unwrap();
+        client.join().unwrap();
+        assert!(!transport.is_running());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
     fn stop_cancels_blocked_host_metadata_and_joins_its_worker() {
         let _environment = environment_lock();
         let provider_calls = Arc::new(AtomicUsize::new(0));
@@ -2044,6 +2209,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
+    #[cfg(windows)]
     #[test]
     fn client_disconnect_cancels_blocked_host_metadata() {
         let _environment = environment_lock();
@@ -2079,7 +2245,7 @@ mod tests {
                 .write_all(request(port, "GET", "/health", "", "").as_bytes())
                 .unwrap();
             close_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-            stream.shutdown(Shutdown::Both).unwrap();
+            close_abortively(stream);
         });
 
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();

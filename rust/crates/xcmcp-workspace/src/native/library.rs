@@ -175,7 +175,7 @@ fn module_mutation(tool: &str, call: &Call<'_>, catalog: &[Value]) -> Result<Val
             .retain(|node| node.tag != "item" || !node.attr("path").eq_ignore_ascii_case(name));
         let removed = old_len != block.children.len();
         if removed && !call.dry_run {
-            project.save(false, call.ide)?;
+            project.save(false)?;
         }
         return Ok(json!({"removed": removed}));
     }
@@ -214,7 +214,7 @@ fn module_mutation(tool: &str, call: &Call<'_>, catalog: &[Value]) -> Result<Val
         changes.push(Value::String(filename.to_owned()));
     }
     if !changes.is_empty() && !call.dry_run {
-        project.save(false, call.ide)?;
+        project.save(false)?;
     }
     Ok(json!({
         "added": changes,
@@ -716,7 +716,6 @@ fn example_template_tool(tool: &str, call: &Call<'_>) -> Result<Value, ToolError
             "Copy destination exists or is inside installed catalog",
         ));
     }
-    super::assert_not_install_write(&destination, call.ide)?;
     entry["destination"] = Value::String(path_text(&destination));
     let new_project = if example {
         Some(destination.join(format!("{name}.xcproj")))
@@ -736,7 +735,7 @@ fn example_template_tool(tool: &str, call: &Call<'_>) -> Result<Value, ToolError
                 );
                 let mut project = Project::load(&original, call.context)?;
                 project.root.attrs.insert("name".into(), name.to_owned());
-                project.save(false, call.ide)?;
+                project.save(false)?;
                 let renamed = staging.join(format!("{name}.xcproj"));
                 if !super::same_path(&original, &renamed) {
                     fs::rename(&original, &renamed)

@@ -1,6 +1,5 @@
 use quick_xml::events::Event;
 use quick_xml::Reader;
-use quick_xml::XmlVersion;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use xcmcp_core::{ErrorKind, RetrySafety, ToolError};
@@ -121,38 +120,14 @@ pub(super) fn parse_xml(bytes: &[u8], fragment: bool) -> Result<XmlNode, ToolErr
             }
             Event::Text(text) => {
                 if let Some(node) = stack.last_mut() {
-                    node.text.push_str(
-                        &text
-                            .xml_content(XmlVersion::Implicit1_0)
-                            .map_err(|_| invalid("Invalid XML text"))?,
-                    );
+                    node.text
+                        .push_str(&text.unescape().map_err(|_| invalid("Invalid XML text"))?);
                 }
             }
             Event::CData(text) => {
                 if let Some(node) = stack.last_mut() {
-                    node.text.push_str(
-                        &text
-                            .xml_content(XmlVersion::Implicit1_0)
-                            .map_err(|_| invalid("Invalid XML CDATA"))?,
-                    );
-                }
-            }
-            Event::GeneralRef(reference) => {
-                if let Some(node) = stack.last_mut() {
-                    let value = match reference
-                        .resolve_char_ref()
-                        .map_err(|_| invalid("Invalid XML character reference"))?
-                    {
-                        Some(character) => character.to_string(),
-                        None => quick_xml::escape::resolve_predefined_entity(
-                            &reference
-                                .decode()
-                                .map_err(|_| invalid("Invalid XML entity reference"))?,
-                        )
-                        .ok_or_else(|| invalid("Unknown XML entity reference"))?
-                        .to_owned(),
-                    };
-                    node.text.push_str(&value);
+                    node.text
+                        .push_str(&text.decode().map_err(|_| invalid("Invalid XML CDATA"))?);
                 }
             }
             Event::DocType(_) => return Err(invalid("XML DTD is prohibited")),
@@ -185,8 +160,12 @@ fn read_element(
             .decode(attribute.key.as_ref())
             .map_err(|_| invalid("Invalid XML attribute name"))?
             .into_owned();
-        let value = attribute
-            .decoded_and_normalized_value(XmlVersion::Implicit1_0, reader.decoder())
+        let raw_value = reader
+            .decoder()
+            .decode(attribute.value.as_ref())
+            .map_err(|_| invalid("Invalid XML attribute value"))?;
+        let normalized_value = raw_value.replace(['\t', '\r', '\n'], " ");
+        let value = quick_xml::escape::unescape(&normalized_value)
             .map_err(|_| invalid("Invalid XML attribute value"))?
             .into_owned();
         node.attrs.insert(name, value);

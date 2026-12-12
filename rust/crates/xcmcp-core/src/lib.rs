@@ -7,6 +7,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+/// Canonical raw JSON for the live IDE tool catalog shared by its owner and
+/// workspace tools. Kept as text so core has no serializer dependency.
+pub const LIVE_TOOL_CATALOG_JSON: &str = include_str!("live_catalog.json");
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RetrySafety {
     SafeToRetry,

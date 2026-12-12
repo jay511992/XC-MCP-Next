@@ -152,14 +152,19 @@ impl WorkspaceTools {
                 .to_owned();
             validate_session_name(&session_name)?;
 
-            if is_session_tool(name) {
-                return self.session_call(name, values, &session_name, context);
-            }
             session_name
         };
+        let lock = self.sessions.call_lock(&session_name)?;
+        let _session = lock
+            .lock()
+            .map_err(|_| operation("Workspace session operation is unavailable"))?;
         let values = arguments
             .as_object()
             .ok_or_else(|| invalid("Tool arguments must be a JSON object"))?;
+
+        if is_session_tool(name) {
+            return self.session_call(name, values, &session_name, context);
+        }
 
         let stored = self.sessions.snapshot(&session_name)?;
         let project = self.resolve_project(name, values, &session_name, &stored, context)?;
@@ -226,7 +231,7 @@ impl WorkspaceTools {
         if let Some(selected) = stored.project_file.as_deref() {
             return Ok(Some(selected.to_owned()));
         }
-        if session_name == "default" && requires_project(name) {
+        if session_name == "default" {
             return self.host.current_project(context);
         }
 

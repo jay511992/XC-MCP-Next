@@ -22,9 +22,24 @@ pub fn validate_session_name(name: &str) -> Result<(), ToolError> {
 #[derive(Default)]
 pub struct MemorySessionStore {
     sessions: Mutex<HashMap<String, WorkspaceSession>>,
+    call_locks: Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>,
 }
 
 impl MemorySessionStore {
+    pub(crate) fn call_lock(&self, name: &str) -> Result<std::sync::Arc<Mutex<()>>, ToolError> {
+        let mut locks = self.call_locks.lock().map_err(|_| {
+            ToolError::new(
+                ErrorKind::OperationFailed,
+                "Session store unavailable",
+                RetrySafety::NotRetryable,
+            )
+        })?;
+        Ok(locks
+            .entry(name.to_owned())
+            .or_insert_with(|| std::sync::Arc::new(Mutex::new(())))
+            .clone())
+    }
+
     pub fn history(&self, name: &str) -> Result<WorkspaceSession, ToolError> {
         self.snapshot(name)
     }

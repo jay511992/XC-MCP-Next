@@ -21,8 +21,6 @@ const IO_POLL: Duration = Duration::from_millis(200);
 const MAX_CONNECTIONS: usize = 128;
 const KEEP_ALIVE_CONNECTION_LIMIT: usize = 64;
 const MAX_REQUESTS_PER_CONNECTION: usize = 1000;
-const MAX_TRANSCRIPT_LINES: usize = 4096;
-
 static PROCESS_DISPATCH: OnceLock<Arc<Mutex<()>>> = OnceLock::new();
 static PROCESS_LISTENER: OnceLock<Mutex<Weak<Runtime>>> = OnceLock::new();
 
@@ -44,39 +42,16 @@ pub struct McpLogStats {
 
 #[derive(Default)]
 struct TranscriptState {
-    lines: std::collections::VecDeque<String>,
     stats: McpLogStats,
-    next_id: u64,
 }
 
 #[derive(Default)]
 struct Transcript(Mutex<TranscriptState>);
 
 impl Transcript {
-    fn record(
-        &self,
-        method: &str,
-        path: &str,
-        request_bytes: usize,
-        status: u16,
-        response_bytes: usize,
-    ) {
+    fn record_response(&self) {
         let mut state = lock(&self.0);
-        state.next_id = state.next_id.saturating_add(1);
-        let id = state.next_id;
-        let rows = [
-            format!("#{id} <- {method} {path} body={request_bytes}B"),
-            format!("#{id} -> HTTP {status} body={response_bytes}B"),
-        ];
-        for row in rows {
-            if state.lines.len() == MAX_TRANSCRIPT_LINES {
-                state.lines.pop_front();
-                state.stats.dropped = state.stats.dropped.saturating_add(1);
-            }
-            state.lines.push_back(row);
-        }
         state.stats.exchanges = state.stats.exchanges.saturating_add(1);
-        state.stats.pending = state.lines.len();
     }
 
     fn stats(&self) -> McpLogStats {
@@ -109,6 +84,8 @@ pub(crate) struct TransportInner {
     retired: Mutex<Vec<Running>>,
     lifecycle_changed: Condvar,
     transcript: Arc<Transcript>,
+    #[cfg(test)]
+    accept_exit_gate: Mutex<Option<Arc<AcceptExitGate>>>,
 }
 
 struct Runtime {
@@ -123,6 +100,65 @@ struct Runtime {
     workers: Mutex<Vec<JoinHandle<()>>>,
     next_connection: AtomicU64,
     transcript: Arc<Transcript>,
+    #[cfg(test)]
+    accept_exit_gate: Option<Arc<AcceptExitGate>>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct AcceptExitGate {
+    state: Mutex<AcceptExitState>,
+    changed: Condvar,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct AcceptExitState {
+    accept_waiting: bool,
+    join_started: bool,
+    release: bool,
+}
+
+#[cfg(test)]
+impl AcceptExitGate {
+    fn pause_accept_exit(&self) {
+        let mut state = lock(&self.state);
+        state.accept_waiting = true;
+        self.changed.notify_all();
+        while !state.release {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn mark_join_started(&self) {
+        let mut state = lock(&self.state);
+        state.join_started = true;
+        self.changed.notify_all();
+    }
+
+    fn wait_for(&self, predicate: impl Fn(&AcceptExitState) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut state = lock(&self.state);
+        while !predicate(&state) {
+            let now = Instant::now();
+            assert!(now < deadline, "controlled accept-exit ordering timed out");
+            let (next, timeout) = self
+                .changed
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = next;
+            assert!(!timeout.timed_out() || predicate(&state));
+        }
+    }
+
+    fn release(&self) {
+        let mut state = lock(&self.state);
+        state.release = true;
+        self.changed.notify_all();
+    }
 }
 
 struct ConnectionControl {
@@ -275,11 +311,15 @@ impl TransportInner {
             retired: Mutex::new(Vec::new()),
             lifecycle_changed: Condvar::new(),
             transcript: Arc::new(Transcript::default()),
+            #[cfg(test)]
+            accept_exit_gate: Mutex::new(None),
         }
     }
 
     pub(crate) fn start(&self) -> Result<ServerInfo, TransportError> {
+        self.reap_retired();
         let cancellation = Arc::new(Cancellation::default());
+        let mut stopped_generation = None;
         {
             let mut state = lock(&self.running);
             match state.as_ref() {
@@ -302,11 +342,12 @@ impl TransportInner {
                     let Some(Lifecycle::Running(running)) = state.take() else {
                         unreachable!("the stopped running lifecycle remains installed")
                     };
+                    running.runtime.stop_accepting();
                     *state = Some(Lifecycle::Starting(Starting {
                         cancellation: Arc::clone(&cancellation),
                         metadata_thread: None,
                     }));
-                    lock(&self.retired).push(running);
+                    stopped_generation = Some(running);
                 }
                 None => {
                     *state = Some(Lifecycle::Starting(Starting {
@@ -315,6 +356,18 @@ impl TransportInner {
                     }));
                 }
             }
+        }
+
+        if let Some(mut running) = stopped_generation {
+            #[cfg(test)]
+            if let Some(gate) = lock(&self.accept_exit_gate).clone() {
+                gate.mark_join_started();
+            }
+            if let Some(thread) = running.accept_thread.take() {
+                let _ = thread.join();
+            }
+            lock(&self.retired).push(running);
+            self.reap_retired();
         }
 
         let process_guard = PROCESS_LISTENER.get_or_init(|| Mutex::new(Weak::new()));
@@ -428,6 +481,8 @@ impl TransportInner {
             workers: Mutex::new(Vec::new()),
             next_connection: AtomicU64::new(1),
             transcript: Arc::clone(&self.transcript),
+            #[cfg(test)]
+            accept_exit_gate: lock(&self.accept_exit_gate).clone(),
         });
         let accept_runtime = Arc::clone(&runtime);
         let accept_thread = match thread::Builder::new()
@@ -473,6 +528,33 @@ impl TransportInner {
             startup.cancellation.cancel();
             if let Some(metadata_thread) = startup.metadata_thread.take() {
                 let _ = metadata_thread.join();
+            }
+        }
+    }
+
+    fn reap_retired(&self) {
+        let mut retired = lock(&self.retired);
+        let mut index = 0;
+        while index < retired.len() {
+            let running = &mut retired[index];
+            if running
+                .accept_thread
+                .as_ref()
+                .is_some_and(|thread| thread.is_finished())
+            {
+                if let Some(thread) = running.accept_thread.take() {
+                    let _ = thread.join();
+                }
+            }
+            let workers_finished = {
+                let mut workers = lock(&running.runtime.workers);
+                reap_workers(&mut workers);
+                workers.is_empty()
+            };
+            if running.accept_thread.is_none() && workers_finished {
+                retired.swap_remove(index);
+            } else {
+                index += 1;
             }
         }
     }
@@ -543,6 +625,7 @@ impl TransportInner {
     }
 
     pub(crate) fn is_running(&self) -> bool {
+        self.reap_retired();
         lock(&self.running)
             .as_ref()
             .is_some_and(|lifecycle| match lifecycle {
@@ -553,6 +636,7 @@ impl TransportInner {
     }
 
     pub(crate) fn server_info(&self) -> Option<ServerInfo> {
+        self.reap_retired();
         lock(&self.running)
             .as_ref()
             .and_then(|lifecycle| match lifecycle {
@@ -793,6 +877,10 @@ fn accept_loop(listener: TcpListener, runtime: Arc<Runtime>) {
             }
         }
     }
+    #[cfg(test)]
+    if let Some(gate) = runtime.accept_exit_gate.as_ref() {
+        gate.pause_accept_exit();
+    }
 }
 
 fn accept_connection(mut stream: TcpStream, runtime: &Arc<Runtime>) {
@@ -869,6 +957,7 @@ fn connection_loop(stream: &mut TcpStream, runtime: &Arc<Runtime>, connection_id
             Ok(Some(request)) => request,
             Ok(None) => break,
             Err(response) => {
+                runtime.transcript.record_response();
                 send_response(stream, &response, false);
                 break;
             }
@@ -903,13 +992,7 @@ fn connection_loop(stream: &mut TcpStream, runtime: &Arc<Runtime>, connection_id
             request.body.len()
         ));
         let response = handle_request(stream, &request, path, runtime, connection_id);
-        runtime.transcript.record(
-            logged_method,
-            logged_path,
-            request.body.len(),
-            response.status,
-            response.body.len(),
-        );
+        runtime.transcript.record_response();
         crate::logging::log(format_args!(
             "xcmcp-transport: response status={} body={}B",
             response.status,
@@ -1741,27 +1824,27 @@ mod tests {
     }
 
     #[test]
-    fn transcript_counters_cover_accepted_lines_and_bound_pending_work() {
+    fn transcript_counters_count_responses_without_fabricating_pane_work() {
         let transcript = Transcript::default();
-        transcript.record("POST", "/mcp", 12, 200, 34);
+        transcript.record_response();
         assert_eq!(
             transcript.stats(),
             McpLogStats {
                 exchanges: 1,
                 lines: 0,
                 dropped: 0,
-                pending: 2,
+                pending: 0,
             }
         );
 
-        let exchanges = MAX_TRANSCRIPT_LINES / 2 + 3;
-        for _ in 0..exchanges - 1 {
-            transcript.record("POST", "/mcp", 12, 202, 0);
+        let exchanges = 10_000;
+        for _ in 1..exchanges {
+            transcript.record_response();
         }
         let stats = transcript.stats();
         assert_eq!(stats.exchanges, exchanges as u64);
-        assert_eq!(stats.pending, MAX_TRANSCRIPT_LINES);
-        assert_eq!(stats.dropped, 6);
+        assert_eq!(stats.pending, 0);
+        assert_eq!(stats.dropped, 0);
         assert_eq!(stats.lines, 0);
     }
 
@@ -1858,7 +1941,7 @@ mod tests {
                 exchanges: 3,
                 lines: 0,
                 dropped: 0,
-                pending: 6,
+                pending: 0,
             }
         );
         assert_eq!(
@@ -2486,9 +2569,53 @@ mod tests {
         assert!(lock(&restarted).is_some());
         assert!(transport.is_running());
         assert!(transport.server_info().unwrap().port > 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !lock(&transport.inner.retired).is_empty() && Instant::now() < deadline {
+            let _ = transport.is_running();
+            thread::yield_now();
+        }
+        assert!(lock(&transport.inner.retired).is_empty());
         transport.stop();
         assert!(!transport.is_running());
         assert!(transport.server_info().is_none());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn explicit_port_restart_waits_for_the_old_accept_thread_to_release_its_listener() {
+        let _environment = environment_lock();
+        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let (transport, directory) = test_transport(
+            port,
+            Arc::new(Mutex::new("C:\\Projects\\Demo.xcproj".to_string())),
+            request_handler(|_, _| "{}".to_string()),
+        );
+        std::env::set_var("XC_MCP_PORT", port.to_string());
+        let gate = Arc::new(AcceptExitGate::default());
+        *lock(&transport.inner.accept_exit_gate) = Some(Arc::clone(&gate));
+        let transport = Arc::new(transport);
+        assert_eq!(transport.start().unwrap().port, port);
+
+        transport.request_stop();
+        gate.wait_for(|state| state.accept_waiting);
+        assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err());
+
+        let starter = Arc::clone(&transport);
+        let (sender, receiver) = mpsc::channel();
+        let restart = thread::spawn(move || sender.send(starter.start()).unwrap());
+        gate.wait_for(|state| state.join_started);
+        gate.release();
+
+        let restarted = receiver
+            .recv_timeout(Duration::from_secs(3))
+            .expect("restart did not complete after the accept thread exited")
+            .unwrap();
+        restart.join().unwrap();
+        assert_eq!(restarted.port, port);
+        assert!(transport.is_running());
+        transport.stop();
         let _ = std::fs::remove_dir_all(directory);
     }
 

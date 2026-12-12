@@ -27,6 +27,7 @@ pub const SET_GET_PROJECT: i32 = 8;
 pub const SET_IMPORT_FILE: i32 = 12;
 pub const SET_GET_CODE_EDITOR: i32 = 16;
 pub const SET_MODULE_INFO: i32 = 17;
+const MAX_EDITOR_TEXT_UNITS: usize = 32 * 1024 * 1024;
 
 /// The running IDE installation and the loaded plugin module.
 ///
@@ -48,6 +49,23 @@ pub fn host_paths() -> Result<HostPaths, ToolError> {
     #[cfg(not(windows))]
     {
         Err(host_unavailable("Windows IDE host paths are unavailable"))
+    }
+}
+
+/// Keep the module containing this adapter loaded after an exit callback could
+/// not safely finish cleanup. The host may ignore the callback result and call
+/// `FreeLibrary` immediately, so only this failure path takes an extra module
+/// reference. A successful shutdown must not call this function.
+pub fn retain_plugin_module_after_failed_shutdown() -> Result<(), ToolError> {
+    #[cfg(windows)]
+    {
+        abi::retain_plugin_module_after_failed_shutdown()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(host_unavailable(
+            "Windows plugin module retention is unavailable on this platform",
+        ))
     }
 }
 
@@ -507,6 +525,16 @@ pub trait HostContext: Send + Sync {
         max_chars: usize,
         context: &ToolContext<'_>,
     ) -> Result<EditorText, ToolError>;
+    /// Reads a complete editor or pane snapshot for callers that apply their
+    /// own tail/response limits after the host read. The snapshot remains
+    /// bounded to 32 Mi UTF-16 units for existing host adapters.
+    fn editor_text_full(
+        &self,
+        pane_id: i32,
+        context: &ToolContext<'_>,
+    ) -> Result<EditorText, ToolError> {
+        self.editor_text(pane_id, MAX_EDITOR_TEXT_UNITS, context)
+    }
     fn active_editor_snapshot(
         &self,
         max_chars: usize,
@@ -808,9 +836,7 @@ impl HostContext for HostContextHandle {
         }
         #[cfg(windows)]
         {
-            let result = abi::reset_parse_count()?;
-            context.check()?;
-            Ok(result)
+            abi::reset_parse_count(context)
         }
         #[cfg(not(windows))]
         {
@@ -1122,6 +1148,7 @@ mod abi {
             name_or_address: *const u16,
             module: *mut *mut c_void,
         ) -> i32;
+        fn FreeLibrary(module: *mut c_void) -> i32;
         fn GetModuleFileNameW(module: *mut c_void, path: *mut u16, size: u32) -> u32;
         fn VirtualQuery(address: *const c_void, information: *mut c_void, length: usize) -> usize;
         fn WriteProcessMemory(
@@ -1157,6 +1184,40 @@ mod abi {
 
     #[inline(never)]
     fn host_module_anchor() {}
+
+    static FAILED_SHUTDOWN_MODULE_PINNED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    pub(super) fn retain_plugin_module_after_failed_shutdown() -> Result<(), ToolError> {
+        use std::sync::atomic::Ordering;
+
+        if FAILED_SHUTDOWN_MODULE_PINNED.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
+        let anchor = host_module_anchor as *const () as *const u16;
+        let mut module = std::ptr::null_mut();
+        // SAFETY: `anchor` is an address inside this loaded module. Omitting
+        // UNCHANGED_REFCOUNT asks the loader for one owned module reference.
+        let found = unsafe {
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, anchor, &mut module)
+        };
+        if found == 0 || module.is_null() {
+            return Err(host_unavailable(
+                "Windows could not retain the plugin module after failed shutdown",
+            ));
+        }
+        if FAILED_SHUTDOWN_MODULE_PINNED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            // Another failing exit callback won the race and retained the
+            // single deliberate pin; balance this duplicate loader reference.
+            // SAFETY: `module` is the owned reference acquired above.
+            let _ = unsafe { FreeLibrary(module) };
+        }
+        Ok(())
+    }
 
     #[cfg(target_pointer_width = "64")]
     #[repr(C)]
@@ -1428,8 +1489,25 @@ mod abi {
         parse_count_status_at(base)
     }
 
-    fn reset_parse_count_at(base: usize) -> Result<ParseCountReset, ToolError> {
-        let status = parse_count_status_at(base);
+    trait ParseCountMemory {
+        fn status(&mut self) -> ParseCountStatus;
+        fn validate_for_write(&mut self) -> Result<(), String>;
+        fn write_zero(&mut self) -> Result<(), String>;
+        fn readback(&mut self) -> Result<i32, String>;
+    }
+
+    fn reset_parse_count_with(
+        memory: &mut impl ParseCountMemory,
+        context: &ToolContext<'_>,
+    ) -> Result<ParseCountReset, ToolError> {
+        context.check().map_err(|error| {
+            ToolError::new(
+                error.kind,
+                error.message,
+                xcmcp_core::RetrySafety::SafeToRetry,
+            )
+        })?;
+        let status = memory.status();
         let Some(before) = status.count else {
             return Ok(ParseCountReset {
                 wrote: false,
@@ -1439,49 +1517,123 @@ mod abi {
                 block_reason: status.block_reason,
             });
         };
-        let headers = image_headers_at(base).map_err(|message| host_unavailable(&message))?;
-        let address =
-            parse_count_address(&headers).map_err(|message| host_unavailable(&message))?;
-        let reset = 0i32;
-        let mut written = 0usize;
-        // SAFETY: The address is confined to the validated parse-count RVA of
-        // the exact measured image and passed the writable-page checks above.
-        let write_ok = unsafe {
-            WriteProcessMemory(
-                GetCurrentProcess(),
-                address as *mut c_void,
-                (&reset as *const i32).cast(),
-                std::mem::size_of::<i32>(),
-                &mut written,
+        if !status.writable {
+            return Ok(ParseCountReset {
+                wrote: false,
+                before: None,
+                after: None,
+                image_tag: status.image_tag,
+                block_reason: status.block_reason,
+            });
+        }
+
+        if let Err(reason) = memory.validate_for_write() {
+            return Ok(ParseCountReset {
+                wrote: false,
+                before: None,
+                after: None,
+                image_tag: status.image_tag,
+                block_reason: Some(reason),
+            });
+        }
+        context.check().map_err(|error| {
+            ToolError::new(
+                error.kind,
+                error.message,
+                xcmcp_core::RetrySafety::SafeToRetry,
             )
-        };
-        if write_ok == 0 || written != std::mem::size_of::<i32>() {
+        })?;
+
+        if let Err(reason) = memory.write_zero() {
             return Err(ToolError::new(
                 ErrorKind::OperationFailed,
-                "parse-count write result is unknown; read the counter before retrying",
+                format!("parse-count write result is unknown ({reason}); read the counter before retrying"),
                 xcmcp_core::RetrySafety::OutcomeUnknown,
             ));
         }
-        let after_bytes =
-            read_process_memory(address, std::mem::size_of::<i32>()).map_err(|_| {
-                ToolError::new(
-                    ErrorKind::OperationFailed,
-                    "parse-count write completed but readback failed",
-                    xcmcp_core::RetrySafety::OutcomeUnknown,
-                )
-            })?;
+        if let Err(error) = context.check() {
+            return Err(ToolError::new(
+                error.kind,
+                format!(
+                    "parse-count write may have completed before {}; read the counter before retrying",
+                    error.message
+                ),
+                xcmcp_core::RetrySafety::OutcomeUnknown,
+            ));
+        }
+        let after = memory.readback().map_err(|reason| {
+            ToolError::new(
+                ErrorKind::OperationFailed,
+                format!("parse-count write completed but readback failed ({reason})"),
+                xcmcp_core::RetrySafety::OutcomeUnknown,
+            )
+        })?;
         Ok(ParseCountReset {
             wrote: true,
             before: Some(before),
-            after: Some(i32::from_le_bytes(after_bytes.try_into().unwrap())),
+            after: Some(after),
             image_tag: status.image_tag,
             block_reason: None,
         })
     }
 
-    pub(super) fn reset_parse_count() -> Result<ParseCountReset, ToolError> {
+    struct ProcessParseCountMemory {
+        base: usize,
+        address: Option<usize>,
+    }
+
+    impl ParseCountMemory for ProcessParseCountMemory {
+        fn status(&mut self) -> ParseCountStatus {
+            parse_count_status_at(self.base)
+        }
+
+        fn validate_for_write(&mut self) -> Result<(), String> {
+            let headers = image_headers_at(self.base)?;
+            self.address = Some(parse_count_address(&headers)?);
+            Ok(())
+        }
+
+        fn write_zero(&mut self) -> Result<(), String> {
+            let address = self
+                .address
+                .ok_or_else(|| "parse-count address was not revalidated".to_string())?;
+            let reset = 0i32;
+            let mut written = 0usize;
+            // SAFETY: The address is confined to the validated parse-count RVA
+            // of the exact measured image and passed fresh writable-page checks.
+            let write_ok = unsafe {
+                WriteProcessMemory(
+                    GetCurrentProcess(),
+                    address as *mut c_void,
+                    (&reset as *const i32).cast(),
+                    std::mem::size_of::<i32>(),
+                    &mut written,
+                )
+            };
+            if write_ok == 0 || written != std::mem::size_of::<i32>() {
+                return Err("WriteProcessMemory reported failure or a short write".into());
+            }
+            Ok(())
+        }
+
+        fn readback(&mut self) -> Result<i32, String> {
+            let address = self
+                .address
+                .ok_or_else(|| "parse-count address was not revalidated".to_string())?;
+            let bytes = read_process_memory(address, std::mem::size_of::<i32>())?;
+            Ok(i32::from_le_bytes(bytes.try_into().unwrap()))
+        }
+    }
+
+    pub(super) fn reset_parse_count(
+        context: &ToolContext<'_>,
+    ) -> Result<ParseCountReset, ToolError> {
         let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
-        reset_parse_count_at(base)
+        let mut memory = ProcessParseCountMemory {
+            base,
+            address: None,
+        };
+        reset_parse_count_with(&mut memory, context)
     }
 
     pub(super) fn host_paths() -> Result<HostPaths, ToolError> {
@@ -1653,7 +1805,23 @@ mod abi {
             return Err(host_unavailable("XCGUI returned an invalid editor length"));
         }
         let wanted = (length as usize).min(cap);
-        let mut text = vec![0u16; wanted.saturating_add(1)];
+        if wanted > MAX_EDITOR_TEXT_UNITS {
+            return Err(host_unavailable(
+                "XCGUI editor text exceeds the 32 Mi UTF-16-unit read limit",
+            ));
+        }
+        let capacity = wanted
+            .checked_add(1)
+            .ok_or_else(|| host_unavailable("XCGUI editor length overflowed"))?;
+        let mut text = Vec::new();
+        text.try_reserve_exact(capacity).map_err(|_| {
+            ToolError::new(
+                ErrorKind::OperationFailed,
+                "could not allocate a bounded XCGUI editor text snapshot",
+                xcmcp_core::RetrySafety::SafeToRetry,
+            )
+        })?;
+        text.resize(capacity, 0u16);
         let got: i32 = xcgui_call!(
             "XEdit_GetText",
             unsafe extern "system" fn(*mut c_void, *mut u16, i32) -> i32,
@@ -1933,6 +2101,158 @@ mod abi {
         // 2 is the measured debug_addString ABI branch.
         unsafe { boundary::invoke(handles.fun_set, &mut data) };
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod parse_count_tests {
+        use super::*;
+        use std::sync::Arc;
+        use xcmcp_core::Cancellation;
+
+        struct Memory {
+            status: ParseCountStatus,
+            validate_result: Result<(), String>,
+            write_result: Result<(), String>,
+            read_result: Result<i32, String>,
+            current: i32,
+            writes: usize,
+            cancellation_after_write: Option<Arc<Cancellation>>,
+        }
+
+        impl ParseCountMemory for Memory {
+            fn status(&mut self) -> ParseCountStatus {
+                self.status.clone()
+            }
+
+            fn validate_for_write(&mut self) -> Result<(), String> {
+                self.validate_result.clone()
+            }
+
+            fn write_zero(&mut self) -> Result<(), String> {
+                self.writes += 1;
+                // A failed process write may still have partially changed the
+                // destination, so the injected boundary mutates before it can
+                // report a failure.
+                self.current = 0;
+                if let Some(cancellation) = &self.cancellation_after_write {
+                    cancellation.cancel();
+                }
+                self.write_result.clone()
+            }
+
+            fn readback(&mut self) -> Result<i32, String> {
+                self.read_result.clone().map(|_| self.current)
+            }
+        }
+
+        fn eligible_memory() -> Memory {
+            Memory {
+                status: ParseCountStatus {
+                    count: Some(41),
+                    image_tag: VALID_PARSE_IMAGE_TAG.into(),
+                    writable: true,
+                    block_reason: None,
+                },
+                validate_result: Ok(()),
+                write_result: Ok(()),
+                read_result: Ok(0),
+                current: 41,
+                writes: 0,
+                cancellation_after_write: None,
+            }
+        }
+
+        fn context(cancellation: &Cancellation) -> ToolContext<'_> {
+            ToolContext {
+                cancellation,
+                deadline: None,
+            }
+        }
+
+        #[test]
+        fn validated_parse_count_reset_writes_and_reads_back_zero() {
+            let cancellation = Cancellation::default();
+            let mut memory = eligible_memory();
+
+            let result = reset_parse_count_with(&mut memory, &context(&cancellation)).unwrap();
+
+            assert_eq!(memory.writes, 1);
+            assert_eq!(result.before, Some(41));
+            assert_eq!(result.after, Some(0));
+            assert!(result.wrote);
+            assert_eq!(result.image_tag, VALID_PARSE_IMAGE_TAG);
+        }
+
+        #[test]
+        fn wrong_image_is_refused_without_mutation() {
+            let cancellation = Cancellation::default();
+            let mut memory = eligible_memory();
+            memory.status = ParseCountStatus {
+                count: None,
+                image_tag: "ts=00000000,image=1000".into(),
+                writable: false,
+                block_reason: Some("IDE image is not the validated parse-count build".into()),
+            };
+
+            let result = reset_parse_count_with(&mut memory, &context(&cancellation)).unwrap();
+
+            assert!(!result.wrote);
+            assert_eq!(memory.current, 41);
+            assert_eq!(memory.writes, 0);
+            assert!(result.block_reason.unwrap().contains("not the validated"));
+        }
+
+        #[test]
+        fn changed_page_protection_is_refused_before_write() {
+            let cancellation = Cancellation::default();
+            let mut memory = eligible_memory();
+            memory.validate_result = Err("parse-count memory is not writable".into());
+
+            let result = reset_parse_count_with(&mut memory, &context(&cancellation)).unwrap();
+
+            assert!(!result.wrote);
+            assert_eq!(memory.current, 41);
+            assert_eq!(memory.writes, 0);
+            assert_eq!(
+                result.block_reason.as_deref(),
+                Some("parse-count memory is not writable")
+            );
+        }
+
+        #[test]
+        fn cancellation_after_possible_write_is_outcome_unknown() {
+            let cancellation = Arc::new(Cancellation::default());
+            let mut memory = eligible_memory();
+            memory.cancellation_after_write = Some(Arc::clone(&cancellation));
+
+            let error = reset_parse_count_with(&mut memory, &context(&cancellation)).unwrap_err();
+
+            assert_eq!(memory.current, 0);
+            assert_eq!(memory.writes, 1);
+            assert_eq!(error.kind, ErrorKind::Cancelled);
+            assert_eq!(error.retry_safety, xcmcp_core::RetrySafety::OutcomeUnknown);
+            assert!(error.message.contains("read the counter before retrying"));
+        }
+
+        #[test]
+        fn partial_write_and_readback_failures_are_outcome_unknown() {
+            let cancellation = Cancellation::default();
+            let mut write_failure = eligible_memory();
+            write_failure.write_result = Err("WriteProcessMemory returned a short write".into());
+            let error =
+                reset_parse_count_with(&mut write_failure, &context(&cancellation)).unwrap_err();
+            assert_eq!(write_failure.current, 0);
+            assert_eq!(write_failure.writes, 1);
+            assert_eq!(error.retry_safety, xcmcp_core::RetrySafety::OutcomeUnknown);
+
+            let mut read_failure = eligible_memory();
+            read_failure.read_result = Err("ReadProcessMemory failed".into());
+            let error =
+                reset_parse_count_with(&mut read_failure, &context(&cancellation)).unwrap_err();
+            assert_eq!(read_failure.current, 0);
+            assert_eq!(read_failure.writes, 1);
+            assert_eq!(error.retry_safety, xcmcp_core::RetrySafety::OutcomeUnknown);
+        }
     }
 }
 

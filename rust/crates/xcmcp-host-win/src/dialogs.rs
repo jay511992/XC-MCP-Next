@@ -310,9 +310,8 @@ pub(crate) mod win32 {
                 && self.shape_text != 0
         }
 
-        fn object_index(self, object: usize) -> Option<usize> {
-            let adapter = xcg_message_adapter(self)?;
-            (object >= adapter.minimum && object < adapter.maximum).then_some(object)
+        fn object_index(self, object: usize, registry: &XcgRegistry) -> Option<usize> {
+            registry.object_index(object)
         }
 
         unsafe fn window_object_from_hwnd(self, window: Hwnd) -> usize {
@@ -408,11 +407,51 @@ pub(crate) mod win32 {
     }
 
     #[derive(Clone, Copy)]
-    struct XcgMessageAdapter {
-        module: usize,
+    struct XcgRegistry {
         minimum: usize,
         maximum: usize,
         objects: usize,
+    }
+
+    impl XcgRegistry {
+        fn from_values(minimum: usize, maximum: usize, objects: usize) -> Option<Self> {
+            (minimum <= maximum && maximum <= 0x100000 && objects != 0).then_some(Self {
+                minimum,
+                maximum,
+                objects,
+            })
+        }
+
+        fn load(api: XcgApi) -> Option<Self> {
+            let headers = image_headers(api.module)?;
+            if headers.timestamp != VALID_XCG_TIMESTAMP
+                || headers.image_size != VALID_XCG_IMAGE_SIZE
+            {
+                return None;
+            }
+            let code = read_memory(api.type_of, XCG_PRIVATE_INSTRUCTIONS.len()).ok()?;
+            if code != XCG_PRIVATE_INSTRUCTIONS {
+                return None;
+            }
+            let minimum = read_u32(api.module.checked_add(XCG_PRIVATE_MIN_RVA)?).ok()? as usize;
+            let maximum = read_u32(api.module.checked_add(XCG_PRIVATE_MAX_RVA)?).ok()? as usize;
+            let objects = read_usize(api.module.checked_add(XCG_PRIVATE_REGISTRY_RVA)?).ok()?;
+            Self::from_values(minimum, maximum, objects)
+        }
+
+        fn object_index(self, object: usize) -> Option<usize> {
+            (object >= self.minimum && object < self.maximum).then_some(object)
+        }
+
+        fn entry_address(self, object: usize) -> Option<usize> {
+            self.objects
+                .checked_add(object.checked_mul(size_of::<usize>())?)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct XcgMessageAdapter {
+        module: usize,
     }
 
     impl XcgMessageAdapter {
@@ -427,27 +466,20 @@ pub(crate) mod win32 {
             if code != XCG_PRIVATE_INSTRUCTIONS {
                 return None;
             }
-            let minimum = read_u32(api.module.checked_add(XCG_PRIVATE_MIN_RVA)?).ok()? as usize;
-            let maximum = read_u32(api.module.checked_add(XCG_PRIVATE_MAX_RVA)?).ok()? as usize;
-            if minimum > maximum || maximum > 0x100000 {
-                return None;
-            }
-            let objects = read_usize(api.module.checked_add(XCG_PRIVATE_REGISTRY_RVA)?).ok()?;
-            (objects != 0).then_some(Self {
-                module: api.module,
-                minimum,
-                maximum,
-                objects,
-            })
+            Some(Self { module: api.module })
         }
 
-        fn read(self, api: XcgApi, window: &Window, root: usize) -> Option<String> {
-            if root < self.minimum || root >= self.maximum || unsafe { api.type_of(root) } != 2 {
+        fn read(
+            self,
+            api: XcgApi,
+            registry: XcgRegistry,
+            window: &Window,
+            root: usize,
+        ) -> Option<String> {
+            if registry.object_index(root).is_none() || unsafe { api.type_of(root) } != 2 {
                 return None;
             }
-            let registry_entry = self
-                .objects
-                .checked_add(root.checked_mul(size_of::<usize>())?)?;
+            let registry_entry = registry.entry_address(root)?;
             let object = read_usize(registry_entry).ok()?;
             if object == 0
                 || read_usize(object.checked_add(208)?).ok()? != window.hwnd
@@ -796,13 +828,20 @@ pub(crate) mod win32 {
                 ..Inspection::default()
             };
         }
+        let Some(registry) = XcgRegistry::load(api) else {
+            return Inspection {
+                matched: true,
+                error: Some("child_read_failed".into()),
+                ..Inspection::default()
+            };
+        };
         // SAFETY: `XC_hWindowFromHWnd` is the measured HWND-to-XCGUI-handle
         // conversion; the HWND was validated as a same-process popup.
         let root = unsafe { api.window_object_from_hwnd(window.hwnd as Hwnd) };
         if root == 0 {
             return Inspection::default();
         }
-        if api.object_index(root).is_none() {
+        if api.object_index(root, &registry).is_none() {
             return Inspection {
                 matched: true,
                 error: Some("child_read_failed".into()),
@@ -849,7 +888,7 @@ pub(crate) mod win32 {
         for index in (0..count).rev() {
             // SAFETY: `index` is below the checked child count.
             let node = unsafe { api.window_child(root, index) };
-            if node == 0 || api.object_index(node).is_none() {
+            if node == 0 || api.object_index(node, &registry).is_none() {
                 out.error = Some("child_read_failed".into());
                 return out;
             }
@@ -942,7 +981,7 @@ pub(crate) mod win32 {
                 }
                 for index in (0..children).rev() {
                     let child = unsafe { api.element_child(node, index) };
-                    if child == 0 || api.object_index(child).is_none() {
+                    if child == 0 || api.object_index(child, &registry).is_none() {
                         out.error = Some("child_read_failed".into());
                         return out;
                     }
@@ -956,7 +995,8 @@ pub(crate) mod win32 {
         }
         if out.text.is_empty() {
             let message_adapter = xcg_message_adapter(api);
-            let body = message_adapter.and_then(|adapter| adapter.read(api, window, root));
+            let body =
+                message_adapter.and_then(|adapter| adapter.read(api, registry, window, root));
             if let Some(body) = body {
                 let (body, truncated) = trim_string(&body, limit);
                 out.text = body;
@@ -1304,6 +1344,46 @@ pub(crate) mod win32 {
             ) -> Hwnd;
             fn DestroyWindow(window: Hwnd) -> Bool;
             fn ShowWindow(window: Hwnd, command: i32) -> Bool;
+        }
+
+        #[test]
+        fn dialog_registry_snapshot_refreshes_live_bounds_and_table() {
+            let before = XcgRegistry::from_values(10, 12, 0x1000).unwrap();
+            assert_eq!(before.object_index(11), Some(11));
+            assert_eq!(before.object_index(12), None);
+            assert_eq!(before.entry_address(11), Some(0x1058));
+
+            let after_create_replace = XcgRegistry::from_values(10, 13, 0x2000).unwrap();
+            assert_eq!(after_create_replace.object_index(12), Some(12));
+            assert_eq!(after_create_replace.entry_address(12), Some(0x2060));
+            let after_destroy = XcgRegistry::from_values(10, 12, 0x3000).unwrap();
+            assert_eq!(after_destroy.object_index(12), None);
+            assert_eq!(after_destroy.entry_address(11), Some(0x3058));
+            assert!(XcgRegistry::from_values(13, 12, 0x4000).is_none());
+        }
+
+        #[test]
+        fn public_registry_checks_do_not_depend_on_private_message_layout() {
+            let registry = XcgRegistry::from_values(1, 8, 0x1000).unwrap();
+            let api = XcgApi {
+                module: 0,
+                from_hwnd: 0,
+                type_of: 0,
+                base: 0,
+                extended: 0,
+                window_count: 0,
+                window_child: 0,
+                element_count: 0,
+                element_child: 0,
+                shown: 0,
+                title: 0,
+                shape_text: 0,
+                read_only: 0,
+                edit_text: 0,
+            };
+
+            assert_eq!(api.object_index(3, &registry), Some(3));
+            assert!(XcgMessageAdapter::load(api).is_none());
         }
 
         #[test]

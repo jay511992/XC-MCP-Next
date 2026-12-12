@@ -245,10 +245,10 @@ impl LiveRuntime for HttpLiveRuntime {
                 pane: false,
                 visible: false,
                 rows: 0,
-                pending: transcript.pending,
+                pending: 0,
                 exchanges: transcript.exchanges,
-                lines: transcript.lines,
-                dropped: transcript.dropped,
+                lines: 0,
+                dropped: 0,
             },
         };
         context.check()?;
@@ -578,6 +578,17 @@ impl LifecycleManager {
             .or_else(|| state.resources.as_ref()?.last_startup_error())
     }
 
+    fn record_retention_failure(&self, message: String) {
+        let mut state = lock(&self.state);
+        let previous = state
+            .last_error
+            .take()
+            .unwrap_or_else(|| "plugin cleanup did not complete".into());
+        state.last_error = Some(format!(
+            "{previous}; failed-shutdown module retention also failed: {message}"
+        ));
+    }
+
     fn shutdown(&self) -> bool {
         let mut state = lock(&self.state);
         loop {
@@ -786,6 +797,18 @@ fn shutdown() -> bool {
     runtime().shutdown()
 }
 
+fn finish_exit(
+    shutdown: impl FnOnce() -> bool,
+    retain_module: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    if shutdown() {
+        Ok(true)
+    } else {
+        retain_module()?;
+        Ok(false)
+    }
+}
+
 /// Returns the composed live host context while the plugin is active.
 pub fn active_host_context() -> Option<Arc<dyn HostContext>> {
     runtime().active_host_context()
@@ -810,7 +833,23 @@ fn abi_init(
 }
 
 fn abi_exit() -> i32 {
-    catch_unwind(AssertUnwindSafe(|| i32::from(shutdown()))).unwrap_or(0)
+    let result = finish_exit(
+        || catch_unwind(AssertUnwindSafe(shutdown)).unwrap_or(false),
+        || {
+            catch_unwind(AssertUnwindSafe(
+                xcmcp_host_win::retain_plugin_module_after_failed_shutdown,
+            ))
+            .map_err(|_| "failed-shutdown module retention panicked".to_string())?
+            .map_err(|error| error.message)
+        },
+    );
+    match result {
+        Ok(closed) => i32::from(closed),
+        Err(error) => {
+            runtime().record_retention_failure(error);
+            0
+        }
+    }
 }
 
 /// IDE entrypoint; aliases are intentionally idempotent and share lifecycle.
@@ -865,6 +904,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+    use std::process::Command;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Instant;
     use xcmcp_core::Cancellation;
@@ -1298,6 +1338,43 @@ mod tests {
             .position(|event| *event == "host_invalidated")
             .unwrap();
         assert!(last_shutdown < host_invalidated);
+    }
+
+    #[test]
+    fn failed_exit_pin_survives_the_loader_free_library_in_a_child_process() {
+        const CHILD: &str = "XCMCP_LOADER_SIMULATION_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let module_references = AtomicUsize::new(1);
+            let exit = finish_exit(
+                || false,
+                || {
+                    module_references.fetch_add(1, Ordering::SeqCst);
+                    Ok::<(), String>(())
+                },
+            );
+            assert_eq!(exit, Ok(false));
+
+            // This models the inspected loader: it ignores the callback's
+            // false return and releases its own reference unconditionally.
+            let references_after_loader_free = module_references.fetch_sub(1, Ordering::SeqCst) - 1;
+            assert_eq!(references_after_loader_free, 1);
+            return;
+        }
+
+        let executable = std::env::current_exe().unwrap();
+        let status = Command::new(executable)
+            .arg("--exact")
+            .arg("tests::failed_exit_pin_survives_the_loader_free_library_in_a_child_process")
+            .arg("--nocapture")
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        assert_eq!(
+            finish_exit(|| true, || panic!("success must not pin")),
+            Ok(true)
+        );
     }
 
     #[test]

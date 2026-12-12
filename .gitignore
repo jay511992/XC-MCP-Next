@@ -17,6 +17,7 @@ venv/
 
 # Compiled binaries and intermediate files
 # Import libraries under lib/ are retained as required build dependencies.
+/rust/target/
 *.dll
 *.exe
 *.obj

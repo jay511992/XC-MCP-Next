@@ -20,12 +20,13 @@ the result stays `OutcomeUnknown`; read back host/project state before retrying.
 ## Paths and file behavior
 
 Project-scoped paths require a current project snapshot unless
-`allowOutsideProject=true` is supplied. Module roots use a valid explicit
-`XC_IDE_ROOT` override first, then `xcmcp_host_win::host_paths()` from the actual
-process executable and loaded plugin module; module scanning no longer depends
-on that environment variable. New source files receive the C++ BOM/CRLF
-defaults. An existing empty source file keeps no BOM or CRLF. Function scans
-read in 64 KiB chunks and check cancellation during input and matching.
+`allowOutsideProject=true` is supplied. Installed module paths come first from
+`xcmcp_host_win::host_paths()`; a valid `XC_IDE_ROOT` is the fallback when the
+installed path is unavailable. The plugin directory is also an allowed scoped
+root, matching the C++ file-read and editor-write rules. Module scanning does
+not require `XC_IDE_ROOT`. New source files receive the C++ BOM/CRLF defaults.
+An existing empty source file keeps no BOM or CRLF. Function scans read in 64
+KiB chunks and check cancellation during input and matching.
 
 Filesystem handlers provide bounded UTF-8 reads, BOM/CRLF-preserving atomic
 writes, project discovery, source function scanning, tree listing, new-file
@@ -39,19 +40,25 @@ path has a reproducible access violation.
 |---|---|
 | `xc_status` | Composes typed host diagnostics with actual transport state and bounded transcript counters. Numeric `funSet`/`hMainFrame` and current-editor `hEle` values exist only to preserve diagnostic JSON; they are not callable handles. |
 | `xc_parse_status`, `xc_reset_parse_count` | Read/reset `0x4B83EC` only when the current x64 image matches `ts=69DB26DC,image=597000` and its live memory page passes bounds/allocation/protection checks. A refused reset returns the C++ `{ok:false,wrote:false,error,ideImage,note}` shape; write/readback uncertainty is `OutcomeUnknown`. The reset has not been invoked against the user's IDE. |
-| `xc_server` | Uses its owned transport generation. Stop only requests listener shutdown from the request worker; it never joins itself. Restart retains old worker ownership for the plugin lifecycle owner to join at shutdown. |
+| `xc_server` | Uses its owned transport generation. Stop only requests listener shutdown from the request worker; it never joins itself. Restart joins the old accept thread before rebinding (including explicit ports); completed retired workers are reaped during normal status/start progress, with final unload joining any remaining workers. |
 | `xc_build` | Posts F7 and preserves numeric `hMainFrame`/`hwnd` diagnostics plus the C++ response fields. `ok` means the message was dispatched, not that compilation succeeded. |
 | `xc_symbol` without `name` | Returns the C++ hint, current file, and numeric `hEle` diagnostic identity when an editor is open. |
 | `xc_goto_function` | Performs the type-3 symbol lookup, active-editor lookup, and `XEdit_SetCurPosEx` call from the C++ path. The checked-in C++ functional fixture expects `moved=true`; Rust still needs the same real-IDE acceptance pass. |
 | `xc_get_dialogs` | Reads same-process popups through the host's registered UI dispatcher. Native `#32770` controls and measured XCGUI control APIs are bounded; XMsg's private body is read only when the exact XCGUI PE identity, instruction bytes, object registry identity, and string bounds match. Rust has an isolated native-dialog message-loop test; its XCGUI body and full IDE behavior still need controlled IDE acceptance. |
-| `xc_probe_cmd` | Applies the C++ range and confirmation preflight but never invokes `funSet`: the `task_plug`/`task_plug_string` payload, results, and side effects are not established. Identify those branches in the exact IDE build before any isolated call is considered. |
+| `xc_probe_cmd` | Applies the input preflight and rejects execution. In the inspected IDE build, types 20/21 enqueue plugin callbacks 13/14; type 21 dereferences the C++ tool's null UTF-16 payload when the queue is active, and type 20 also forwards a null payload. The route can crash the IDE or trigger installed-plugin handlers; do not run either type in the IDE. |
 
-Rust does not create the visible `src/mcp_log.cpp` pane. Transport records
-accepted HTTP requests in a bounded in-memory summary: at most 4,096 pending
-rows, with `mcpLogExchanges` counting accepted exchanges and
-`mcpLogDropped` counting rows evicted on overflow. `mcpLogPane` and
-`mcpLogVisible` are false, `mcpLogRows` and `mcpLogLines` are zero, and
-`mcpLogPending` is the current retained-row count.
+Rust does not create the visible `src/mcp_log.cpp` pane. Its event-11 plugin
+callback is cleared from the `funSet` event list on unload, but the inspected
+host evidence does not prove that an XCGUI window callback has been unregistered
+or that an in-flight callback has unwound. Rust keeps the status fields honest:
+`mcpLogPane`, `mcpLogVisible`, `mcpLogRows`, `mcpLogPending`, `mcpLogLines`, and
+`mcpLogDropped` stay false/zero; `mcpLogExchanges` counts HTTP responses handed
+to the response writer, including framing-error responses.
+
+`xc_get_output` reads the complete pane before applying `tailLines` and
+`maxChars`, matching C++ tail behavior. Host reads are capped at 32 Mi UTF-16
+units; `maxChars <= 0` means no response-character cap, and truncation avoids
+splitting a UTF-8 character.
 
 `xc_get_output` remains read-only and reports `cleared:false`. The XCGUI
 `XEdit_SetText` path is excluded because it is proven destructive; `xc_editor_set`

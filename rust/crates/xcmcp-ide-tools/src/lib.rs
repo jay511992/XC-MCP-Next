@@ -560,9 +560,12 @@ impl LiveTools {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            for (name, line_no) in scan_function_lines(&content, filter, || context.check())? {
-                functions.push(json!({"name":name,"file":file_name,"line":line_no}));
-            }
+            append_function_matches(
+                &mut functions,
+                scan_function_lines(&content, filter, || context.check())?,
+                &file_name,
+                context,
+            )?;
         }
         let mut result = json!({"ok":true,"root":root.to_string_lossy(),"count":functions.len(),"files_scanned":files_scanned,"functions":functions});
         if let Some(error) = first_error {
@@ -1939,6 +1942,19 @@ fn scan_function_lines(
     Ok(functions)
 }
 
+fn append_function_matches(
+    output: &mut Vec<Value>,
+    matches: impl IntoIterator<Item = (String, usize)>,
+    file_name: &str,
+    context: &ToolContext<'_>,
+) -> Result<(), ToolError> {
+    for (name, line_no) in matches {
+        context.check()?;
+        output.push(json!({"name":name,"file":file_name,"line":line_no}));
+    }
+    Ok(())
+}
+
 fn push_function_line(
     line: &str,
     line_number: usize,
@@ -2697,6 +2713,38 @@ mod tests {
             assert_eq!(error.message, "scan interrupted");
             assert_eq!(checks, 3);
         }
+    }
+
+    #[test]
+    fn function_output_conversion_stops_on_cancellation_between_matches() {
+        let cancellation = xcmcp_core::Cancellation::default();
+        let context = ToolContext {
+            cancellation: &cancellation,
+            deadline: None,
+        };
+        let yielded = Cell::new(0);
+        let matches = std::iter::from_fn(|| {
+            let next = yielded.get() + 1;
+            if next > 3 {
+                return None;
+            }
+            yielded.set(next);
+            if next == 2 {
+                cancellation.cancel();
+            }
+            Some((format!("function_{next}"), next))
+        });
+        let mut output = Vec::new();
+
+        let error =
+            append_function_matches(&mut output, matches, "sample.xc", &context).unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::Cancelled);
+        assert_eq!(yielded.get(), 2);
+        assert_eq!(
+            output,
+            vec![json!({"name":"function_1","file":"sample.xc","line":1})]
+        );
     }
 
     #[test]

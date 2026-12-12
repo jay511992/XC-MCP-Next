@@ -58,7 +58,7 @@ impl Cancellation {
 #[derive(Debug)]
 pub struct ToolContext<'a> {
     pub cancellation: &'a Cancellation,
-    pub deadline: Instant,
+    pub deadline: Option<Instant>,
 }
 
 impl ToolContext<'_> {
@@ -70,7 +70,10 @@ impl ToolContext<'_> {
                 RetrySafety::OutcomeUnknown,
             ));
         }
-        if Instant::now() >= self.deadline {
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
             return Err(ToolError::new(
                 ErrorKind::TimedOut,
                 "operation deadline expired",
@@ -105,4 +108,36 @@ pub trait ToolRegistry: Send + Sync {
 pub trait SessionStore: Send + Sync {
     fn snapshot(&self, name: &str) -> Result<WorkspaceSession, ToolError>;
     fn select(&self, name: &str, project_file: &str) -> Result<WorkspaceSession, ToolError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_without_deadline_checks_cancellation_only() {
+        let cancellation = Cancellation::default();
+        let context = ToolContext {
+            cancellation: &cancellation,
+            deadline: None,
+        };
+        assert!(context.check().is_ok());
+
+        cancellation.cancel();
+        let error = context.check().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Cancelled);
+        assert_eq!(error.retry_safety, RetrySafety::OutcomeUnknown);
+    }
+
+    #[test]
+    fn expired_deadline_is_outcome_unknown() {
+        let cancellation = Cancellation::default();
+        let context = ToolContext {
+            cancellation: &cancellation,
+            deadline: Some(Instant::now()),
+        };
+        let error = context.check().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::TimedOut);
+        assert_eq!(error.retry_safety, RetrySafety::OutcomeUnknown);
+    }
 }

@@ -7,7 +7,7 @@
 
 use std::ptr::NonNull;
 use std::sync::Arc;
-use xcmcp_core::{Cancellation, ErrorKind, ToolContext, ToolError};
+use xcmcp_core::{ErrorKind, ToolContext, ToolError};
 
 pub const EVENT_CREATE_VIEW: i32 = 11;
 pub const PANE_FILEVIEW: i32 = 1001;
@@ -19,6 +19,9 @@ pub const SET_BIND_EVENT: i32 = 1;
 pub const SET_DEBUG_ADDSTRING: i32 = 2;
 pub const SET_GET_HELE: i32 = 6;
 pub const SET_GET_PROJECT: i32 = 8;
+pub const SET_IMPORT_FILE: i32 = 12;
+pub const SET_GET_CODE_EDITOR: i32 = 16;
+pub const SET_MODULE_INFO: i32 = 17;
 
 /// Measured x64 host payload: two 32-bit fields followed by 31 pointer slots.
 #[repr(C)]
@@ -55,7 +58,102 @@ impl Data {
 /// The host invokes the function with a pointer to a writable `Data` payload.
 pub type FunSet = unsafe extern "system" fn(*mut Data) -> i32;
 
-#[derive(Clone, Copy)]
+/// The sole platform-independent raw-pointer conversion/call module.
+mod boundary {
+    use super::{Data, FunSet, HostHandles};
+    use core::ffi::c_void;
+
+    // The host-provided function and frame pointers remain valid only while the
+    // plugin is loaded; call sites serialize and invalidate before shutdown.
+    unsafe impl Send for HostHandles {}
+    unsafe impl Sync for HostHandles {}
+
+    pub(super) unsafe fn decode_fun_set(pointer: *mut c_void) -> FunSet {
+        // SAFETY: Caller guarantees that this is the function pointer supplied
+        // by the IDE's measured init ABI.
+        unsafe { core::mem::transmute::<*mut c_void, FunSet>(pointer) }
+    }
+
+    pub(super) unsafe fn invoke(fun_set: FunSet, data: *mut Data) -> i32 {
+        // SAFETY: Caller holds host lifetime/call serialization and supplies a
+        // valid stack-owned Data payload for the measured synchronous ABI.
+        unsafe { fun_set(data) }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectInfo {
+    pub name: String,
+    pub file: String,
+    pub directory: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SymbolInfo {
+    pub kind: i32,
+    pub line: i32,
+    pub column: i32,
+    pub end_column: i32,
+    pub name: String,
+    pub alias: String,
+    pub file: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CodeEditor {
+    pub file: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EditorSnapshot {
+    pub file: String,
+    pub text: String,
+    pub length: i32,
+    pub rows: i32,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModuleInfo {
+    pub path: String,
+    pub name: String,
+    pub module: String,
+    pub author: String,
+    pub version: String,
+    pub date: String,
+    pub note: String,
+    pub md5: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EditorText {
+    pub text: String,
+    pub length: i32,
+    pub rows: i32,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ModuleLookup<'a> {
+    Path(&'a str),
+    FileName(&'a str),
+    ModuleAuthor { module: &'a str, author: &'a str },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MenuCommand {
+    SaveAll,
+    Build,
+    Rebuild,
+    BuildAll,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeyCommand {
+    Build,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HostElement(*mut core::ffi::c_void);
 
 impl HostElement {
@@ -65,7 +163,7 @@ impl HostElement {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MainWindow(*mut core::ffi::c_void);
 
 impl MainWindow {
@@ -83,11 +181,6 @@ pub struct HostHandles {
     active: std::sync::atomic::AtomicBool,
 }
 
-// The IDE function and XCGUI handle are process-global host capabilities.
-// Safe methods serialize access and never transfer them between processes.
-unsafe impl Send for HostHandles {}
-unsafe impl Sync for HostHandles {}
-
 impl HostHandles {
     /// # Safety
     /// `fun_set` and `main_frame` must be the live values supplied by the IDE;
@@ -102,7 +195,7 @@ impl HostHandles {
         }
         // SAFETY: The ABI contract identifies this opaque argument as the IDE's
         // function pointer; callers may only provide the raw init argument.
-        let fun_set = unsafe { core::mem::transmute::<*mut core::ffi::c_void, FunSet>(fun_set) };
+        let fun_set = unsafe { boundary::decode_fun_set(fun_set) };
         Ok(Self {
             fun_set,
             main_frame,
@@ -134,7 +227,7 @@ impl HostHandles {
         let mut data = Data::zeroed(SET_GET_HELE, pane_id);
         // SAFETY: type 6/getHELE is measured, and the stack payload has the
         // measured repr(C) layout. The host writes only the opaque output slot.
-        unsafe { (self.fun_set)(&mut data) };
+        unsafe { boundary::invoke(self.fun_set, &mut data) };
         Ok(data.v[0])
     }
 
@@ -179,8 +272,48 @@ pub trait HostContext: Send + Sync {
         pane_id: i32,
         context: &ToolContext<'_>,
     ) -> Result<Option<HostElement>, ToolError>;
-    fn log(&self, message: &str) -> Result<(), ToolError>;
+    fn log(&self, message: &str, context: &ToolContext<'_>) -> Result<(), ToolError>;
     fn main_window(&self, context: &ToolContext<'_>) -> Result<MainWindow, ToolError>;
+    fn project(&self, context: &ToolContext<'_>) -> Result<ProjectInfo, ToolError>;
+    fn symbol(
+        &self,
+        name: &str,
+        location: Option<(&str, i32)>,
+        context: &ToolContext<'_>,
+    ) -> Result<SymbolInfo, ToolError>;
+    fn active_editor(&self, context: &ToolContext<'_>) -> Result<Option<CodeEditor>, ToolError>;
+    fn editor_text(
+        &self,
+        pane_id: i32,
+        max_chars: usize,
+        context: &ToolContext<'_>,
+    ) -> Result<EditorText, ToolError>;
+    fn active_editor_snapshot(
+        &self,
+        max_chars: usize,
+        context: &ToolContext<'_>,
+    ) -> Result<Option<EditorSnapshot>, ToolError>;
+    fn module_info(
+        &self,
+        lookup: ModuleLookup<'_>,
+        context: &ToolContext<'_>,
+    ) -> Result<ModuleInfo, ToolError>;
+    fn import_file(
+        &self,
+        path: &str,
+        open: bool,
+        context: &ToolContext<'_>,
+    ) -> Result<(), ToolError>;
+    fn send_menu_command(
+        &self,
+        command: MenuCommand,
+        context: &ToolContext<'_>,
+    ) -> Result<(), ToolError>;
+    fn post_key_command(
+        &self,
+        command: KeyCommand,
+        context: &ToolContext<'_>,
+    ) -> Result<(), ToolError>;
 }
 
 /// A context without the IDE UI dispatcher cannot safely perform UI work.
@@ -193,11 +326,13 @@ pub struct HostContextHandle {
 pub trait UiDispatcher: Send + Sync {
     /// Queue work onto the IDE UI thread; if invoked from that thread, run it
     /// inline. Never block the UI thread on a queued operation that needs it.
-    /// Stop queued work on cancellation and return host-unavailable on unload.
+    /// Stop queued work when its cancellation/deadline expires and return
+    /// `HostUnavailable` on unload. If a mutation started before timeout, return
+    /// `OutcomeUnknown`; a timeout never implies rollback.
     fn dispatch(
         &self,
         operation: &mut dyn FnMut() -> Result<(), ToolError>,
-        cancellation: &Cancellation,
+        context: &ToolContext<'_>,
     ) -> Result<(), ToolError>;
 }
 
@@ -212,6 +347,31 @@ impl HostContextHandle {
     pub fn invalidate(&self) {
         self.handles.invalidate();
     }
+
+    fn dispatch_result<T>(
+        &self,
+        context: &ToolContext<'_>,
+        operation: &mut dyn FnMut() -> Result<T, ToolError>,
+    ) -> Result<T, ToolError> {
+        context.check()?;
+        let dispatcher = self
+            .dispatcher
+            .as_ref()
+            .ok_or_else(|| host_unavailable("IDE UI-thread dispatcher is not installed"))?;
+        let mut result = None;
+        let mut wrapped = || {
+            result = Some(operation());
+            result
+                .as_ref()
+                .expect("just set")
+                .as_ref()
+                .map(|_| ())
+                .map_err(Clone::clone)
+        };
+        dispatcher.dispatch(&mut wrapped, context)?;
+        context.check()?;
+        result.ok_or_else(|| host_unavailable("IDE UI dispatcher completed without a result"))?
+    }
 }
 
 impl HostContext for HostContextHandle {
@@ -225,7 +385,7 @@ impl HostContext for HostContextHandle {
             .dispatcher
             .as_ref()
             .ok_or_else(|| host_unavailable("IDE UI-thread dispatcher is not installed"))?;
-        dispatcher.dispatch(operation, context.cancellation)?;
+        dispatcher.dispatch(operation, context)?;
         context.check()
     }
     fn pane_handle(
@@ -244,41 +404,193 @@ impl HostContext for HostContextHandle {
                 .map(|pointer| HostElement(pointer.as_ptr()));
             Ok(())
         };
-        dispatcher.dispatch(&mut operation, context.cancellation)?;
+        dispatcher.dispatch(&mut operation, context)?;
         context.check()?;
         Ok(result)
     }
-    fn log(&self, message: &str) -> Result<(), ToolError> {
+    fn log(&self, message: &str, context: &ToolContext<'_>) -> Result<(), ToolError> {
         #[cfg(windows)]
         {
-            let dispatcher = self
-                .dispatcher
-                .as_ref()
-                .ok_or_else(|| host_unavailable("IDE UI-thread dispatcher is not installed"))?;
-            let cancellation = Cancellation::default();
-            let mut operation = || abi::log(&self.handles, message);
-            dispatcher.dispatch(&mut operation, &cancellation)
+            self.dispatch_result(context, &mut || abi::log(&self.handles, message))
         }
         #[cfg(not(windows))]
         {
-            let _ = message;
+            let _ = (message, context);
             Err(host_unavailable("Windows IDE host is unavailable"))
         }
     }
     fn main_window(&self, context: &ToolContext<'_>) -> Result<MainWindow, ToolError> {
-        context.check()?;
-        let dispatcher = self
-            .dispatcher
-            .as_ref()
-            .ok_or_else(|| host_unavailable("IDE UI-thread dispatcher is not installed"))?;
-        let mut result = None;
-        let mut operation = || {
-            result = Some(MainWindow(self.handles.main_window()?));
-            Ok(())
-        };
-        dispatcher.dispatch(&mut operation, context.cancellation)?;
-        context.check()?;
-        result.ok_or_else(|| host_unavailable("IDE UI dispatcher completed without a result"))
+        self.dispatch_result(context, &mut || self.handles.main_window().map(MainWindow))
+    }
+
+    fn project(&self, context: &ToolContext<'_>) -> Result<ProjectInfo, ToolError> {
+        self.dispatch_result(context, &mut || {
+            #[cfg(windows)]
+            {
+                abi::project(&self.handles)
+            }
+            #[cfg(not(windows))]
+            {
+                Err(host_unavailable("Windows IDE host is unavailable"))
+            }
+        })
+    }
+
+    fn symbol(
+        &self,
+        name: &str,
+        location: Option<(&str, i32)>,
+        context: &ToolContext<'_>,
+    ) -> Result<SymbolInfo, ToolError> {
+        self.dispatch_result(context, &mut || {
+            #[cfg(windows)]
+            {
+                abi::symbol(&self.handles, name, location)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (name, location);
+                Err(host_unavailable("Windows IDE host is unavailable"))
+            }
+        })
+    }
+
+    fn active_editor(&self, context: &ToolContext<'_>) -> Result<Option<CodeEditor>, ToolError> {
+        self.dispatch_result(context, &mut || {
+            #[cfg(windows)]
+            {
+                Ok(abi::active_editor(&self.handles)?.map(|(file, _element)| CodeEditor { file }))
+            }
+            #[cfg(not(windows))]
+            {
+                Err(host_unavailable("Windows IDE host is unavailable"))
+            }
+        })
+    }
+
+    fn editor_text(
+        &self,
+        pane_id: i32,
+        max_chars: usize,
+        context: &ToolContext<'_>,
+    ) -> Result<EditorText, ToolError> {
+        self.dispatch_result(context, &mut || {
+            #[cfg(windows)]
+            {
+                let element = self.handles.call_pane(pane_id)?;
+                if element.is_null() {
+                    return Err(host_unavailable("IDE pane is unavailable"));
+                }
+                abi::editor_text(HostElement(element), max_chars)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (pane_id, max_chars);
+                Err(host_unavailable("Windows IDE host is unavailable"))
+            }
+        })
+    }
+
+    fn active_editor_snapshot(
+        &self,
+        max_chars: usize,
+        context: &ToolContext<'_>,
+    ) -> Result<Option<EditorSnapshot>, ToolError> {
+        self.dispatch_result(context, &mut || {
+            #[cfg(windows)]
+            {
+                let Some((file, element)) = abi::active_editor(&self.handles)? else {
+                    return Ok(None);
+                };
+                let text = abi::editor_text(HostElement(element), max_chars)?;
+                Ok(Some(EditorSnapshot {
+                    file,
+                    text: text.text,
+                    length: text.length,
+                    rows: text.rows,
+                    truncated: text.truncated,
+                }))
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = max_chars;
+                Err(host_unavailable("Windows IDE host is unavailable"))
+            }
+        })
+    }
+
+    fn module_info(
+        &self,
+        lookup: ModuleLookup<'_>,
+        context: &ToolContext<'_>,
+    ) -> Result<ModuleInfo, ToolError> {
+        self.dispatch_result(context, &mut || {
+            #[cfg(windows)]
+            {
+                abi::module_info(&self.handles, lookup.clone())
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = lookup.clone();
+                Err(host_unavailable("Windows IDE host is unavailable"))
+            }
+        })
+    }
+
+    fn import_file(
+        &self,
+        path: &str,
+        open: bool,
+        context: &ToolContext<'_>,
+    ) -> Result<(), ToolError> {
+        self.dispatch_result(context, &mut || {
+            context.check()?;
+            #[cfg(windows)]
+            {
+                abi::import_file(&self.handles, path, open)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (path, open);
+                Err(host_unavailable("Windows IDE host is unavailable"))
+            }
+        })
+    }
+
+    fn send_menu_command(
+        &self,
+        command: MenuCommand,
+        context: &ToolContext<'_>,
+    ) -> Result<(), ToolError> {
+        self.dispatch_result(context, &mut || {
+            #[cfg(windows)]
+            {
+                abi::send_menu_command(&self.handles, command)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = command;
+                Err(host_unavailable("Windows IDE host is unavailable"))
+            }
+        })
+    }
+
+    fn post_key_command(
+        &self,
+        command: KeyCommand,
+        context: &ToolContext<'_>,
+    ) -> Result<(), ToolError> {
+        self.dispatch_result(context, &mut || {
+            #[cfg(windows)]
+            {
+                abi::post_key_command(&self.handles, command)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = command;
+                Err(host_unavailable("Windows IDE host is unavailable"))
+            }
+        })
     }
 }
 
@@ -296,10 +608,6 @@ mod abi {
     use super::*;
     use std::ffi::c_void;
 
-    #[link(name = "XCGUI")]
-    unsafe extern "system" {
-        fn XWnd_GetHWND(window: *mut c_void) -> *mut c_void;
-    }
     #[link(name = "user32")]
     unsafe extern "system" {
         fn IsWindow(hwnd: *mut c_void) -> i32;
@@ -308,11 +616,395 @@ mod abi {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentProcessId() -> u32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn ReadProcessMemory(
+            process: *mut c_void,
+            address: *const c_void,
+            output: *mut c_void,
+            size: usize,
+            read: *mut usize,
+        ) -> i32;
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const i8) -> *mut c_void;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PostMessageW(hwnd: *mut c_void, message: u32, wparam: usize, lparam: isize) -> i32;
+    }
+
+    unsafe fn xcgui_proc(name: &'static [u8]) -> Result<*mut c_void, ToolError> {
+        let module_name: Vec<u16> = "XCGUI.dll".encode_utf16().chain(Some(0)).collect();
+        // SAFETY: module/name are NUL-terminated strings for the Win32 loader.
+        let module = unsafe { GetModuleHandleW(module_name.as_ptr()) };
+        if module.is_null() {
+            return Err(host_unavailable(
+                "XCGUI.dll is not loaded in the IDE process",
+            ));
+        }
+        // SAFETY: Name is a static NUL-terminated symbol string.
+        let function = unsafe { GetProcAddress(module, name.as_ptr().cast()) };
+        if function.is_null() {
+            return Err(host_unavailable("required XCGUI export is unavailable"));
+        }
+        Ok(function)
+    }
+
+    macro_rules! xcgui_call {
+        ($name:literal, $signature:ty, $($arg:expr),* $(,)?) => {{
+            let pointer = unsafe { xcgui_proc(concat!($name, "\0").as_bytes())? };
+            // SAFETY: Signatures match the checked-in src/xcgui_min.h declarations.
+            let function: $signature = unsafe { core::mem::transmute(pointer) };
+            unsafe { function($($arg),*) }
+        }};
+    }
+
+    fn call(handles: &HostHandles, data: &mut Data) -> Result<i32, ToolError> {
+        let _guard = handles
+            .call_lock
+            .lock()
+            .map_err(|_| host_unavailable("IDE host call lock is unavailable"))?;
+        if !handles.active.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(host_unavailable("IDE host is shutting down"));
+        }
+        // SAFETY: Caller builds a measured payload for a documented type; it
+        // and any input buffers outlive this synchronous function call.
+        Ok(unsafe { boundary::invoke(handles.fun_set, data) })
+    }
+
+    fn read_wide(pointer: *const c_void, max_units: usize) -> Result<String, ToolError> {
+        if pointer.is_null() {
+            return Ok(String::new());
+        }
+        let mut units = Vec::new();
+        let process = unsafe { GetCurrentProcess() };
+        for index in 0..max_units {
+            let mut unit = 0u16;
+            let mut read = 0usize;
+            // SAFETY: ReadProcessMemory probes each host-owned UTF-16 code unit
+            // in this process and reports invalid/unreadable addresses instead
+            // of dereferencing a borrowed pointer directly.
+            let ok = unsafe {
+                ReadProcessMemory(
+                    process,
+                    (pointer as *const u16).add(index).cast(),
+                    (&mut unit as *mut u16).cast(),
+                    2,
+                    &mut read,
+                )
+            };
+            if ok == 0 || read != 2 {
+                return Err(host_unavailable(
+                    "IDE returned an unreadable borrowed string",
+                ));
+            }
+            if unit == 0 {
+                return String::from_utf16(&units)
+                    .map_err(|_| host_unavailable("IDE returned invalid UTF-16"));
+            }
+            units.push(unit);
+        }
+        Err(host_unavailable(
+            "IDE string exceeded the documented copy bound",
+        ))
+    }
+
+    fn read_bytes<T: Copy>(pointer: *const c_void, offset: usize) -> Result<T, ToolError> {
+        let mut value = core::mem::MaybeUninit::<T>::uninit();
+        let mut read = 0usize;
+        // SAFETY: A bounded copy from a host-owned record; the address validity
+        // is checked by ReadProcessMemory, and T is Copy with a fixed layout.
+        let ok = unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                pointer.cast::<u8>().add(offset).cast(),
+                value.as_mut_ptr().cast(),
+                core::mem::size_of::<T>(),
+                &mut read,
+            )
+        };
+        if ok == 0 || read != core::mem::size_of::<T>() {
+            return Err(host_unavailable("IDE returned an unreadable record"));
+        }
+        Ok(unsafe { value.assume_init() })
+    }
+
+    pub(super) fn project(handles: &HostHandles) -> Result<ProjectInfo, ToolError> {
+        let mut data = Data::zeroed(SET_GET_PROJECT, 0);
+        call(handles, &mut data)?;
+        if data.v[..3].iter().all(|value| value.is_null()) {
+            return Err(host_unavailable(
+                "IDE getProject returned no active project",
+            ));
+        }
+        Ok(ProjectInfo {
+            name: read_wide(data.v[0], 4096)?,
+            file: read_wide(data.v[1], 32768)?,
+            directory: read_wide(data.v[2], 32768)?,
+        })
+    }
+
+    pub(super) fn symbol(
+        handles: &HostHandles,
+        name: &str,
+        location: Option<(&str, i32)>,
+    ) -> Result<SymbolInfo, ToolError> {
+        let name_wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        let path_wide =
+            location.map(|(path, _)| path.encode_utf16().chain(Some(0)).collect::<Vec<_>>());
+        let mut data = Data::zeroed(
+            if location.is_some() { 4 } else { 3 },
+            location.map_or(0, |(_, line)| line),
+        );
+        if let Some(path) = path_wide.as_ref() {
+            data.v[0] = path.as_ptr() as *mut c_void;
+            data.v[1] = name_wide.as_ptr() as *mut c_void;
+        } else {
+            data.v[0] = name_wide.as_ptr() as *mut c_void;
+        }
+        if call(handles, &mut data)? == 0 {
+            return Err(ToolError::new(
+                ErrorKind::OperationFailed,
+                "IDE symbol was not found",
+                xcmcp_core::RetrySafety::SafeToRetry,
+            ));
+        }
+        let record = data.v[if location.is_some() { 2 } else { 1 }];
+        if record.is_null() {
+            return Err(host_unavailable("IDE symbol lookup returned no record"));
+        }
+        Ok(SymbolInfo {
+            kind: read_bytes(record, 0)?,
+            line: read_bytes(record, 4)?,
+            column: read_bytes(record, 8)?,
+            end_column: read_bytes(record, 12)?,
+            name: read_wide(read_bytes(record, 0x18)?, 4096)?,
+            alias: read_wide(read_bytes(record, 0x20)?, 4096)?,
+            file: read_wide(read_bytes(record, 0x28)?, 32768)?,
+        })
+    }
+
+    pub(super) fn active_editor(
+        handles: &HostHandles,
+    ) -> Result<Option<(String, *mut c_void)>, ToolError> {
+        let mut data = Data::zeroed(SET_GET_CODE_EDITOR, 0);
+        call(handles, &mut data)?;
+        if data.v[1].is_null() {
+            return Ok(None);
+        }
+        Ok(Some((read_wide(data.v[0], 32768)?, data.v[1])))
+    }
+
+    pub(super) fn editor_text(
+        editor: HostElement,
+        max_chars: usize,
+    ) -> Result<EditorText, ToolError> {
+        let cap = max_chars.min(i32::MAX as usize - 1);
+        let length: i32 = xcgui_call!(
+            "XEdit_GetLength",
+            unsafe extern "system" fn(*mut c_void) -> i32,
+            editor.0
+        );
+        if length < 0 {
+            return Err(host_unavailable("XCGUI returned an invalid editor length"));
+        }
+        let wanted = (length as usize).min(cap);
+        let mut text = vec![0u16; wanted.saturating_add(1)];
+        let got: i32 = xcgui_call!(
+            "XEdit_GetText",
+            unsafe extern "system" fn(*mut c_void, *mut u16, i32) -> i32,
+            editor.0,
+            text.as_mut_ptr(),
+            text.len() as i32
+        );
+        if got < 0 || got as usize > wanted {
+            return Err(host_unavailable("XCGUI editor text read failed"));
+        }
+        text.truncate(got as usize);
+        Ok(EditorText {
+            text: String::from_utf16(&text)
+                .map_err(|_| host_unavailable("XCGUI editor returned invalid UTF-16"))?,
+            length,
+            rows: xcgui_call!(
+                "XEdit_GetRowCount",
+                unsafe extern "system" fn(*mut c_void) -> i32,
+                editor.0
+            ),
+            truncated: length as usize > cap,
+        })
+    }
+
+    pub(super) fn module_info(
+        handles: &HostHandles,
+        lookup: ModuleLookup<'_>,
+    ) -> Result<ModuleInfo, ToolError> {
+        let mut storage = Vec::new();
+        let mut data = Data::zeroed(SET_MODULE_INFO, 0);
+        match lookup {
+            ModuleLookup::Path(path) => {
+                storage.push(path.encode_utf16().chain(Some(0)).collect::<Vec<_>>());
+                data.v[0] = storage[0].as_ptr() as *mut c_void;
+            }
+            ModuleLookup::FileName(name) => {
+                storage.push(name.encode_utf16().chain(Some(0)).collect::<Vec<_>>());
+                data.v[1] = storage[0].as_ptr() as *mut c_void;
+            }
+            ModuleLookup::ModuleAuthor { module, author } => {
+                storage.push(module.encode_utf16().chain(Some(0)).collect::<Vec<_>>());
+                storage.push(author.encode_utf16().chain(Some(0)).collect::<Vec<_>>());
+                data.v[2] = storage[0].as_ptr() as *mut c_void;
+                data.v[3] = storage[1].as_ptr() as *mut c_void;
+            }
+        }
+        if call(handles, &mut data)? == 0 {
+            return Err(ToolError::new(
+                ErrorKind::OperationFailed,
+                "IDE module was not found",
+                xcmcp_core::RetrySafety::SafeToRetry,
+            ));
+        }
+        Ok(ModuleInfo {
+            path: read_wide(data.v[0], 32768)?,
+            name: read_wide(data.v[1], 4096)?,
+            module: read_wide(data.v[2], 4096)?,
+            author: read_wide(data.v[3], 4096)?,
+            version: read_wide(data.v[4], 256)?,
+            date: read_wide(data.v[5], 256)?,
+            note: read_wide(data.v[6], 4096)?,
+            md5: read_wide(data.v[7], 256)?,
+        })
+    }
+
+    pub(super) fn import_file(
+        handles: &HostHandles,
+        path: &str,
+        open: bool,
+    ) -> Result<(), ToolError> {
+        let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+        let mut data = Data::zeroed(SET_IMPORT_FILE, 0);
+        data.v[0] = wide.as_ptr() as *mut c_void;
+        data.v[1] = open as usize as *mut c_void;
+        if call(handles, &mut data)? == 0 {
+            return Err(ToolError::new(
+                ErrorKind::OperationFailed,
+                "IDE importFile failed",
+                xcmcp_core::RetrySafety::OutcomeUnknown,
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn send_menu_command(
+        handles: &HostHandles,
+        command: MenuCommand,
+    ) -> Result<(), ToolError> {
+        let _guard = handles
+            .call_lock
+            .lock()
+            .map_err(|_| host_unavailable("IDE host call lock is unavailable"))?;
+        if !handles.active.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(host_unavailable("IDE host is shutting down"));
+        }
+        let hwnd = main_window(handles.main_frame)?;
+        // These IDs, direct-child menu bar lookup, object type 31 and event 59
+        // are the measured 2026-11-27 path recorded in doc/abi.md/source tools.
+        let count: i32 = xcgui_call!(
+            "XWnd_GetChildCount",
+            unsafe extern "system" fn(*mut c_void) -> i32,
+            handles.main_frame
+        );
+        if !(0..=512).contains(&count) {
+            return Err(host_unavailable("IDE main window child count is invalid"));
+        }
+        let mut menu_bar: *mut c_void = core::ptr::null_mut();
+        for index in 0..count {
+            let child: *mut c_void = xcgui_call!(
+                "XWnd_GetChildByIndex",
+                unsafe extern "system" fn(*mut c_void, i32) -> *mut c_void,
+                handles.main_frame,
+                index
+            );
+            let is_element: i32 = if child.is_null() {
+                0
+            } else {
+                xcgui_call!(
+                    "XC_IsHELE",
+                    unsafe extern "system" fn(*mut c_void) -> i32,
+                    child
+                )
+            };
+            let object_type: i32 = if is_element == 0 {
+                0
+            } else {
+                xcgui_call!(
+                    "XC_GetObjectType",
+                    unsafe extern "system" fn(*mut c_void) -> i32,
+                    child
+                )
+            };
+            if is_element != 0 && object_type == 31 {
+                if !menu_bar.is_null() {
+                    return Err(host_unavailable("IDE has ambiguous direct menu bars"));
+                }
+                menu_bar = child;
+            }
+        }
+        if menu_bar.is_null() {
+            return Err(host_unavailable("IDE menu bar was not found"));
+        }
+        let id = match command {
+            MenuCommand::SaveAll => 0x16E,
+            MenuCommand::Build => 0x171,
+            MenuCommand::Rebuild => 0x174,
+            MenuCommand::BuildAll => 0x172,
+        };
+        let _ = hwnd;
+        // The C++ baseline intentionally ignores the event-handler return; the
+        // return is not documented as an acceptance/success signal.
+        let _: i32 = xcgui_call!(
+            "XEle_SendEvent",
+            unsafe extern "system" fn(*mut c_void, i32, usize, isize) -> i32,
+            menu_bar,
+            59,
+            id as usize,
+            0
+        );
+        Ok(())
+    }
+
+    pub(super) fn post_key_command(
+        handles: &HostHandles,
+        command: KeyCommand,
+    ) -> Result<(), ToolError> {
+        let _guard = handles
+            .call_lock
+            .lock()
+            .map_err(|_| host_unavailable("IDE host call lock is unavailable"))?;
+        if !handles.active.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(host_unavailable("IDE host is shutting down"));
+        }
+        let hwnd = main_window(handles.main_frame)?;
+        let key = match command {
+            KeyCommand::Build => 0x76u32,
+        };
+        let down = unsafe { PostMessageW(hwnd, 0x0100, key as usize, 1) } != 0;
+        let up = unsafe { PostMessageW(hwnd, 0x0101, key as usize, 0xC0000001u32 as isize) } != 0;
+        if !down || !up {
+            return Err(ToolError::new(
+                ErrorKind::OperationFailed,
+                "IDE key event could not be queued",
+                xcmcp_core::RetrySafety::OutcomeUnknown,
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn main_window(main_frame: *mut c_void) -> Result<*mut c_void, ToolError> {
         // SAFETY: The frame is the live XCGUI handle captured at initialization.
-        let hwnd = unsafe { XWnd_GetHWND(main_frame) };
+        let hwnd: *mut c_void = xcgui_call!(
+            "XWnd_GetHWND",
+            unsafe extern "system" fn(*mut c_void) -> *mut c_void,
+            main_frame
+        );
         let mut pid = 0;
         // SAFETY: Win32 functions validate the HWND and write one u32 PID.
         let valid = !hwnd.is_null()
@@ -341,7 +1033,7 @@ mod abi {
         data.v[0] = wide.as_ptr() as *mut c_void;
         // SAFETY: The UTF-16 buffer and Data live for the synchronous call; type
         // 2 is the measured debug_addString ABI branch.
-        unsafe { (handles.fun_set)(&mut data) };
+        unsafe { boundary::invoke(handles.fun_set, &mut data) };
         Ok(())
     }
 }
@@ -350,6 +1042,18 @@ mod abi {
 mod tests {
     use super::*;
     use core::mem::{align_of, size_of};
+    use xcmcp_core::Cancellation;
+
+    unsafe extern "system" fn unused_fun_set(_data: *mut Data) -> i32 {
+        panic!("host must not be called without a UI dispatcher")
+    }
+
+    fn test_context<'a>(cancellation: &'a Cancellation) -> ToolContext<'a> {
+        ToolContext {
+            cancellation,
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(1)),
+        }
+    }
 
     #[test]
     fn measured_x64_data_layout() {
@@ -372,5 +1076,34 @@ mod tests {
         assert_eq!(data.get(30), Some(1usize as *mut _));
         assert!(!data.put(31, core::ptr::null_mut()));
         assert_eq!(data.get(31), None);
+    }
+
+    #[test]
+    fn host_calls_stay_unavailable_without_a_real_dispatcher() {
+        let handles = unsafe {
+            HostHandles::from_init(
+                unused_fun_set as *mut core::ffi::c_void,
+                1usize as *mut _,
+                3,
+            )
+            .unwrap()
+        };
+        let host = HostContextHandle::new(handles, None);
+        let cancellation = Cancellation::default();
+        let context = test_context(&cancellation);
+        let error = host.project(&context).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::HostUnavailable);
+        assert_eq!(
+            host.import_file("C:\\test.xc", true, &context)
+                .unwrap_err()
+                .kind,
+            ErrorKind::HostUnavailable
+        );
+        assert_eq!(
+            host.send_menu_command(MenuCommand::Build, &context)
+                .unwrap_err()
+                .kind,
+            ErrorKind::HostUnavailable
+        );
     }
 }

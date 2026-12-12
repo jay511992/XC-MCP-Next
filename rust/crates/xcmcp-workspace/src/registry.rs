@@ -176,7 +176,7 @@ impl WorkspaceTools {
         context.check()?;
 
         if !dry_run && result.get("ok").and_then(Value::as_bool) != Some(false) {
-            if let Some(selected) = selection_after_success(name, values, &result)? {
+            if let Some(selected) = selection_after_success(name, &result)? {
                 self.sessions.select(&session_name, &selected)?;
             }
         }
@@ -482,16 +482,9 @@ fn nonempty_string<'a>(
     Ok(Some(value))
 }
 
-fn selection_after_success(
-    name: &str,
-    values: &Map<String, Value>,
-    result: &Value,
-) -> Result<Option<String>, ToolError> {
+fn selection_after_success(name: &str, result: &Value) -> Result<Option<String>, ToolError> {
     let candidate = match name {
-        "xcide_project_open" => result
-            .get("project_file")
-            .and_then(Value::as_str)
-            .or_else(|| values.get("project_file").and_then(Value::as_str)),
+        "xcide_project_open" => result.get("project_file").and_then(Value::as_str),
         "xcide_project_new" | "xcide_example_copy" => {
             result.get("project_file").and_then(Value::as_str)
         }

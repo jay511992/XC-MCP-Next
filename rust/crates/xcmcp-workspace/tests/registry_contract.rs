@@ -21,6 +21,7 @@ struct RecordingHost {
     current_project: Option<String>,
     calls: Mutex<Vec<RecordedCall>>,
     failure: Mutex<Option<ErrorKind>>,
+    project_open_result: Mutex<Option<Value>>,
 }
 
 impl WorkspaceHost for RecordingHost {
@@ -50,10 +51,18 @@ impl WorkspaceHost for RecordingHost {
             project: request.project.map(str::to_owned),
             session: request.session.to_owned(),
         });
-        if matches!(
-            request.tool,
-            "xcide_project_open" | "xcide_project_new" | "xcide_example_copy"
-        ) {
+        if request.tool == "xcide_project_open" {
+            if let Some(result) = self.project_open_result.lock().unwrap().clone() {
+                return Ok(result);
+            }
+            let project_file = request
+                .arguments
+                .get("project_file")
+                .and_then(Value::as_str)
+                .unwrap_or("C:/work/opened.xcproj");
+            return Ok(json!({"project_file": project_file}));
+        }
+        if matches!(request.tool, "xcide_project_new" | "xcide_example_copy") {
             let project_file = request
                 .arguments
                 .get("project_file")
@@ -163,6 +172,32 @@ fn selection_commits_only_after_success_and_explicit_scope_does_not_select() {
             .project_file
             .as_deref(),
         Some("C:/work/first.xcproj")
+    );
+}
+
+#[test]
+fn project_open_without_canonical_result_does_not_select_raw_request_path() {
+    let host = std::sync::Arc::new(RecordingHost {
+        project_open_result: Mutex::new(Some(json!({}))),
+        ..RecordingHost::default()
+    });
+    let registry = WorkspaceTools::new(host);
+    let result = call(
+        &registry,
+        "xcide_project_open",
+        json!({"project_file": "C:/requested/unverified.xcproj"}),
+    );
+
+    assert_eq!(result["ok"], false);
+    assert_eq!(result["error_code"], "operation_failed");
+    assert_eq!(result["retry_safety"], "outcome_unknown");
+    assert_eq!(
+        registry
+            .sessions()
+            .snapshot("default")
+            .unwrap()
+            .project_file,
+        None
     );
 }
 

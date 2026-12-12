@@ -2,55 +2,60 @@
 
 `xcmcp-ide-tools` owns the 30 `xc_*` names and their MCP schemas. The canonical raw JSON inventory is shared from `xcmcp-core/src/live_catalog.json` and checked against `tests/fixtures/live_tool_inventory.json` and the C++ migration manifest, including descriptions and exact schema values.
 
-## Runtime boundary
+## Compose host and runtime operations
 
-Create `LiveTools::new()` for catalog and offline filesystem use, or compose
-`LiveTools::with_host(Arc<dyn xcmcp_host_win::HostContext>)` in the plugin
-runtime. Every IDE/XCGUI operation then goes through the host's `ToolContext`
-and `UiDispatcher`; this crate never receives a raw XCGUI pointer.
+Use `LiveTools::new()` for the offline catalog/filesystem subset,
+`LiveTools::with_host(host)` for host operations without process controls, or
+`LiveTools::with_host_and_runtime(host, runtime)` for the complete live-tool
+composition. The plugin uses the third constructor. XCGUI and `funSet` work
+cross the typed `HostContext` boundary; runtime status and HTTP lifecycle cross
+`LiveRuntime`. Raw callable pointers never enter this crate.
 
-Filesystem handlers implement bounded UTF-8 reads, BOM/CRLF-preserving atomic
+The installed plugin dispatcher marshals calls to the IDE UI thread. Cancellation
+and deadlines still propagate. If a mutating call starts before cancellation,
+the result stays `OutcomeUnknown`; read back host/project state before retrying.
+
+## Paths and file behavior
+
+Project-scoped paths require a current project snapshot unless
+`allowOutsideProject=true` is supplied. Module roots use a valid explicit
+`XC_IDE_ROOT` override first, then `xcmcp_host_win::host_paths()` from the actual
+process executable and loaded plugin module; module scanning no longer depends
+on that environment variable. New source files receive the C++ BOM/CRLF
+defaults. An existing empty source file keeps no BOM or CRLF. Function scans
+read in 64 KiB chunks and check cancellation during input and matching.
+
+Filesystem handlers provide bounded UTF-8 reads, BOM/CRLF-preserving atomic
 writes, project discovery, source function scanning, tree listing, new-file
-creation, and module XML edits. Project-scoped paths require a host project
-snapshot unless `allowOutsideProject=true` is explicitly supplied. New source
-files receive the C++ BOM/CRLF defaults; an existing empty source file keeps no
-BOM or CRLF, just like any other existing file. Function scans read in 64 KiB
-chunks, checking the tool context before and after each read, and use a linear-
-time filter matcher with bounded cancellation checks. A project snapshot error
-falls back to `XC_IDE_ROOT` module roots only when the host reports
-`HostUnavailable`; cancellation and deadlines propagate to the caller.
+creation, and module XML edits. `xc_tree_probe` remains the filesystem-view
+fallback: direct XTree traversal is excluded because the documented first-child
+path has a reproducible access violation.
 
-The current plugin composition has no `UiDispatcher`. As a result, every
-otherwise-supported IDE call (project/editor/output snapshots, symbol and
-module lookup, logging, imports, save, and menu commands) returns
-`HostUnavailable` at runtime until the real IDE-thread dispatcher is
-composed. The filesystem portions run only after their required paths are
-available; `xc_new_file`, for example, needs the active project directory
-before it can create the file.
+## Implemented live responses and remaining evidence
 
-Several C++ results also require capabilities the typed boundary does not
-publish. These calls stay unavailable rather than returning partial fields,
-offline data, or fabricated success:
-
-| Tool(s) | Missing safe capability and effect |
+| Tool | Current behavior |
 |---|---|
-| `xc_status` | A composed process/transport snapshot, plugin/IDE handle values, and MCP-log counters are not available from `HostContext`; the complete C++ status object cannot be produced. |
-| `xc_parse_status`, `xc_reset_parse_count` | There is no image-identity-guarded API for the parse-count RVA. Reading status and writing zero are both unavailable. |
-| `xc_server` | Server lifecycle belongs to transport/runtime composition, not this host API; start, stop, and status are not performed here. |
-| `xc_get_dialogs` | The validated XCGUI export/signature set and bounded dialog-reader lifecycle are not available; dialog discovery remains unavailable. |
-| `xc_probe_cmd` | The host API deliberately has no arbitrary `funSet` operation or payload dump. The handler still enforces the C++ `cmd_id` range `1..21`, the verified-only default (`20`/`21`), and the exact `allow_unsafe=true` plus `confirm=I-UNDERSTAND-THE-RISK` gate; an authorized probe still returns `HostUnavailable`. |
-| `xc_build` | The C++ response includes raw `hMainFrame` and `hwnd` fields, which the safe API cannot expose. No build result is returned with missing fields. |
-| `xc_symbol` | Named lookups are wired through `HostContext::symbol` and return all six numeric and three string fields for both lookup forms. The C++ no-name response includes opaque `hEle`, which the safe API cannot represent, so no-name requests remain unavailable. |
-| `xc_goto_function` | Symbol lookup alone cannot move the caret; no measured caret-movement API exists, so the handler cannot claim navigation. |
-| `xc_read_file`, `xc_editor_set` | Known project and module-library roots can be used for path validation, but the plugin-directory root is not exposed. To access outside those known roots, pass `allowOutsideProject=true`; this matches the explicit C++ opt-out but is narrower than C++'s default allowed-root set. |
-| `xc_module_list`, `xc_module_search`, `xc_module_create` (`location=main`/`dev`) | The host API does not expose the IDE installation root. This implementation can discover `data/XC-Module*` only from `XC_IDE_ROOT`; when it is unset or has no `data` directory, library scanning/creation returns `HostUnavailable` instead of an empty result or guessed path. |
+| `xc_status` | Composes typed host diagnostics with actual transport state and bounded transcript counters. Numeric `funSet`/`hMainFrame` and current-editor `hEle` values exist only to preserve diagnostic JSON; they are not callable handles. |
+| `xc_parse_status`, `xc_reset_parse_count` | Read/reset `0x4B83EC` only when the current x64 image matches `ts=69DB26DC,image=597000` and its live memory page passes bounds/allocation/protection checks. A refused reset returns the C++ `{ok:false,wrote:false,error,ideImage,note}` shape; write/readback uncertainty is `OutcomeUnknown`. The reset has not been invoked against the user's IDE. |
+| `xc_server` | Uses its owned transport generation. Stop only requests listener shutdown from the request worker; it never joins itself. Restart retains old worker ownership for the plugin lifecycle owner to join at shutdown. |
+| `xc_build` | Posts F7 and preserves numeric `hMainFrame`/`hwnd` diagnostics plus the C++ response fields. `ok` means the message was dispatched, not that compilation succeeded. |
+| `xc_symbol` without `name` | Returns the C++ hint, current file, and numeric `hEle` diagnostic identity when an editor is open. |
+| `xc_goto_function` | Performs the type-3 symbol lookup, active-editor lookup, and `XEdit_SetCurPosEx` call from the C++ path. The checked-in C++ functional fixture expects `moved=true`; Rust still needs the same real-IDE acceptance pass. |
+| `xc_get_dialogs` | Reads same-process popups through the host's registered UI dispatcher. Native `#32770` controls and measured XCGUI control APIs are bounded; XMsg's private body is read only when the exact XCGUI PE identity, instruction bytes, object registry identity, and string bounds match. Rust has an isolated native-dialog message-loop test; its XCGUI body and full IDE behavior still need controlled IDE acceptance. |
+| `xc_probe_cmd` | Applies the C++ range and confirmation preflight but never invokes `funSet`: the `task_plug`/`task_plug_string` payload, results, and side effects are not established. Identify those branches in the exact IDE build before any isolated call is considered. |
 
-Output clearing remains read-only and reports `cleared:false`, matching the
-established safety rule that `XEdit_SetText` is destructive. Once composed,
-`xc_save_all`, `xc_menu_cmd` and import/open operations report dispatch or
-import acceptance only, not save/build completion. A timeout or cancellation
-racing a mutating host call keeps the host adapter's `OutcomeUnknown` retry
-safety; callers should read back project/output state before retrying.
+Rust does not create the visible `src/mcp_log.cpp` pane. Transport records
+accepted HTTP requests in a bounded in-memory summary: at most 4,096 pending
+rows, with `mcpLogExchanges` counting accepted exchanges and
+`mcpLogDropped` counting rows evicted on overflow. `mcpLogPane` and
+`mcpLogVisible` are false, `mcpLogRows` and `mcpLogLines` are zero, and
+`mcpLogPending` is the current retained-row count.
+
+`xc_get_output` remains read-only and reports `cleared:false`. The XCGUI
+`XEdit_SetText` path is excluded because it is proven destructive; `xc_editor_set`
+writes the file while preserving BOM/CRLF instead. `xc_save_all`, `xc_menu_cmd`,
+and import/open operations report dispatch or import acceptance, not completed
+save/build work.
 
 ## Verification
 
@@ -62,7 +67,8 @@ cargo test -p xcmcp-ide-tools --offline
 cargo clippy -p xcmcp-ide-tools --all-targets --offline -- -D warnings
 ```
 
-The tests compare all 30 names, descriptions and schemas to the checked-in C++
-inventory and replay deterministic MCP/error-envelope fixtures without
-launching the IDE. They do not establish behavior inside a real IDE; that
-requires composing a dispatcher and loading the produced plugin.
+Catalog tests compare all 30 names, descriptions, and schemas to the C++
+inventory. Focused handler tests cover live result fields, error/cancel
+semantics, and no-name symbol response; host-win also reads an isolated native
+dialog on a real Windows message loop. The Rust XCGUI dialog path, live IDE
+tool behavior, and unload behavior still require controlled IDE acceptance.

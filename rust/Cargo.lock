@@ -106,3 +106,10 @@ version = "0.1.0"
 dependencies = [
  "xcmcp-core",
 ]
+
+[[package]]
+name = "xcmcp-workspace"
+version = "0.1.0"
+dependencies = [
+ "xcmcp-core",
+]

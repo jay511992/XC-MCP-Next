@@ -4,6 +4,7 @@ members = [
     "crates/xcmcp-core",
     "crates/xcmcp-plugin",
     "crates/xcmcp-mcp",
+    "crates/xcmcp-ide-tools",
 ]
 
 [workspace.package]

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/xcmcp-core",
     "crates/xcmcp-plugin",
+    "crates/xcmcp-mcp",
 ]
 
 [workspace.package]

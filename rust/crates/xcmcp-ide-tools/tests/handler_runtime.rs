@@ -524,6 +524,95 @@ fn editor_set_keeps_the_cpp_result_fields() {
 }
 
 #[test]
+fn editor_set_applies_source_defaults_only_to_files_that_could_not_be_opened() {
+    let project = TempDirectory::new();
+    let host = Arc::new(FakeHost::new(&project.0.to_string_lossy()));
+    let tools = LiveTools::with_host(host);
+    let cancellation = Cancellation::default();
+    let mut with_bom_and_crlf = vec![0xef, 0xbb, 0xbf];
+    with_bom_and_crlf.extend_from_slice(b"new\r\n");
+    let mut with_bom = vec![0xef, 0xbb, 0xbf];
+    with_bom.extend_from_slice(b"new\n");
+
+    let cases = [
+        ("existing-empty.xc", Some(&b""[..]), None, &b"new\n"[..]),
+        ("missing.xc", None, None, &with_bom_and_crlf[..]),
+        (
+            "empty-override.xh",
+            Some(&b""[..]),
+            Some(true),
+            &with_bom[..],
+        ),
+        ("missing-override.cpp", None, Some(false), &b"new\r\n"[..]),
+        (
+            "existing-encoded.cc",
+            Some(&b"\xef\xbb\xbfold\r\n"[..]),
+            None,
+            &with_bom_and_crlf[..],
+        ),
+    ];
+
+    for (name, initial, bom, expected) in cases {
+        let path = project.0.join(name);
+        if let Some(initial) = initial {
+            std::fs::write(&path, initial).unwrap();
+        }
+        let mut arguments = json!({"path":path.to_string_lossy(),"text":"new\n"});
+        if let Some(bom) = bom {
+            arguments["bom"] = json!(bom);
+        }
+
+        let result = call_json(
+            &tools,
+            "xc_editor_set",
+            &arguments.to_string(),
+            &cancellation,
+        );
+
+        assert_eq!(result["ok"], true, "{name}");
+        assert_eq!(std::fs::read(path).unwrap(), expected, "{name}");
+    }
+}
+
+#[test]
+fn list_functions_scans_utf8_source_and_accepts_cancellation_only_context() {
+    let project = TempDirectory::new();
+    let source = project.0.join("functions.xc");
+    let mut bytes = vec![0xef, 0xbb, 0xbf];
+    bytes.extend_from_slice("函数 foo()\r\n函数 bar()\r\n".as_bytes());
+    std::fs::write(&source, bytes).unwrap();
+    let tools = LiveTools::new();
+    let cancellation = Cancellation::default();
+    let context = ToolContext {
+        cancellation: &cancellation,
+        deadline: None,
+    };
+
+    let output = tools
+        .call_json(
+            "xc_list_functions",
+            &json!({"root":project.0.to_string_lossy()}).to_string(),
+            &context,
+        )
+        .unwrap();
+    let result: Value = serde_json::from_str(&output).unwrap();
+
+    assert_eq!(
+        result,
+        json!({
+            "ok": true,
+            "root": project.0.to_string_lossy(),
+            "count": 2,
+            "files_scanned": 1,
+            "functions": [
+                {"name":"foo","file":"functions.xc","line":1},
+                {"name":"bar","file":"functions.xc","line":2}
+            ]
+        })
+    );
+}
+
+#[test]
 fn project_lookup_cancellation_is_not_rewritten_as_host_unavailable() {
     let project = TempDirectory::new();
     let mut fake = FakeHost::new(&project.0.to_string_lossy());
@@ -547,6 +636,40 @@ fn project_lookup_cancellation_is_not_rewritten_as_host_unavailable() {
     assert_eq!(error.kind, ErrorKind::Cancelled);
     assert_eq!(error.retry_safety, RetrySafety::OutcomeUnknown);
     assert_eq!(host.calls.lock().unwrap().as_slice(), ["project"]);
+}
+
+#[test]
+fn scoped_path_propagates_project_snapshot_errors_other_than_host_unavailable() {
+    let project = TempDirectory::new();
+    for kind in [
+        ErrorKind::Cancelled,
+        ErrorKind::TimedOut,
+        ErrorKind::OperationFailed,
+    ] {
+        let mut fake = FakeHost::new(&project.0.to_string_lossy());
+        fake.project_error = Some(ToolError::new(
+            kind,
+            "project snapshot failed",
+            RetrySafety::OutcomeUnknown,
+        ));
+        let host = Arc::new(fake);
+        let tools = LiveTools::with_host(host.clone());
+        let cancellation = Cancellation::default();
+        let path = project.0.join("scoped.xc");
+
+        let error = tools
+            .call_json(
+                "xc_editor_set",
+                &json!({"path":path.to_string_lossy(),"text":"new\n"}).to_string(),
+                &context(&cancellation),
+            )
+            .unwrap_err();
+
+        assert_eq!(error.kind, kind);
+        assert_eq!(error.message, "project snapshot failed");
+        assert_eq!(host.calls.lock().unwrap().as_slice(), ["project"]);
+        assert!(!path.exists());
+    }
 }
 
 #[test]

@@ -18,6 +18,7 @@ const LIVE_TOOL_CATALOG: &str = include_str!("catalog.json");
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_OUTPUT_CHARS: usize = 60_000;
 const DEFAULT_OUTPUT_LINES: usize = 200;
+const FUNCTION_SCAN_CHECK_BYTES: usize = 16 * 1024;
 
 /// Registry for the canonical 30 live tools.
 pub struct LiveTools {
@@ -504,6 +505,7 @@ impl LiveTools {
         let directory = match fs::read_dir(&root) {
             Ok(directory) => directory,
             Err(_) => {
+                context.check()?;
                 return Ok(
                     json!({"ok":true,"root":root.to_string_lossy(),"count":0,"files_scanned":0,"functions":[]}),
                 );
@@ -520,14 +522,25 @@ impl LiveTools {
             {
                 continue;
             }
-            let content = match read_bounded(&path).and_then(|raw| {
-                String::from_utf8(if raw.starts_with(&[0xef, 0xbb, 0xbf]) {
-                    raw[3..].to_vec()
-                } else {
-                    raw
-                })
-                .map_err(|_| operation("文件不是有效的 UTF-8 文本"))
-            }) {
+            context.check()?;
+            let read_result = read_bounded(&path);
+            context.check()?;
+            let raw = match read_result {
+                Ok(raw) => raw,
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error.message);
+                    }
+                    continue;
+                }
+            };
+            let content = String::from_utf8(if raw.starts_with(&[0xef, 0xbb, 0xbf]) {
+                raw[3..].to_vec()
+            } else {
+                raw
+            })
+            .map_err(|_| operation("文件不是有效的 UTF-8 文本"));
+            let content = match content {
                 Ok(content) => content,
                 Err(error) => {
                     if first_error.is_none() {
@@ -537,43 +550,20 @@ impl LiveTools {
                 }
             };
             files_scanned += 1;
-            for (line_no, line) in content.lines().enumerate() {
-                let Some(index) = line.find("函数") else {
-                    continue;
-                };
-                let bytes = line.as_bytes();
-                let mut start = index + "函数".len();
-                while start < bytes.len() && matches!(bytes[start], b' ' | b'\t') {
-                    start += 1;
-                }
-                let mut end = start;
-                while end < bytes.len() && !matches!(bytes[end], b'(' | b' ' | b'\t') {
-                    end += 1;
-                }
-                let first = &line[start..end];
-                let mut name_start = end;
-                while name_start < bytes.len() && matches!(bytes[name_start], b' ' | b'\t') {
-                    name_start += 1;
-                }
-                let candidate = if name_start < bytes.len() && bytes[name_start] != b'(' {
-                    let mut name_end = name_start;
-                    while name_end < bytes.len() && !matches!(bytes[name_end], b'(' | b' ' | b'\t')
-                    {
-                        name_end += 1;
-                    }
-                    &line[name_start..name_end]
-                } else {
-                    first
-                };
-                if !candidate.is_empty() && (filter.is_empty() || candidate.contains(filter)) {
-                    functions.push(json!({"name":candidate,"file":path.file_name().unwrap_or_default().to_string_lossy(),"line":line_no+1}));
-                }
+            let file_name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            for (name, line_no) in scan_function_lines(&content, filter, || context.check())? {
+                functions.push(json!({"name":name,"file":file_name,"line":line_no}));
             }
         }
         let mut result = json!({"ok":true,"root":root.to_string_lossy(),"count":functions.len(),"files_scanned":files_scanned,"functions":functions});
         if let Some(error) = first_error {
             result["first_error"] = Value::String(error);
         }
+        context.check()?;
         Ok(result)
     }
 
@@ -1399,13 +1389,16 @@ impl LiveTools {
             return Ok(path);
         }
         let mut roots = Vec::new();
-        if let Ok(project) = self
+        match self
             .host("project root")
             .and_then(|host| host.project(context))
         {
-            if !project.directory.is_empty() {
+            Ok(project) if !project.directory.is_empty() => {
                 roots.push(PathBuf::from(project.directory));
             }
+            Ok(_) => {}
+            Err(error) if error.kind == ErrorKind::HostUnavailable => {}
+            Err(error) => return Err(error),
         }
         if let Some(ide_root) = std::env::var_os("XC_IDE_ROOT").map(PathBuf::from) {
             let data = ide_root.join("data");
@@ -1826,25 +1819,200 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, ToolError> {
     }
     fs::read(path).map_err(io_error)
 }
+fn scan_function_lines(
+    content: &str,
+    filter: &str,
+    mut check: impl FnMut() -> Result<(), ToolError>,
+) -> Result<Vec<(String, usize)>, ToolError> {
+    const FUNCTION_MARKER: &str = "函数";
+    let mut functions = Vec::new();
+    let mut line_start = 0;
+    let mut line_number = 1;
+    let mut marker_start = None;
+    let mut chunk_start = 0;
+
+    while chunk_start < content.len() {
+        check()?;
+        let mut chunk_end = (chunk_start + FUNCTION_SCAN_CHECK_BYTES).min(content.len());
+        while !content.is_char_boundary(chunk_end) {
+            chunk_end -= 1;
+        }
+
+        let mut segment_start = chunk_start;
+        while segment_start < chunk_end {
+            let newline = content[segment_start..chunk_end]
+                .find('\n')
+                .map(|offset| segment_start + offset);
+            let segment_end = newline.unwrap_or(chunk_end);
+
+            if marker_start.is_none() {
+                let mut search_start = segment_start
+                    .saturating_sub(FUNCTION_MARKER.len().saturating_sub(1))
+                    .max(line_start);
+                while !content.is_char_boundary(search_start) {
+                    search_start -= 1;
+                }
+                if let Some(offset) = content[search_start..segment_end].find(FUNCTION_MARKER) {
+                    marker_start = Some(search_start + offset);
+                }
+            }
+
+            if let Some(newline) = newline {
+                let mut line_end = newline;
+                if line_end > line_start && content.as_bytes()[line_end - 1] == b'\r' {
+                    line_end -= 1;
+                }
+                push_function_line(
+                    &content[line_start..line_end],
+                    line_number,
+                    marker_start.map(|marker_start| marker_start - line_start),
+                    filter,
+                    &mut functions,
+                    &mut check,
+                )?;
+                line_start = newline + 1;
+                line_number += 1;
+                marker_start = None;
+                segment_start = line_start;
+            } else {
+                break;
+            }
+        }
+        chunk_start = chunk_end;
+    }
+
+    if line_start < content.len() {
+        push_function_line(
+            &content[line_start..],
+            line_number,
+            marker_start.map(|marker_start| marker_start - line_start),
+            filter,
+            &mut functions,
+            &mut check,
+        )?;
+    }
+    check()?;
+    Ok(functions)
+}
+
+fn push_function_line(
+    line: &str,
+    line_number: usize,
+    marker_start: Option<usize>,
+    filter: &str,
+    functions: &mut Vec<(String, usize)>,
+    check: &mut impl FnMut() -> Result<(), ToolError>,
+) -> Result<(), ToolError> {
+    let Some(marker_start) = marker_start else {
+        return Ok(());
+    };
+    let candidate = function_name(line, marker_start, check)?;
+    if let Some(candidate) = candidate {
+        if filter.is_empty() || contains_with_check(candidate, filter, check)? {
+            functions.push((candidate.to_owned(), line_number));
+        }
+    }
+    Ok(())
+}
+
+fn function_name<'a>(
+    line: &'a str,
+    marker_start: usize,
+    check: &mut impl FnMut() -> Result<(), ToolError>,
+) -> Result<Option<&'a str>, ToolError> {
+    let bytes = line.as_bytes();
+    let start = advance_while(
+        bytes,
+        marker_start + "函数".len(),
+        |byte| matches!(byte, b' ' | b'\t'),
+        check,
+    )?;
+    let end = advance_while(
+        bytes,
+        start,
+        |byte| !matches!(byte, b'(' | b' ' | b'\t'),
+        check,
+    )?;
+    let name_start = advance_while(bytes, end, |byte| matches!(byte, b' ' | b'\t'), check)?;
+    let candidate = if name_start < bytes.len() && bytes[name_start] != b'(' {
+        let name_end = advance_while(
+            bytes,
+            name_start,
+            |byte| !matches!(byte, b'(' | b' ' | b'\t'),
+            check,
+        )?;
+        &line[name_start..name_end]
+    } else {
+        &line[start..end]
+    };
+    Ok((!candidate.is_empty()).then_some(candidate))
+}
+
+fn advance_while(
+    bytes: &[u8],
+    mut index: usize,
+    mut matches: impl FnMut(u8) -> bool,
+    check: &mut impl FnMut() -> Result<(), ToolError>,
+) -> Result<usize, ToolError> {
+    let mut checked_at = index;
+    while index < bytes.len() && matches(bytes[index]) {
+        if index - checked_at >= FUNCTION_SCAN_CHECK_BYTES {
+            check()?;
+            checked_at = index;
+        }
+        index += 1;
+    }
+    Ok(index)
+}
+
+fn contains_with_check(
+    haystack: &str,
+    needle: &str,
+    check: &mut impl FnMut() -> Result<(), ToolError>,
+) -> Result<bool, ToolError> {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return Ok(true);
+    }
+    if haystack.len() < needle.len() {
+        return Ok(false);
+    }
+    let search_end = haystack.len() - needle.len() + 1;
+    let mut search_start = 0;
+    while search_start < search_end {
+        check()?;
+        let chunk_end = (search_start + FUNCTION_SCAN_CHECK_BYTES).min(search_end);
+        let overlap_end = chunk_end + needle.len() - 1;
+        if haystack[search_start..overlap_end]
+            .windows(needle.len())
+            .any(|window| window == needle)
+        {
+            return Ok(true);
+        }
+        search_start = chunk_end;
+    }
+    Ok(false)
+}
+
 fn encode_for_existing(
     path: &Path,
     text: &str,
     bom_override: Option<bool>,
 ) -> Result<(Vec<u8>, bool, bool), ToolError> {
-    let existing = if path.exists() {
-        let mut existing = Vec::with_capacity(8191);
-        fs::File::open(path)
-            .map_err(io_error)?
-            .take(8191)
-            .read_to_end(&mut existing)
-            .map_err(io_error)?;
-        existing
-    } else {
-        Vec::new()
+    let mut existing = Vec::with_capacity(8191);
+    let opened = match fs::File::open(path) {
+        Ok(file) => {
+            file.take(8191)
+                .read_to_end(&mut existing)
+                .map_err(io_error)?;
+            true
+        }
+        Err(_) => false,
     };
     let mut bom = existing.starts_with(&[0xef, 0xbb, 0xbf]);
     let mut crlf = existing.windows(2).any(|window| window == b"\r\n");
-    if existing.is_empty()
+    if !opened
         && matches!(
             path.extension().and_then(|e| e.to_str()),
             Some("xc" | "xh" | "xcs" | "h" | "hpp" | "cpp" | "cc")
@@ -2388,6 +2556,40 @@ fn json_map(value: Value) -> Map<String, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn function_scanning_keeps_filter_and_crlf_line_numbers() {
+        let content = "// 注释\r\n函数 foo()\r\n函数 bar()\n";
+        let functions = scan_function_lines(content, "bar", || Ok(())).unwrap();
+
+        assert_eq!(functions, vec![(String::from("bar"), 3)]);
+    }
+
+    #[test]
+    fn function_scanning_propagates_cancellation_and_deadline_mid_file() {
+        let content = "x".repeat(FUNCTION_SCAN_CHECK_BYTES * 4);
+        for kind in [ErrorKind::Cancelled, ErrorKind::TimedOut] {
+            let mut checks = 0;
+            let error = scan_function_lines(&content, "", || {
+                checks += 1;
+                if checks == 3 {
+                    Err(ToolError::new(
+                        kind,
+                        "scan interrupted",
+                        RetrySafety::OutcomeUnknown,
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+
+            assert_eq!(error.kind, kind);
+            assert_eq!(error.message, "scan interrupted");
+            assert_eq!(checks, 3);
+        }
+    }
+
     #[test]
     fn catalog_is_json_and_has_the_expected_count() {
         let tools: Vec<Value> = serde_json::from_str(LIVE_TOOL_CATALOG).unwrap();

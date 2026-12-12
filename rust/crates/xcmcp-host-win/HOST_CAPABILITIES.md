@@ -68,6 +68,27 @@ real dispatcher is installed. Filesystem-only work does not need a host API.
 | `xc_module_list`, `xc_module_search`, `xc_module_add`, `xc_module_remove`, `xc_module_create` | Filesystem/XML module-library operations in `src/tools.cpp`; no IDE host call to add here. |
 | `xc_server`, `xc_probe_cmd` | `xc_server` controls the MCP server and belongs to transport/runtime composition, not this host adapter. `xc_probe_cmd` deliberately accepts unverified ABI branches behind a dangerous confirmation; host-win does not expose arbitrary `funSet` types, so this operation is unsupported. |
 
+### `xc_symbol` record fields
+
+Types 3 and 4 write a 48-byte record inline at `&Data.v[1]` and `&Data.v[2]`,
+respectively. `SymbolInfo` maps that record to the established `xc_symbol`
+field names as follows:
+
+| `SymbolInfo` field | `xc_symbol` JSON key | Inline record offset |
+|---|---|---:|
+| `kind` | `symbol_type` | `0x00` |
+| `line` | `lineno` | `0x04` |
+| `column` | `col1` | `0x08` |
+| `end_column` | `col2` | `0x0c` |
+| `extra1` | `extra1` | `0x10` |
+| `extra2` | `extra2` | `0x14` |
+| `name` | `name` | `0x18` pointer |
+| `alias` | `alias` | `0x20` pointer |
+| `file` | `file` | `0x28` pointer |
+
+The three string fields are copied from borrowed UTF-16 pointers immediately,
+with bounds of 4,096 units for `name` and `alias` and 32,768 units for `file`.
+
 `src/mcp_log.cpp`'s separate MCP transcript pane is not part of `xc_ide_log`:
 it registers a `bindEvent` callback for event 11, creates a pane/editor, and
 queues private-window messages before calling XCGUI on the UI thread. That

@@ -4,14 +4,59 @@
 raw XCGUI handle. `HostElement` and `MainWindow` are opaque null-check-only
 tokens; no operation accepts a retained token as a handle. Every IDE/XCGUI
 action is queued through `UiDispatcher`.
-Plugin composition currently installs no dispatcher, so these methods correctly
-return `HostUnavailable` until an IDE-thread dispatcher is connected. The
-dispatcher must execute each operation synchronously on the IDE UI thread (or
-inline when already there), observe the `ToolContext` deadline and cancellation,
-cancel work that has not started, and return
-`OutcomeUnknown` when a timeout/cancellation races an operation that may have
-started. A result after a mutating call is not proof that a caller-side timeout
-rolled the operation back.
+`UiThreadDispatcher::install` now publishes the concrete Windows dispatcher;
+`xcmcp-plugin` still passes `None` until the separate composition change wires
+it in. Until then, host calls continue to return `HostUnavailable`.
+
+## Install and stop the UI dispatcher
+
+Call `UiThreadDispatcher::install` from the plugin initialization thread with
+the validated `HostHandles`. It obtains the native HWND through the measured
+XCGUI adapter, confirms that the HWND belongs to the current process and thread,
+and creates a message-only window only after those checks pass. It returns the
+trait object for `HostContextHandle` plus a distinct lifecycle handle:
+
+```rust
+let (dispatcher, ui_shutdown) = UiThreadDispatcher::install(&handles)?;
+let host = HostContextHandle::new(handles, Some(dispatcher));
+
+// Plugin unload: stop UI work before invalidating host handles.
+ui_shutdown.shutdown()?;
+host.invalidate();
+```
+
+Dispatch calls run inline on the UI thread or post to its message queue from a
+worker. At most 32 requests may be queued; a full queue returns
+`HostUnavailable`. The `UiDispatcher::dispatch` callback is `Send` so the
+borrowed operation can be accessed safely on the UI thread. The compatibility
+`HostContext::dispatch_ui` path accepts non-`Send` callbacks only when already
+on the UI thread; worker callers that need marshalling should use
+`dispatch_ui_send`.
+
+Queued work is removed on cancellation, deadline expiry, or shutdown before
+its callback starts. A callback that has begun is allowed to finish; the
+dispatcher keeps its caller blocked so the borrowed operation cannot outlive
+its stack frame. If cancellation or a deadline expires after it starts, the
+result is `Cancelled` or `TimedOut` with `OutcomeUnknown`. `deadline: None`
+continues to mean cancellation-only. Shutdown rejects new work, wakes queued
+callers, waits for started work, then destroys the message-only window on its
+owning UI thread. A shutdown call made reentrantly from inside a callback
+returns `HostUnavailable`; call it again after that callback unwinds before
+unloading the plugin.
+
+The Windows message-loop tests exercise inline dispatch, worker marshalling,
+queued cancellation/deadline, queued shutdown, the 32-request limit, timeout
+after a started callback, and rejection after shutdown. These tests use real
+Win32 windows and `GetMessageW`/`DispatchMessageW`, not a fake dispatcher.
+
+## Live health metadata
+
+`HostContext::metadata` reads the checked numeric HWND plus current project
+file, directory, and name together in one UI dispatch. Composition can map
+these values to `xcmcp_transport::HostMetadata`; the HWND is a `u64` solely for
+health/instance metadata and is not accepted as a callable host or tool-result
+handle. `HostContext::project` and `HostContext::main_window` remain dispatched
+through the same installed dispatcher.
 
 `ToolContext::deadline` is optional: `None` means the call has no deadline and
 still observes cancellation; `Some(instant)` adds deadline enforcement. The
@@ -105,8 +150,10 @@ shortcut. Correspondingly, host-win does not yet supply `xc_status`'s
 
 ## Explicitly unsupported pending evidence or composition
 
-- No runtime UI dispatch is installed. Do not call host APIs directly from
-  request workers or treat the six-second host-ready delay as UI readiness.
+- The Rust plugin composition still installs no runtime UI dispatcher. Do not
+  call host APIs directly from request workers or treat the six-second
+  host-ready delay as UI readiness; install the dispatcher using the API above
+  before enabling UI tools.
 - `xc_reset_parse_count` needs an approved, version/image-guarded write contract;
   its current C++ RVA is not a portable or measured host ABI.
 - `xc_goto_function` needs a tested caret-position call and real UI-thread

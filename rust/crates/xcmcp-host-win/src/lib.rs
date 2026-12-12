@@ -9,6 +9,9 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use xcmcp_core::{ErrorKind, ToolContext, ToolError};
 
+mod ui_dispatch;
+pub use ui_dispatch::{UiDispatcherShutdown, UiThreadDispatcher};
+
 pub const EVENT_CREATE_VIEW: i32 = 11;
 pub const PANE_FILEVIEW: i32 = 1001;
 pub const PANE_OUTPUT_DEBUG: i32 = 1012;
@@ -86,6 +89,16 @@ pub struct ProjectInfo {
     pub name: String,
     pub file: String,
     pub directory: String,
+}
+
+/// Live health metadata copied on the IDE UI thread. `hwnd` is an integer for
+/// instance metadata only; it is not accepted by host calls or tool results.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostMetadata {
+    pub hwnd: u64,
+    pub project_file: String,
+    pub project_dir: String,
+    pub project_name: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -230,6 +243,7 @@ pub struct HostHandles {
     fun_set: FunSet,
     main_frame: *mut core::ffi::c_void,
     version: i32,
+    init_thread_id: u32,
     call_lock: std::sync::Mutex<()>,
     active: std::sync::atomic::AtomicBool,
 }
@@ -253,6 +267,7 @@ impl HostHandles {
             fun_set,
             main_frame,
             version,
+            init_thread_id: ui_dispatch::current_thread_id(),
             call_lock: std::sync::Mutex::new(()),
             active: std::sync::atomic::AtomicBool::new(true),
         })
@@ -285,6 +300,11 @@ impl HostHandles {
     }
 
     fn main_window(&self) -> Result<*mut core::ffi::c_void, ToolError> {
+        if ui_dispatch::current_thread_id() != self.init_thread_id {
+            return Err(host_unavailable(
+                "IDE main window can only be queried on the plugin initialization thread",
+            ));
+        }
         let _guard = self
             .call_lock
             .lock()
@@ -320,6 +340,23 @@ pub trait HostContext: Send + Sync {
         operation: &mut dyn FnMut() -> Result<(), ToolError>,
         context: &ToolContext<'_>,
     ) -> Result<(), ToolError>;
+    /// Send-capable variant for callers that need to marshal a borrowed
+    /// operation from a request worker to the UI thread. Existing host adapters
+    /// may use the default implementation when they already dispatch safely.
+    fn dispatch_ui_send(
+        &self,
+        operation: &mut (dyn FnMut() -> Result<(), ToolError> + Send),
+        context: &ToolContext<'_>,
+    ) -> Result<(), ToolError> {
+        self.dispatch_ui(operation, context)
+    }
+    /// Returns current, dispatch-routed health metadata without exposing a raw
+    /// callable handle. Test adapters may leave this unavailable by default.
+    fn metadata(&self, _context: &ToolContext<'_>) -> Result<HostMetadata, ToolError> {
+        Err(host_unavailable(
+            "live host metadata is unavailable from this adapter",
+        ))
+    }
     fn pane_handle(
         &self,
         pane_id: i32,
@@ -377,12 +414,20 @@ pub struct HostContextHandle {
 }
 
 pub trait UiDispatcher: Send + Sync {
-    /// Queue work onto the IDE UI thread; if invoked from that thread, run it
-    /// inline. Never block the UI thread on a queued operation that needs it.
-    /// Stop queued work when its cancellation/deadline expires and return
-    /// `HostUnavailable` on unload. If a mutation started before timeout, return
-    /// `OutcomeUnknown`; a timeout never implies rollback.
+    /// Queue a `Send` operation onto the IDE UI thread; if invoked from that
+    /// thread, run it inline. Never block the UI thread on queued work. Queued
+    /// work is removed on cancellation, deadline or shutdown. Once it starts,
+    /// the caller waits for the borrowed operation to finish before returning;
+    /// cancellation/deadline after that point is `OutcomeUnknown`.
     fn dispatch(
+        &self,
+        operation: &mut (dyn FnMut() -> Result<(), ToolError> + Send),
+        context: &ToolContext<'_>,
+    ) -> Result<(), ToolError>;
+
+    /// Run a non-`Send` callback only when already on the UI thread. It cannot
+    /// be safely moved to another thread, so worker-thread callers are rejected.
+    fn dispatch_local(
         &self,
         operation: &mut dyn FnMut() -> Result<(), ToolError>,
         context: &ToolContext<'_>,
@@ -404,8 +449,11 @@ impl HostContextHandle {
     fn dispatch_result<T>(
         &self,
         context: &ToolContext<'_>,
-        operation: &mut dyn FnMut() -> Result<T, ToolError>,
-    ) -> Result<T, ToolError> {
+        operation: &mut (dyn FnMut() -> Result<T, ToolError> + Send),
+    ) -> Result<T, ToolError>
+    where
+        T: Send,
+    {
         context.check()?;
         let dispatcher = self
             .dispatcher
@@ -438,8 +486,41 @@ impl HostContext for HostContextHandle {
             .dispatcher
             .as_ref()
             .ok_or_else(|| host_unavailable("IDE UI-thread dispatcher is not installed"))?;
+        dispatcher.dispatch_local(operation, context)?;
+        context.check()
+    }
+    fn dispatch_ui_send(
+        &self,
+        operation: &mut (dyn FnMut() -> Result<(), ToolError> + Send),
+        context: &ToolContext<'_>,
+    ) -> Result<(), ToolError> {
+        context.check()?;
+        let dispatcher = self
+            .dispatcher
+            .as_ref()
+            .ok_or_else(|| host_unavailable("IDE UI-thread dispatcher is not installed"))?;
         dispatcher.dispatch(operation, context)?;
         context.check()
+    }
+    fn metadata(&self, context: &ToolContext<'_>) -> Result<HostMetadata, ToolError> {
+        self.dispatch_result(context, &mut || {
+            let hwnd = self.handles.main_window()? as usize as u64;
+            #[cfg(windows)]
+            {
+                let project = abi::project(&self.handles)?;
+                Ok(HostMetadata {
+                    hwnd,
+                    project_file: project.file,
+                    project_dir: project.directory,
+                    project_name: project.name,
+                })
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = hwnd;
+                Err(host_unavailable("Windows IDE host is unavailable"))
+            }
+        })
     }
     fn pane_handle(
         &self,
@@ -454,12 +535,12 @@ impl HostContext for HostContextHandle {
         let mut result = None;
         let mut operation = || {
             result = NonNull::new(self.handles.call_pane(pane_id)?)
-                .map(|pointer| HostElement(pointer.as_ptr()));
+                .map(|pointer| pointer.as_ptr() as usize);
             Ok(())
         };
         dispatcher.dispatch(&mut operation, context)?;
         context.check()?;
-        Ok(result)
+        Ok(result.map(|pointer| HostElement(pointer as *mut _)))
     }
     fn log(&self, message: &str, context: &ToolContext<'_>) -> Result<(), ToolError> {
         #[cfg(windows)]
@@ -473,7 +554,10 @@ impl HostContext for HostContextHandle {
         }
     }
     fn main_window(&self, context: &ToolContext<'_>) -> Result<MainWindow, ToolError> {
-        self.dispatch_result(context, &mut || self.handles.main_window().map(MainWindow))
+        self.dispatch_result(context, &mut || {
+            self.handles.main_window().map(|window| window as usize)
+        })
+        .map(|window| MainWindow(window as *mut _))
     }
 
     fn project(&self, context: &ToolContext<'_>) -> Result<ProjectInfo, ToolError> {

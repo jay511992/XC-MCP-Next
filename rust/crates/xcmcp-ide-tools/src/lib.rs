@@ -330,12 +330,33 @@ impl LiveTools {
                 "xc_symbol without name cannot preserve the C++ hEle field",
             ));
         }
-        // Leave this unwired until the host producer's inline record decoder
-        // and the two additional integer fields have been reviewed/integrated.
-        let _ = (name, location, context);
-        Err(host_unavailable(
-            "xc_symbol awaits the reviewed typed inline-record result (all six integers and three strings)",
-        ))
+        let symbol = match self.host("xc_symbol")?.symbol(name, location, context) {
+            Ok(symbol) => symbol,
+            Err(error)
+                if error.kind == ErrorKind::OperationFailed
+                    && error.message == "IDE symbol was not found" =>
+            {
+                let message = if location.is_some() {
+                    "getSymbolEx 未找到匹配符号"
+                } else {
+                    "getSymbol 未找到该符号"
+                };
+                return Ok(business_error(message));
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(json!({
+            "ok": true,
+            "symbol_type": symbol.kind,
+            "lineno": symbol.line,
+            "col1": symbol.column,
+            "col2": symbol.end_column,
+            "extra1": symbol.extra1,
+            "extra2": symbol.extra2,
+            "name": symbol.name,
+            "alias": symbol.alias,
+            "file": symbol.file
+        }))
     }
 
     fn editor_set(

@@ -12,6 +12,8 @@ use xcmcp_ide_tools::LiveTools;
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+type SymbolQuery = (String, Option<(String, i32)>);
+
 struct TempDirectory(PathBuf);
 
 impl TempDirectory {
@@ -33,6 +35,8 @@ impl Drop for TempDirectory {
 struct FakeHost {
     project: ProjectInfo,
     project_error: Option<ToolError>,
+    symbol_result: Result<xcmcp_host_win::SymbolInfo, ToolError>,
+    symbol_queries: Mutex<Vec<SymbolQuery>>,
     dispatches: AtomicUsize,
     calls: Mutex<Vec<String>>,
     menu_commands: Mutex<Vec<MenuCommand>>,
@@ -50,6 +54,18 @@ impl FakeHost {
                 directory: project_dir.into(),
             },
             project_error: None,
+            symbol_result: Ok(xcmcp_host_win::SymbolInfo {
+                kind: 7,
+                line: 23,
+                column: 4,
+                end_column: 19,
+                extra1: -2,
+                extra2: 11,
+                name: "Widget".into(),
+                alias: "widget_alias".into(),
+                file: "src/widget.xc".into(),
+            }),
+            symbol_queries: Mutex::new(Vec::new()),
             dispatches: AtomicUsize::new(0),
             calls: Mutex::new(Vec::new()),
             menu_commands: Mutex::new(Vec::new()),
@@ -123,16 +139,15 @@ impl HostContext for FakeHost {
 
     fn symbol(
         &self,
-        _name: &str,
-        _location: Option<(&str, i32)>,
+        name: &str,
+        location: Option<(&str, i32)>,
         context: &ToolContext<'_>,
     ) -> Result<xcmcp_host_win::SymbolInfo, ToolError> {
+        let name = name.to_owned();
+        let location = location.map(|(path, lineno)| (path.to_owned(), lineno));
         self.route("symbol", context, || {
-            Err(ToolError::new(
-                ErrorKind::OperationFailed,
-                "fake symbol not found",
-                RetrySafety::SafeToRetry,
-            ))
+            self.symbol_queries.lock().unwrap().push((name, location));
+            self.symbol_result.clone()
         })
     }
 
@@ -314,6 +329,140 @@ fn output_tail_keeps_the_cpp_tail_semantics() {
     assert_eq!(result["text"], "second\nthird\n");
     assert_eq!(result["length"], 19);
     assert_eq!(result["cleared"], false);
+}
+
+#[test]
+fn symbol_handler_uses_both_lookup_slots_and_maps_complete_record() {
+    let project = TempDirectory::new();
+    let host = Arc::new(FakeHost::new(&project.0.to_string_lossy()));
+    let tools = LiveTools::with_host(host.clone());
+    let cancellation = Cancellation::default();
+    let expected = json!({
+        "ok": true,
+        "symbol_type": 7,
+        "lineno": 23,
+        "col1": 4,
+        "col2": 19,
+        "extra1": -2,
+        "extra2": 11,
+        "name": "Widget",
+        "alias": "widget_alias",
+        "file": "src/widget.xc"
+    });
+
+    assert_eq!(
+        call_json(&tools, "xc_symbol", r#"{"name":"Widget"}"#, &cancellation),
+        expected
+    );
+    assert_eq!(
+        call_json(
+            &tools,
+            "xc_symbol",
+            r#"{"name":"Widget","path":"src/widget.xc","lineno":37}"#,
+            &cancellation
+        ),
+        expected
+    );
+    assert_eq!(
+        call_json(
+            &tools,
+            "xc_symbol",
+            r#"{"name":"Widget","path":"","lineno":51}"#,
+            &cancellation
+        ),
+        expected
+    );
+    assert_eq!(
+        *host.symbol_queries.lock().unwrap(),
+        vec![
+            ("Widget".into(), None),
+            ("Widget".into(), Some(("src/widget.xc".into(), 37))),
+            ("Widget".into(), None),
+        ]
+    );
+}
+
+#[test]
+fn symbol_typed_not_found_errors_keep_cpp_lookup_messages() {
+    let project = TempDirectory::new();
+    let mut fake = FakeHost::new(&project.0.to_string_lossy());
+    fake.symbol_result = Err(ToolError::new(
+        ErrorKind::OperationFailed,
+        "IDE symbol was not found",
+        RetrySafety::SafeToRetry,
+    ));
+    let host = Arc::new(fake);
+    let tools = LiveTools::with_host(host.clone());
+    let cancellation = Cancellation::default();
+
+    for (arguments, expected) in [
+        (r#"{"name":"Widget"}"#, "getSymbol 未找到该符号"),
+        (
+            r#"{"name":"Widget","path":"src/widget.xc","lineno":37}"#,
+            "getSymbolEx 未找到匹配符号",
+        ),
+    ] {
+        assert_eq!(
+            call_json(&tools, "xc_symbol", arguments, &cancellation),
+            json!({"ok": false, "error": expected})
+        );
+    }
+    assert_eq!(
+        *host.symbol_queries.lock().unwrap(),
+        vec![
+            ("Widget".into(), None),
+            ("Widget".into(), Some(("src/widget.xc".into(), 37))),
+        ]
+    );
+}
+
+#[test]
+fn symbol_requests_without_a_name_remain_host_unavailable() {
+    let project = TempDirectory::new();
+    let host = Arc::new(FakeHost::new(&project.0.to_string_lossy()));
+    let tools = LiveTools::with_host(host.clone());
+    let cancellation = Cancellation::default();
+
+    for arguments in ["{}", r#"{"name":""}"#] {
+        let error = tools
+            .call_json("xc_symbol", arguments, &context(&cancellation))
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::HostUnavailable);
+        assert!(error.message.contains("hEle"));
+    }
+    assert_eq!(host.dispatches.load(Ordering::Relaxed), 0);
+    assert!(host.calls.lock().unwrap().is_empty());
+    assert!(host.symbol_queries.lock().unwrap().is_empty());
+}
+
+#[test]
+fn unrelated_symbol_tool_errors_keep_their_kind_and_retry_safety() {
+    let project = TempDirectory::new();
+    let cancellation = Cancellation::default();
+
+    for expected in [
+        ToolError::new(
+            ErrorKind::Cancelled,
+            "symbol lookup cancelled",
+            RetrySafety::OutcomeUnknown,
+        ),
+        ToolError::new(
+            ErrorKind::OperationFailed,
+            "a different operation failed",
+            RetrySafety::NotRetryable,
+        ),
+    ] {
+        let mut fake = FakeHost::new(&project.0.to_string_lossy());
+        fake.symbol_result = Err(expected.clone());
+        let tools = LiveTools::with_host(Arc::new(fake));
+
+        assert_eq!(
+            tools
+                .call_json("xc_symbol", r#"{"name":"Widget"}"#, &context(&cancellation))
+                .unwrap_err(),
+            expected
+        );
+    }
 }
 
 #[test]

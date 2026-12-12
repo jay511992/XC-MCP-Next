@@ -82,6 +82,10 @@ impl SessionStore for MemorySessionStore {
         Ok(sessions.get(name).cloned().unwrap_or_default())
     }
 
+    /// Store a selection only after its owning operation succeeds. `project_file`
+    /// must already be the canonical absolute project path produced by the path
+    /// validation boundary; this session store intentionally stores it verbatim
+    /// and does not turn an arbitrary user-supplied path into a selection.
     fn select(&self, name: &str, project_file: &str) -> Result<WorkspaceSession, ToolError> {
         validate_session_name(name)?;
         if project_file.is_empty() || project_file.contains('\0') {

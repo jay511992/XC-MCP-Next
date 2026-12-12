@@ -1,8 +1,9 @@
 use crate::{operation, validate_path};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use xcmcp_core::ToolError;
 
 pub const DEFAULT_FILE_LIMIT: u64 = 32 * 1024 * 1024;
@@ -19,8 +20,49 @@ pub trait FileSystem: Send + Sync {
     ) -> Result<(), ToolError>;
 }
 
+/// Atomic commit primitives for the file-system boundary. Implementations must
+/// leave `target` untouched if they return an error. `create_new` must fail
+/// rather than replace a target created by another writer.
+pub trait AtomicFileCommit: Send + Sync {
+    fn replace(&self, temporary: &Path, target: &Path) -> io::Result<()>;
+    fn create_new(&self, temporary: &Path, target: &Path) -> io::Result<()>;
+}
+
+/// Uses the platform's atomic rename for replacement and an atomic hard-link
+/// create for no-replace writes. If the file system cannot provide either
+/// operation, the write fails closed without deleting the current target.
 #[derive(Default)]
-pub struct LocalFileSystem;
+pub struct NativeAtomicFileCommit;
+
+impl AtomicFileCommit for NativeAtomicFileCommit {
+    fn replace(&self, temporary: &Path, target: &Path) -> io::Result<()> {
+        // On Windows std::fs::rename maps to MoveFileExW with REPLACE_EXISTING;
+        // on Unix it is the atomic same-filesystem rename operation.
+        fs::rename(temporary, target)
+    }
+
+    fn create_new(&self, temporary: &Path, target: &Path) -> io::Result<()> {
+        // link(2)/CreateHardLinkW creates the directory entry atomically and
+        // fails if it already exists, closing the exists-then-rename race.
+        fs::hard_link(temporary, target)
+    }
+}
+
+pub struct LocalFileSystem {
+    commit: Arc<dyn AtomicFileCommit>,
+}
+
+impl Default for LocalFileSystem {
+    fn default() -> Self {
+        Self::with_commit(Arc::new(NativeAtomicFileCommit))
+    }
+}
+
+impl LocalFileSystem {
+    pub fn with_commit(commit: Arc<dyn AtomicFileCommit>) -> Self {
+        Self { commit }
+    }
+}
 
 impl FileSystem for LocalFileSystem {
     fn read(&self, root: &Path, path: &str, limit: u64) -> Result<Vec<u8>, ToolError> {
@@ -72,14 +114,18 @@ impl FileSystem for LocalFileSystem {
                 .map_err(|_| operation("File write failed"))?;
             file.sync_all()
                 .map_err(|_| operation("File flush failed"))?;
-            if !replace && target.exists() {
-                return Err(operation("Target already exists"));
+            if replace {
+                self.commit
+                    .replace(&temp, &target)
+                    .map_err(|_| operation("Atomic file replacement failed"))?;
+            } else {
+                self.commit
+                    .create_new(&temp, &target)
+                    .map_err(|_| operation("File cannot be created without replacement"))?;
+                // The target is committed. If cleanup fails, both names still
+                // reference the same complete file; do not report a failed write.
+                let _ = fs::remove_file(&temp);
             }
-            #[cfg(windows)]
-            if replace && target.exists() {
-                fs::remove_file(&target).map_err(|_| operation("Target cannot be replaced"))?;
-            }
-            fs::rename(&temp, &target).map_err(|_| operation("Atomic file replacement failed"))?;
             Ok(())
         })();
         if result.is_err() {
@@ -92,7 +138,35 @@ impl FileSystem for LocalFileSystem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct FailReplacement;
+
+    impl AtomicFileCommit for FailReplacement {
+        fn replace(&self, _temporary: &Path, _target: &Path) -> io::Result<()> {
+            Err(io::Error::other("injected replacement failure"))
+        }
+
+        fn create_new(&self, temporary: &Path, target: &Path) -> io::Result<()> {
+            NativeAtomicFileCommit.create_new(temporary, target)
+        }
+    }
+
+    struct ContendedCreate(Barrier);
+
+    impl AtomicFileCommit for ContendedCreate {
+        fn replace(&self, temporary: &Path, target: &Path) -> io::Result<()> {
+            NativeAtomicFileCommit.replace(temporary, target)
+        }
+
+        fn create_new(&self, temporary: &Path, target: &Path) -> io::Result<()> {
+            self.0.wait();
+            NativeAtomicFileCommit.create_new(temporary, target)
+        }
+    }
 
     fn root() -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -110,11 +184,71 @@ mod tests {
     #[test]
     fn boundary_blocks_traversal_and_atomic_round_trip_works() {
         let root = root();
-        let io = LocalFileSystem;
+        let io = LocalFileSystem::default();
         io.write_atomic(&root, "src/a.xc", b"hello", false).unwrap();
         assert_eq!(io.read(&root, "src/a.xc", 10).unwrap(), b"hello");
         assert!(io.read(&root, "../outside", 10).is_err());
         assert!(io.write_atomic(&root, "src/a.xc", b"again", false).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replacement_commits_complete_new_contents() {
+        let root = root();
+        let io = LocalFileSystem::default();
+        io.write_atomic(&root, "project.xc", b"old contents", false)
+            .unwrap();
+        io.write_atomic(&root, "project.xc", b"complete new contents", true)
+            .unwrap();
+        assert_eq!(
+            io.read(&root, "project.xc", 100).unwrap(),
+            b"complete new contents"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_replacement_preserves_old_target() {
+        let root = root();
+        let io = LocalFileSystem::default();
+        io.write_atomic(&root, "project.xc", b"old complete contents", false)
+            .unwrap();
+        let failing = LocalFileSystem::with_commit(Arc::new(FailReplacement));
+        assert!(failing
+            .write_atomic(&root, "project.xc", b"new contents", true)
+            .is_err());
+        assert_eq!(
+            io.read(&root, "project.xc", 100).unwrap(),
+            b"old complete contents"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrent_no_replace_has_one_winner_without_overwrite() {
+        let root = root();
+        let commit = Arc::new(ContendedCreate(Barrier::new(2)));
+        let workers: Vec<_> = [b"first".as_slice(), b"second".as_slice()]
+            .into_iter()
+            .map(|contents| {
+                let root = root.clone();
+                let commit = commit.clone();
+                thread::spawn(move || {
+                    let io = LocalFileSystem::with_commit(commit);
+                    io.write_atomic(&root, "new-file.xc", contents, false)
+                })
+            })
+            .collect();
+        let results: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(results.iter().filter(|result| result.is_err()).count(), 1);
+        let contents = LocalFileSystem::default()
+            .read(&root, "new-file.xc", 100)
+            .unwrap();
+        assert!(contents == b"first" || contents == b"second");
         fs::remove_dir_all(root).unwrap();
     }
 }

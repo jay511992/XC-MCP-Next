@@ -35,6 +35,17 @@ pub trait WorkspaceHost: Send + Sync {
     /// return `None` instead of inheriting the IDE selection.
     fn current_project(&self, context: &ToolContext<'_>) -> Result<Option<String>, ToolError>;
 
+    /// Validate a historical session selection before undo/redo applies it.
+    /// Existing adapters may rely on the registry's historical in-memory
+    /// contract; concrete filesystem hosts should validate the actual project.
+    fn validate_project(
+        &self,
+        _project_file: &str,
+        _context: &ToolContext<'_>,
+    ) -> Result<(), ToolError> {
+        Ok(())
+    }
+
     fn execute(
         &self,
         request: WorkspaceRequest<'_>,
@@ -142,7 +153,7 @@ impl WorkspaceTools {
             validate_session_name(&session_name)?;
 
             if is_session_tool(name) {
-                return self.session_call(name, values, &session_name);
+                return self.session_call(name, values, &session_name, context);
             }
             session_name
         };
@@ -229,6 +240,7 @@ impl WorkspaceTools {
         name: &str,
         values: &Map<String, Value>,
         session_name: &str,
+        context: &ToolContext<'_>,
     ) -> Result<Value, ToolError> {
         let snapshot = self.sessions.snapshot(session_name)?;
         let dry_run = values
@@ -238,8 +250,11 @@ impl WorkspaceTools {
         let mut state = snapshot.clone();
         match name {
             "xcide_session_undo" => {
-                if state.cursor == 0 {
+                if state.cursor <= 1 {
                     return Err(no_earlier_selection());
+                }
+                if let Some(project) = state.history.get(state.cursor - 2) {
+                    self.host.validate_project(project, context)?;
                 }
                 if !dry_run {
                     state = self.sessions.undo(session_name)?;
@@ -251,6 +266,9 @@ impl WorkspaceTools {
             "xcide_session_redo" => {
                 if state.cursor >= state.history.len() {
                     return Err(no_later_selection());
+                }
+                if let Some(project) = state.history.get(state.cursor) {
+                    self.host.validate_project(project, context)?;
                 }
                 if !dry_run {
                     state = self.sessions.redo(session_name)?;

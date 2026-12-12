@@ -10,6 +10,7 @@ use std::sync::Arc;
 use xcmcp_core::{ErrorKind, ToolContext, ToolError};
 
 mod ui_dispatch;
+pub mod workspace_native;
 pub use ui_dispatch::{UiDispatcherShutdown, UiThreadDispatcher};
 
 pub const EVENT_CREATE_VIEW: i32 = 11;

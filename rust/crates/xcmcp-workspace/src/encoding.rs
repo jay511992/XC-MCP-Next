@@ -8,6 +8,18 @@ pub enum TextEncoding {
     Utf16Be,
     Gb18030,
 }
+
+impl TextEncoding {
+    /// Stable wire label used by the C++ workspace tools.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Utf8 => "utf-8",
+            Self::Utf16Le => "utf-16-le",
+            Self::Utf16Be => "utf-16-be",
+            Self::Gb18030 => "gb18030",
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Newline {
     Lf,

@@ -26,6 +26,29 @@ pub const SET_IMPORT_FILE: i32 = 12;
 pub const SET_GET_CODE_EDITOR: i32 = 16;
 pub const SET_MODULE_INFO: i32 = 17;
 
+/// The running IDE installation and the loaded plugin module.
+///
+/// These paths are derived from the process image and the module containing
+/// this adapter; the current working directory is not involved.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostPaths {
+    pub ide_root: std::path::PathBuf,
+    pub plugin_file: std::path::PathBuf,
+}
+
+/// Resolve the same host and plugin locations used by the native workspace
+/// implementation: the executable's parent directory and this loaded module.
+pub fn host_paths() -> Result<HostPaths, ToolError> {
+    #[cfg(windows)]
+    {
+        abi::host_paths()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(host_unavailable("Windows IDE host paths are unavailable"))
+    }
+}
+
 /// Measured x64 host payload: two 32-bit fields followed by 31 pointer slots.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -762,6 +785,12 @@ mod abi {
             read: *mut usize,
         ) -> i32;
         fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn GetModuleHandleExW(
+            flags: u32,
+            name_or_address: *const u16,
+            module: *mut *mut c_void,
+        ) -> i32;
+        fn GetModuleFileNameW(module: *mut c_void, path: *mut u16, size: u32) -> u32;
         fn GetProcAddress(module: *mut c_void, name: *const i8) -> *mut c_void;
     }
     #[link(name = "user32")]
@@ -784,6 +813,64 @@ mod abi {
             return Err(host_unavailable("required XCGUI export is unavailable"));
         }
         Ok(function)
+    }
+
+    #[inline(never)]
+    fn host_module_anchor() {}
+
+    fn module_file(module: *mut c_void) -> Result<std::path::PathBuf, ToolError> {
+        use std::os::windows::ffi::OsStringExt;
+
+        let mut units = vec![0u16; 32768];
+        // SAFETY: The buffer is writable for the reported size and remains
+        // alive for the duration of this Win32 API call.
+        let length = unsafe { GetModuleFileNameW(module, units.as_mut_ptr(), units.len() as u32) };
+        if length == 0 || length as usize >= units.len() {
+            return Err(host_unavailable(
+                "Windows could not resolve a complete host module path",
+            ));
+        }
+        units.truncate(length as usize);
+        let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&units));
+        if path.as_os_str().is_empty() {
+            return Err(host_unavailable("Windows returned an empty module path"));
+        }
+        Ok(path)
+    }
+
+    pub(super) fn host_paths() -> Result<HostPaths, ToolError> {
+        const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x2;
+        const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
+
+        let executable = module_file(std::ptr::null_mut())?;
+        let ide_root = executable
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .ok_or_else(|| host_unavailable("Windows executable path has no parent directory"))?
+            .to_path_buf();
+
+        let anchor = host_module_anchor as *const () as *const u16;
+        let mut plugin_module = std::ptr::null_mut();
+        // SAFETY: `anchor` is an address of code in this loaded module. The
+        // FROM_ADDRESS flag tells Win32 not to interpret it as a string.
+        let found = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                anchor,
+                &mut plugin_module,
+            )
+        };
+        if found == 0 || plugin_module.is_null() {
+            return Err(host_unavailable(
+                "Windows could not resolve the loaded plugin module",
+            ));
+        }
+
+        Ok(HostPaths {
+            ide_root,
+            plugin_file: module_file(plugin_module)?,
+        })
     }
 
     macro_rules! xcgui_call {
@@ -1165,6 +1252,18 @@ mod tests {
             cancellation,
             deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(1)),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn host_paths_use_the_process_image_and_loaded_adapter_module() {
+        let paths = host_paths().unwrap();
+        let executable = std::env::current_exe().unwrap();
+        assert_eq!(paths.ide_root, executable.parent().unwrap());
+        assert_eq!(
+            std::fs::canonicalize(paths.plugin_file).unwrap(),
+            std::fs::canonicalize(executable).unwrap()
+        );
     }
 
     fn write_record_field<T: Copy>(record_start: *mut u8, offset: usize, value: T) {

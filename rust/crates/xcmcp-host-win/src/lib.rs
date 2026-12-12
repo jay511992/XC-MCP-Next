@@ -58,8 +58,22 @@ pub type FunSet = unsafe extern "system" fn(*mut Data) -> i32;
 #[derive(Clone, Copy)]
 pub struct HostElement(*mut core::ffi::c_void);
 
+impl HostElement {
+    /// Reports whether the host returned a null XCGUI element handle.
+    pub fn is_null(self) -> bool {
+        self.0.is_null()
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct MainWindow(*mut core::ffi::c_void);
+
+impl MainWindow {
+    /// Reports whether the ownership-checked HWND is null.
+    pub fn is_null(self) -> bool {
+        self.0.is_null()
+    }
+}
 
 pub struct HostHandles {
     fun_set: FunSet,
@@ -124,7 +138,7 @@ impl HostHandles {
         Ok(data.v[0])
     }
 
-    pub fn main_window(&self) -> Result<*mut core::ffi::c_void, ToolError> {
+    fn main_window(&self) -> Result<*mut core::ffi::c_void, ToolError> {
         let _guard = self
             .call_lock
             .lock()

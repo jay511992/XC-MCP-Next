@@ -48,7 +48,8 @@ fn runtime() -> &'static Mutex<Runtime> {
     RUNTIME.get_or_init(|| Mutex::new(Runtime::default()))
 }
 
-fn init(
+fn init_state(
+    state: &mut Runtime,
     fun_set: *mut std::ffi::c_void,
     main_frame: *mut std::ffi::c_void,
     version: i32,
@@ -58,14 +59,10 @@ fn init(
         Ok(host) => host,
         Err(_) => return false,
     };
-    let mut state = match runtime().lock() {
-        Ok(state) => state,
-        Err(_) => return false,
-    };
     match state.phase {
         Phase::Active | Phase::Initializing => return true,
-        Phase::Fresh => {}
-        Phase::Closing | Phase::Closed => return false,
+        Phase::Fresh | Phase::Closed => {}
+        Phase::Closing => return false,
     }
 
     state.phase = Phase::Initializing;
@@ -96,12 +93,8 @@ fn init(
     }
 }
 
-fn shutdown() -> bool {
+fn shutdown_state(state: &mut Runtime) -> bool {
     let worker = {
-        let mut state = match runtime().lock() {
-            Ok(state) => state,
-            Err(_) => return false,
-        };
         match state.phase {
             Phase::Closed => return true,
             Phase::Fresh => {
@@ -125,14 +118,31 @@ fn shutdown() -> bool {
             return false;
         }
     }
-    let mut state = match runtime().lock() {
-        Ok(state) => state,
-        Err(_) => return false,
-    };
     // Drop host function/handle references only after the worker has exited.
     state.host.take();
     state.phase = Phase::Closed;
     true
+}
+
+fn init(
+    fun_set: *mut std::ffi::c_void,
+    main_frame: *mut std::ffi::c_void,
+    version: i32,
+    reserved: i32,
+) -> bool {
+    let mut state = match runtime().lock() {
+        Ok(state) => state,
+        Err(_) => return false,
+    };
+    init_state(&mut state, fun_set, main_frame, version, reserved)
+}
+
+fn shutdown() -> bool {
+    let mut state = match runtime().lock() {
+        Ok(state) => state,
+        Err(_) => return false,
+    };
+    shutdown_state(&mut state)
 }
 
 /// Shared safe host capability for transport/tools. UI dispatch returns
@@ -165,6 +175,10 @@ fn abi_exit() -> i32 {
 }
 
 /// IDE entrypoint; aliases are intentionally idempotent and share lifecycle.
+///
+/// # Safety
+/// The IDE supplies the opaque function-set and XCGUI handles according to the
+/// measured plugin ABI; the entrypoint does not dereference caller-owned data.
 #[no_mangle]
 pub unsafe extern "system" fn OnInitPlug(
     fun_set: *mut std::ffi::c_void,
@@ -176,6 +190,9 @@ pub unsafe extern "system" fn OnInitPlug(
 }
 
 #[no_mangle]
+/// # Safety
+/// The IDE supplies the opaque function-set and XCGUI handles according to the
+/// measured plugin ABI; the entrypoint does not dereference caller-owned data.
 pub unsafe extern "system" fn OnPlugInit(
     fun_set: *mut std::ffi::c_void,
     main_frame: *mut std::ffi::c_void,
@@ -186,11 +203,15 @@ pub unsafe extern "system" fn OnPlugInit(
 }
 
 #[no_mangle]
+/// # Safety
+/// Called by the IDE after it has stopped issuing plugin callbacks.
 pub unsafe extern "system" fn OnExitPlug() -> i32 {
     abi_exit()
 }
 
 #[no_mangle]
+/// # Safety
+/// Called by the IDE after it has stopped issuing plugin callbacks.
 pub unsafe extern "system" fn OnPlugExit() -> i32 {
     abi_exit()
 }
@@ -198,6 +219,10 @@ pub unsafe extern "system" fn OnPlugExit() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    unsafe extern "system" fn test_fun_set(_data: *mut xcmcp_host_win::Data) -> i32 {
+        0
+    }
 
     #[test]
     fn aliases_have_required_system_abi_signatures() {
@@ -215,5 +240,25 @@ mod tests {
         assert_eq!(abi_init(std::ptr::null_mut(), 1usize as *mut _, 3, 1), 0);
         assert_eq!(abi_exit(), 1);
         assert_eq!(abi_exit(), 1);
+    }
+
+    #[test]
+    fn isolated_runtime_can_complete_two_init_exit_cycles() {
+        let mut state = Runtime::default();
+        for _ in 0..2 {
+            assert!(init_state(
+                &mut state,
+                test_fun_set as *mut std::ffi::c_void,
+                1usize as *mut _,
+                3,
+                1,
+            ));
+            assert_eq!(state.phase, Phase::Active);
+            assert!(shutdown_state(&mut state));
+            assert_eq!(state.phase, Phase::Closed);
+            assert!(state.host.is_none());
+            assert!(state.worker.is_none());
+            assert!(state.cancel.is_none());
+        }
     }
 }

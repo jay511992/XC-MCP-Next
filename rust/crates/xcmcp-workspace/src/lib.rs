@@ -1,13 +1,14 @@
-//! Portable workspace domain services. IDE and Win32 behavior is supplied by
-//! adapters; these services never claim that a real IDE operation occurred.
+#![doc = include_str!("../README.md")]
 
 pub mod archive;
 pub mod config;
 pub mod domain;
 pub mod encoding;
 pub mod io;
+mod native;
 mod registry;
 
+pub use native::NativeWorkspaceHost;
 pub use registry::{HostUnavailableWorkspaceHost, WorkspaceHost, WorkspaceRequest, WorkspaceTools};
 
 use std::path::{Component, Path, PathBuf};

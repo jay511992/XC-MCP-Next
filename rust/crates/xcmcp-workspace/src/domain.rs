@@ -39,7 +39,7 @@ impl MemorySessionStore {
             )
         })?;
         let session = sessions.entry(name.to_owned()).or_default();
-        if session.cursor == 0 {
+        if session.cursor <= 1 {
             return Err(invalid("No earlier project selection"));
         }
         session.cursor -= 1;

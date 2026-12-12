@@ -6,6 +6,9 @@ pub mod config;
 pub mod domain;
 pub mod encoding;
 pub mod io;
+mod registry;
+
+pub use registry::{HostUnavailableWorkspaceHost, WorkspaceHost, WorkspaceRequest, WorkspaceTools};
 
 use std::path::{Component, Path, PathBuf};
 use xcmcp_core::{ErrorKind, RetrySafety, ToolError};

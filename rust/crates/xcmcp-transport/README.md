@@ -17,9 +17,13 @@ transport.stop();
 Call `request_stop` from a request callback when the service should stop after
 the current response. It stops accepting and unpublishes the instance but lets
 active responses finish. The lifecycle owner still calls `stop` to cancel and
-join workers before releasing the host adapter. Repeated `start` on a running object returns
-the existing port and instance ID. A process-wide guard rejects a second
-listener, including one configured with port 0.
+join workers before releasing the host adapter; do not call `stop` from a
+request handler or metadata provider. Repeated `start` on a running object
+returns the existing port and instance ID. Restart joins the previous accept
+thread before binding again, including for an explicit port. Completed retired
+workers are reaped during status/start calls, and final `stop` joins any
+remaining generations. A process-wide guard rejects a second listener,
+including one configured with port 0.
 
 ## HTTP and identity behavior
 
@@ -65,20 +69,20 @@ The tests use real `127.0.0.1` TCP sockets for HTTP, health, guards, keep-alive,
 port conflicts, cancellation, and metadata publication; the host metadata and
 MCP callback are supplied in-process so no IDE is needed.
 
-Using the listener inside the product still requires the following integration
-owners and runtime inputs:
+The current plugin composition owns the listener and MCP callback, starts after
+the host-ready delay, reads metadata through the host's UI-thread adapter, and
+joins transport workers during shutdown. Product use still requires:
 
-1. `xcmcp-plugin` must own the `Transport` instance, call `start` after the IDE
-   bridge is ready, and call `stop` during unload before host references are
-   released.
-2. `xcmcp-mcp` composition must provide the handler closure. The transport
-   does not construct a tool registry or invent a fallback registry.
-3. `xcmcp-host-win` must provide `hwnd` and current project metadata through its
-   safe host/UI-thread adapter; calling `funSet` directly from transport worker
+1. `xcmcp-plugin` needs a successful owner-thread shutdown before host
+   references are released. The inspected IDE build ignores a failed exit
+   result and immediately calls `FreeLibrary`; the plugin takes a module
+   reference only on this failure path so its remaining workers stay resident.
+2. `xcmcp-host-win` supplies `hwnd` and current project metadata through its
+   safe UI-thread adapter; calling `funSet` directly from transport worker
    threads is not supported.
-4. Product acceptance requires the actual x64 Windows IDE process and its
-   supported host adapter. This crate test cannot establish IDE startup timing,
-   UI-thread routing, host unload behavior, or a Rust plugin load.
+3. Acceptance requires the actual x64 Windows IDE process and its supported
+   host adapter. This crate test cannot establish IDE startup timing, runtime
+   exit-thread affinity, or unload behavior.
 
 The native C++ transport and bridge tests remain the behavior baseline until
 the Rust plugin is composed and exercised inside that real IDE.

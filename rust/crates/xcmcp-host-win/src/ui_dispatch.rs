@@ -1032,23 +1032,54 @@ mod tests {
             }
         }
 
-        fn on_ui(&self, command: impl FnOnce(Arc<dyn UiDispatcher>, u32) + Send + 'static) {
+        fn post_ui(
+            &self,
+            command: impl FnOnce(Arc<dyn UiDispatcher>, u32) + Send + 'static,
+        ) -> (usize, Receiver<Result<(), String>>) {
             let id = NEXT_COMMAND.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
             let (done_sender, done_receiver) = mpsc::channel();
             commands().lock().unwrap().insert(
                 id,
                 Box::new(move |dispatcher, thread_id| {
-                    command(dispatcher, thread_id);
-                    let _ = done_sender.send(());
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        command(dispatcher, thread_id);
+                    }))
+                    .map_err(|panic| {
+                        panic
+                            .downcast_ref::<&str>()
+                            .map(|message| (*message).to_owned())
+                            .or_else(|| panic.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "UI test command panicked".to_owned())
+                    });
+                    let _ = done_sender.send(result);
                 }),
             );
             // SAFETY: The UI thread's queue was initialized before `UiLoop`
             // became available, and the command payload is a scalar key.
             let posted = unsafe { PostThreadMessageW(self.thread_id, TEST_MESSAGE, id, 0) };
-            assert_ne!(posted, 0, "test command could not reach UI thread");
-            done_receiver
-                .recv_timeout(Duration::from_secs(5))
-                .expect("test command did not run on the UI thread");
+            if posted == 0 {
+                commands().lock().unwrap().remove(&id);
+                panic!("test command could not reach UI thread");
+            }
+            (id, done_receiver)
+        }
+
+        fn wait_for_ui(&self, id: usize, done: Receiver<Result<(), String>>) -> Result<(), String> {
+            match done.recv_timeout(Duration::from_secs(5)) {
+                Ok(result) => result,
+                Err(error) => {
+                    commands().lock().unwrap().remove(&id);
+                    Err(format!(
+                        "test command did not run on the UI thread: {error}"
+                    ))
+                }
+            }
+        }
+
+        fn on_ui(&self, command: impl FnOnce(Arc<dyn UiDispatcher>, u32) + Send + 'static) {
+            let (id, done) = self.post_ui(command);
+            self.wait_for_ui(id, done)
+                .unwrap_or_else(|error| panic!("{error}"));
         }
 
         fn wait_for_queue(&self, count: usize) {
@@ -1062,7 +1093,7 @@ mod tests {
         }
 
         fn stop(&mut self) {
-            if let Some(thread) = self.thread.take() {
+            if self.thread.is_some() {
                 let shutdown = self.shutdown.clone();
                 self.on_ui(move |_, _| shutdown.shutdown().unwrap());
                 // SAFETY: The UI thread's queue is live and WM_QUIT is handled
@@ -1071,6 +1102,7 @@ mod tests {
                     unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) },
                     0
                 );
+                let thread = self.thread.take().unwrap();
                 thread.join().unwrap();
             }
         }
@@ -1078,7 +1110,18 @@ mod tests {
 
     impl Drop for UiLoop {
         fn drop(&mut self) {
-            self.stop();
+            if std::thread::panicking() {
+                if let Some(thread) = self.thread.take() {
+                    // Do not panic again while unwinding a failed test. The UI
+                    // loop performs owner-thread dispatcher shutdown after it
+                    // receives WM_QUIT, then the join keeps its stack alive
+                    // until the WndProc and callbacks have returned.
+                    unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
+                    let _ = thread.join();
+                }
+            } else {
+                self.stop();
+            }
         }
     }
 
@@ -1152,6 +1195,29 @@ mod tests {
         result.unwrap();
         assert_eq!(observed_thread, expected_thread);
         ui.stop();
+    }
+
+    #[test]
+    fn ui_test_command_panics_are_reported_without_terminating_the_loop() {
+        let mut ui = UiLoop::new();
+        let (id, done) = ui.post_ui(|_, _| panic!("expected UI test command panic"));
+        assert_eq!(
+            ui.wait_for_ui(id, done).unwrap_err(),
+            "expected UI test command panic"
+        );
+
+        ui.on_ui(|_, _| {});
+        ui.stop();
+    }
+
+    #[test]
+    fn failed_ui_command_unwinds_the_test_owner_without_a_second_drop_panic() {
+        let owner = std::thread::spawn(|| {
+            let ui = UiLoop::new();
+            ui.on_ui(|_, _| panic!("simulate a UI test command failure"));
+        });
+
+        assert!(owner.join().is_err());
     }
 
     #[test]
@@ -1369,25 +1435,14 @@ mod tests {
         let mut ui = UiLoop::new();
         let called = Arc::new(AtomicBool::new(false));
         let called_in_operation = Arc::clone(&called);
-        let queued = worker_dispatch(
-            Arc::clone(&ui.dispatcher),
-            Arc::new(Cancellation::default()),
-            None,
-            move || {
-                called_in_operation.store(true, Ordering::Release);
-                Ok(())
-            },
-        );
-
+        let (entered_sender, entered_receiver) = mpsc::channel();
+        let (release_sender, release_receiver) = mpsc::channel();
         let shutdown = ui.shutdown.clone();
-        ui.on_ui(move |_, _| {
-            wait_until(|| {
-                shutdown
-                    .inner
-                    .state
-                    .lock()
-                    .is_ok_and(|state| state.pending.len() == 1)
-            });
+        let (id, done) = ui.post_ui(move |_, _| {
+            entered_sender.send(()).unwrap();
+            release_receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("test did not release the UI thread");
             assert_eq!(win32::window_proc_depth(), 0);
             shutdown.shutdown().unwrap();
             assert_eq!(win32::window_proc_depth(), 0);
@@ -1397,6 +1452,22 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Acquire)
                 .is_null());
         });
+        entered_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("UI thread did not reach the shutdown barrier");
+
+        let queued = worker_dispatch(
+            Arc::clone(&ui.dispatcher),
+            Arc::new(Cancellation::default()),
+            None,
+            move || {
+                called_in_operation.store(true, Ordering::Release);
+                Ok(())
+            },
+        );
+        ui.wait_for_queue(1);
+        release_sender.send(()).unwrap();
+        ui.wait_for_ui(id, done).unwrap();
 
         let error = worker_result(queued).unwrap_err();
         assert_eq!(error.kind, ErrorKind::HostUnavailable);

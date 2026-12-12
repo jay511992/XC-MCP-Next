@@ -35,12 +35,10 @@ host.invalidate();
 Shutdown is **owner/UI-thread-only**. A call from any other thread returns
 `HostUnavailable` with `IDE UI dispatcher shutdown must run on its owning UI
 thread` before changing the shutdown state, cancelling queued callers, or
-destroying the window. The caller must marshal the call to the owner thread and
-keep the DLL loaded until shutdown returns `Ok(())`; if it cannot arrange that,
-it must fail the unload rather than unload with the dispatcher still installed.
-On the owner thread, `DestroyWindow` runs synchronously, and shutdown returns
-only after the dispatch window's `WM_NCDESTROY`/`DefWindowProcW` WndProc stack
-has unwound. A null HWND alone is not the completion condition.
+destroying the window. On the owner thread, `DestroyWindow` runs synchronously,
+and shutdown returns only after the dispatch window's
+`WM_NCDESTROY`/`DefWindowProcW` WndProc stack has unwound. A null HWND alone
+is not the completion condition.
 
 If shutdown is called reentrantly from a dispatcher callback on the owner
 thread, it closes the queue and cancels queued callers but returns
@@ -52,14 +50,17 @@ from this DLL remains on the owner thread's stack.
 
 The measured IDE ABI identifies `OnExitPlug`/`OnPlugExit`, but neither
 `doc/abi.md` nor the checked-in exit-entry source establishes that the host
-invokes them on the UI thread. The current C++ `exitEntry` calls
-`tools::shutdownUi()` without an owner-thread check; that C++ path is outside
-this crate's scope and is not evidence that off-thread unload is safe. The Rust
-plugin composition installs the dispatcher, but real IDE unload behavior has
-not been accepted: the host ABI does not establish exit-callback affinity, and
-a failing exit callback does not prove the IDE keeps the DLL loaded. Do not
-enable production replacement until the host arranges owner-thread shutdown
-and confirms the DLL remains loaded until cleanup succeeds.
+invokes them on the UI thread. Static inspection of the local IDE build
+(`ts=69DB26DC,image=597000`) found its loader ignores the exit callback result
+and calls `FreeLibrary` immediately. The plugin therefore takes one additional
+module reference only if owner-thread cleanup fails, keeping dispatcher and
+worker code resident after the host drops its reference. This failure pin is a
+process-lifetime containment path: host resources remain in `Closing`, and no
+safe later owner-thread retry outside the dispatcher WndProc has been proven.
+The normal direct caller path is after `XRunXCGUI` returns, but runtime init and
+exit thread IDs have not been measured. Do not enable production replacement
+until controlled IDE acceptance records those IDs and confirms successful
+owner-thread cleanup.
 
 Dispatch calls run inline on the UI thread or post to its message queue from a
 worker. At most 32 requests may be queued; a full queue returns
@@ -99,9 +100,9 @@ through the same installed dispatcher.
 
 `host_paths()` returns `HostPaths { ide_root, plugin_file }`: `ide_root` is the
 current executable's parent directory and `plugin_file` is the loaded module
-containing host-win. Rust module-library discovery uses a valid explicit
-`XC_IDE_ROOT` first, then these actual process/module paths; it does not depend
-on the environment variable being present.
+containing host-win. Rust module-library discovery prefers these actual
+process/module paths, falls back to a valid `XC_IDE_ROOT`, and does not require
+the environment variable when installed paths are available.
 
 `ToolContext::deadline` is optional: `None` means the call has no deadline and
 still observes cancellation; `Some(instant)` adds deadline enforcement. The
@@ -124,7 +125,7 @@ project/module file operations on the workspace/filesystem boundary.
 | `build` | `src/tools.cpp` posts F7 `WM_KEYDOWN`/`WM_KEYUP`; Rust validates the XCGUI HWND with `IsWindow` and current-process ownership, then returns `hMainFrame`/`hwnd` only as numeric diagnostic identities. | Asynchronous; the response preserves C++ `status`, `action`, `channel`, `mainFrameIsWindow`, `compiled`, and note/error fields, but queue acceptance is not build completion. |
 | `main_window` | `src/plug_abi.cpp` and `doc/abi.md` §9: convert XCGUI frame with `XWnd_GetHWND`, validate `IsWindow` and current-process ownership. | Only obtainable by dispatch-routed `HostContext::main_window`. |
 | `diagnostics` | Copies the init version, numeric `funSet`/`hMainFrame`, PE tag, and parse-count write gate through the UI dispatcher. | Numbers preserve C++ status JSON only; they are not callable pointers. |
-| `parse_count_status` / `reset_parse_count` | `src/tools.cpp` §18.9: only the x64 image tagged `ts=69DB26DC,image=597000` may use RVA `0x4B83EC`; PE header, image-size, committed-region, allocation-base, and writable-page checks precede access. Reset writes zero through `WriteProcessMemory` and reads back the result. | The active host image and memory protection are rechecked at runtime. A denied gate preserves the legacy no-write error shape; an uncertain write/readback returns `OutcomeUnknown`. No reset was invoked during this phase. |
+| `parse_count_status` / `reset_parse_count` | `src/tools.cpp` §18.9: only the x64 image tagged `ts=69DB26DC,image=597000` may use RVA `0x4B83EC`; PE header, image-size, committed-region, allocation-base, and writable-page checks precede access. Reset revalidates the image/page immediately before `WriteProcessMemory`, then reads back the value. | Wrong-image or non-writable pages refuse without mutation. Write, readback, or post-write cancellation uncertainty is `OutcomeUnknown`; tests use an injected owned-memory boundary, not the user's IDE. No reset was invoked during this phase. |
 | `dialogs` | `src/dialogs.cpp` and `test/dialogs_host.cpp`: enumerate same-process top-level popups on the registered IDE desktop, then read native controls or XCGUI controls on the IDE UI thread. Rust reuses the installed UI dispatcher rather than creating a second reader window. The private XMsg body adapter requires XCGUI tag `ts=69DD049C,image=3A3000`, the measured `XObj_GetType` instruction bytes, live registry identity, and bounded string metadata. | Native `#32770` dialogs are covered by a private-desktop Win32 test. The C++ dialog fixture remains the baseline for XCGUI modal bodies, timeout and race cases; the Rust XCGUI path still needs controlled IDE acceptance. Unsupported XCGUI layouts return a diagnostic without exposing stale text. |
 | `active_editor_identity` | `src/tools.cpp`'s no-name `xc_symbol` response copies current path and returns `hEle` as a numeric diagnostic identity. | The number is read-only JSON data and cannot be used to call XCGUI. |
 | `goto_function` | `src/tools.cpp` resolves type 3, gets the active editor (type 16), then calls `XEdit_SetCurPosEx` with the returned line and column; Rust returns all symbol fields, `moved`, and the fallback note. | The C++ functional fixture asserts `moved`; the Rust call still needs real-IDE acceptance. |
@@ -145,11 +146,11 @@ need a host API.
 
 | Tools | Required operation / status |
 |---|---|
-| `xc_status` | Process/transport health and bounded HTTP transcript counters come from plugin/transport; host diagnostics and image-protection state come from host-win. Rust has no visible IDE transcript pane: `mcpLogPane=false`, `mcpLogVisible=false`, `mcpLogRows=0`, `mcpLogLines=0`; pending summary rows are bounded to 4,096. |
+| `xc_status` | Process/transport health and response counts come from plugin/transport; host diagnostics and image-protection state come from host-win. Rust has no visible IDE transcript pane: `mcpLogPane=false`, `mcpLogVisible=false`, `mcpLogRows=0`, `mcpLogPending=0`, `mcpLogLines=0`, and `mcpLogDropped=0`; `mcpLogExchanges` counts completed HTTP responses. |
 | `xc_parse_status`, `xc_reset_parse_count` | Host-win checks the measured PE identity and live page protection before accessing RVA `0x4B83EC`; tools preserve the C++ parsing/warning and reset success/refusal fields. The reset branch is implemented but has not been invoked against the user's IDE. |
 | `xc_get_project` | `project` (documented type 8). |
 | `xc_ide_log` | `log` (documented type 2). |
-| `xc_get_output` | `editor_text(1101)`/fallback `(1012)`; unavailable until UI dispatch. Clear remains unsupported because `XEdit_SetText` corrupts/writes the file. |
+| `xc_get_output` | Reads a complete output-pane snapshot from `editor_text_full(1101)`/fallback `(1012)`, bounded to 32 Mi UTF-16 units, then applies tail-line and response limits. Clear remains unsupported because `XEdit_SetText` corrupts/writes the file. |
 | `xc_get_dialogs` | Implemented in host-win: bounded same-process dialog discovery, native control reads, documented XCGUI control reads, and a version-guarded XMsg body adapter all run on the registered IDE UI thread. The native-dialog path has an isolated Rust message-loop test. Rust's XCGUI/private-layout behavior still needs its controlled IDE acceptance pass. |
 | `xc_editor_get` | `active_editor_snapshot`; unavailable until UI dispatch. |
 | `xc_editor_set` | The established tool writes the file while preserving BOM/CRLF; it does not mutate an IDE editor buffer. Host-win does not take filesystem ownership. |
@@ -162,7 +163,7 @@ need a host API.
 | `xc_build`, `xc_save_all`, `xc_menu_cmd` | Build posts F7 and preserves numeric diagnostic fields; save/menu commands use the allowlisted direct-child menu path. Unsupported arbitrary menu IDs or guessed command types are rejected. |
 | `xc_module_info` | `module_info` (documented type 17). |
 | `xc_module_list`, `xc_module_search`, `xc_module_add`, `xc_module_remove`, `xc_module_create` | Filesystem/XML module-library operations in `src/tools.cpp`; no IDE host call to add here. |
-| `xc_server`, `xc_probe_cmd` | `xc_server` is implemented by plugin/transport runtime, not host-win; stop only requests shutdown on the request worker and the owner joins later. `xc_probe_cmd` preserves the legacy argument/safety preflight but does not invoke `funSet`: `task_plug`/`task_plug_string` behavior and side effects are unestablished. |
+| `xc_server`, `xc_probe_cmd` | `xc_server` is implemented by plugin/transport runtime, not host-win; request-worker stop only requests shutdown, restart joins the old accept thread before rebinding, and completed retired workers are reaped during normal status/start progress. `xc_probe_cmd` preserves input preflight but rejects all execution: type 20/21 enqueue plugin callbacks 13/14, and type 21 reads the C++ tool's null UTF-16 payload when its queue is active. |
 
 ### `xc_symbol` record fields
 
@@ -193,19 +194,21 @@ with bounds of 4,096 units for `name` and `alias` and 32,768 units for `file`.
 
 `src/mcp_log.cpp`'s visible transcript pane is separate from `xc_ide_log`: it
 binds event 11, creates a pane/editor, then flushes queued lines on the UI
-thread. Rust does not create that pane. The transport keeps a bounded
-in-memory request summary instead: accepted requests advance
-`mcpLogExchanges`, retained summary rows appear in `mcpLogPending`, overflow
-advances `mcpLogDropped`, and `mcpLogLines` stays zero because no pane rows have
-been flushed.
+thread. Rust does not create that pane because the measured unload path only
+clears the plugin's `funSet` event table; it does not prove that an already
+running XCGUI window callback has unwound or that its callback is unregistered.
+Rust preserves the counters' meaning instead of treating retained memory as a
+pane: `mcpLogPending`, `mcpLogLines`, and `mcpLogDropped` stay zero;
+`mcpLogExchanges` counts each generated HTTP response handed to the response
+writer, including a framing-error response.
 
 ## Explicitly unsupported pending evidence or composition
 
-- `xc_probe_cmd` remains blocked because no source or measured evidence ties
-  types 20/21 to harmless behavior or establishes their payload/output effects.
-  Next, identify their implementation for the exact IDE image and establish
-  the complete payload contract before considering an isolated call; do not
-  run a general probe.
+- `xc_probe_cmd` remains blocked because type 21 dereferences the C++ tool's
+  null UTF-16 payload when the task queue is active, and both types enqueue
+  plugin events 13/14. A future implementation needs a valid payload contract,
+  the intended callback ID/recipient, and evidence for installed-plugin effects;
+  do not invoke either probe in the IDE.
 - `xc_goto_function` follows the existing C++ type-3/editor/caret call path and
   has a real-IDE C++ fixture that expects `moved=true`, but the Rust implementation
   still needs its own live-IDE acceptance pass. `xc_get_dialogs` also needs a

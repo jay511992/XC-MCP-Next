@@ -47,12 +47,14 @@ struct FakeHost {
     dialog_result: Result<DialogReadResult, ToolError>,
     build_result: BuildResult,
     editor_identity: Option<EditorIdentity>,
+    output_text: Mutex<String>,
     dispatches: AtomicUsize,
     calls: Mutex<Vec<String>>,
     menu_commands: Mutex<Vec<MenuCommand>>,
     key_commands: Mutex<Vec<KeyCommand>>,
     import_error: Option<ToolError>,
     cancel_after_menu: bool,
+    cancel_after_output: bool,
 }
 
 impl FakeHost {
@@ -127,12 +129,14 @@ impl FakeHost {
                 file: format!("{project_dir}\\main.xc"),
                 handle_identity: Some(0x4444),
             }),
+            output_text: Mutex::new("first\nsecond\nthird\n".into()),
             dispatches: AtomicUsize::new(0),
             calls: Mutex::new(Vec::new()),
             menu_commands: Mutex::new(Vec::new()),
             key_commands: Mutex::new(Vec::new()),
             import_error: None,
             cancel_after_menu: false,
+            cancel_after_output: false,
         }
     }
 
@@ -273,17 +277,25 @@ impl HostContext for FakeHost {
     fn editor_text(
         &self,
         _pane_id: i32,
-        _max_chars: usize,
+        max_chars: usize,
         context: &ToolContext<'_>,
     ) -> Result<EditorText, ToolError> {
-        self.route("editor_text", context, || {
+        let result = self.route("editor_text", context, || {
+            let full = self.output_text.lock().unwrap().clone();
+            let units = full.encode_utf16().collect::<Vec<_>>();
+            let copied = units.len().min(max_chars);
+            let text = String::from_utf16(&units[..copied]).unwrap();
             Ok(EditorText {
-                text: "first\nsecond\nthird\n".into(),
-                length: 19,
-                rows: 4,
-                truncated: false,
+                text,
+                length: units.len() as i32,
+                rows: full.lines().count() as i32 + 1,
+                truncated: copied < units.len(),
             })
-        })
+        });
+        if self.cancel_after_output {
+            context.cancellation.cancel();
+        }
+        result
     }
 
     fn active_editor_snapshot(
@@ -380,7 +392,7 @@ impl FakeRuntime {
                     pane: false,
                     visible: false,
                     rows: 0,
-                    pending: 2,
+                    pending: 0,
                     exchanges: 1,
                     lines: 0,
                     dropped: 0,
@@ -736,7 +748,9 @@ fn xc_status_composes_live_runtime_and_numeric_host_diagnostics() {
     assert_eq!(result["httpRunning"], true);
     assert_eq!(result["toolCount"], 30);
     assert_eq!(result["mcpLogPane"], false);
-    assert_eq!(result["mcpLogPending"], 2);
+    assert_eq!(result["mcpLogVisible"], false);
+    assert_eq!(result["mcpLogRows"], 0);
+    assert_eq!(result["mcpLogPending"], 0);
     assert_eq!(result["mcpLogExchanges"], 1);
     assert_eq!(result["mcpLogLines"], 0);
     assert_eq!(result["mcpLogDropped"], 0);
@@ -813,6 +827,88 @@ fn output_tail_keeps_the_cpp_tail_semantics() {
     assert_eq!(result["text"], "second\nthird\n");
     assert_eq!(result["length"], 19);
     assert_eq!(result["cleared"], false);
+}
+
+#[test]
+fn output_reads_the_full_pane_before_applying_uncapped_tail_and_unicode_limits() {
+    let project = TempDirectory::new();
+    let host = Arc::new(FakeHost::new(&project.0.to_string_lossy()));
+    let full = format!("old\n{}尾😀\n", "line\n".repeat(20_000));
+    let full_units = full.encode_utf16().count();
+    *host.output_text.lock().unwrap() = full;
+    let tools = LiveTools::with_host(host);
+    let cancellation = Cancellation::default();
+
+    let result = call_json(
+        &tools,
+        "xc_get_output",
+        r#"{"tailLines":1,"maxChars":0}"#,
+        &cancellation,
+    );
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["length"], full_units as i64);
+    assert_eq!(result["text"], "尾😀\n");
+
+    let result = call_json(
+        &tools,
+        "xc_get_output",
+        r#"{"tailLines":1,"maxChars":-1}"#,
+        &cancellation,
+    );
+    assert_eq!(result["text"], "尾😀\n");
+
+    let unicode = Arc::new(FakeHost::new(&project.0.to_string_lossy()));
+    *unicode.output_text.lock().unwrap() = "A😀B".into();
+    let tools = LiveTools::with_host(unicode);
+    let result = call_json(
+        &tools,
+        "xc_get_output",
+        r#"{"tailLines":0,"maxChars":4}"#,
+        &cancellation,
+    );
+    assert_eq!(result["text"], "B");
+    assert_eq!(result["text"].as_str().unwrap().as_bytes(), b"B");
+}
+
+#[test]
+fn output_propagates_cancellation_after_the_full_snapshot_before_tail_work() {
+    let project = TempDirectory::new();
+    let mut host = FakeHost::new(&project.0.to_string_lossy());
+    host.cancel_after_output = true;
+    let tools = LiveTools::with_host(Arc::new(host));
+    let cancellation = Cancellation::default();
+
+    let error = tools
+        .call_json(
+            "xc_get_output",
+            r#"{"tailLines":1,"maxChars":0}"#,
+            &context(&cancellation),
+        )
+        .unwrap_err();
+
+    assert_eq!(error.kind, ErrorKind::Cancelled);
+    assert_eq!(error.retry_safety, RetrySafety::OutcomeUnknown);
+}
+
+#[test]
+fn probe_types_twenty_and_twenty_one_report_the_measured_payload_and_plugin_event_risk() {
+    let tools = LiveTools::new();
+    let cancellation = Cancellation::default();
+    for id in [20, 21] {
+        let error = tools
+            .call_json(
+                "xc_probe_cmd",
+                &format!(r#"{{"cmd_id":{id}}}"#),
+                &context(&cancellation),
+            )
+            .unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::HostUnavailable);
+        assert!(error.message.contains("enqueue plugin callbacks 13/14"));
+        if id == 21 {
+            assert!(error.message.contains("null UTF-16 payload"));
+        }
+    }
 }
 
 #[test]

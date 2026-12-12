@@ -160,7 +160,7 @@ impl LiveTools {
             "xc_reset_parse_count" => self.reset_parse_count(context),
             "xc_get_dialogs" => self.dialogs(arguments, context),
             "xc_probe_cmd" => Err(host_unavailable(
-                "xc_probe_cmd is not run: type 20/21 task_plug behavior and side effects are not established",
+                "xc_probe_cmd is disabled: types 20/21 enqueue plugin callbacks 13/14; type 21 dereferences the C++ tool's null UTF-16 payload when the IDE queue is active, and type 20 also forwards a null payload. These calls can crash the IDE or trigger installed plugin handlers; no replacement payload or target callback behavior is validated",
             )),
             "xc_server" => self.server_action(arguments, context),
             "xc_get_project" => {
@@ -473,18 +473,16 @@ impl LiveTools {
         context: &ToolContext<'_>,
     ) -> Result<Value, ToolError> {
         let max_chars = match int_arg(arguments.get("maxChars"), DEFAULT_OUTPUT_CHARS as i32) {
-            value if value <= 0 => return Err(host_unavailable(
-                "xc_get_output's uncapped maxChars mode is not supported by the bounded host API",
-            )),
+            value if value <= 0 => usize::MAX,
             value => value as usize,
         };
         let tail_lines =
             int_arg(arguments.get("tailLines"), DEFAULT_OUTPUT_LINES as i32).max(0) as usize;
         let host = self.host("xc_get_output")?;
-        let text = match host.editor_text(1101, max_chars, context) {
+        let text = match host.editor_text_full(1101, context) {
             Ok(text) => text,
             Err(first) if first.kind == ErrorKind::HostUnavailable => {
-                match host.editor_text(1012, max_chars, context) {
+                match host.editor_text_full(1012, context) {
                     Ok(text) => text,
                     Err(second) if second.kind == ErrorKind::HostUnavailable => {
                         if first.message == "IDE pane is unavailable"
@@ -502,7 +500,7 @@ impl LiveTools {
         context.check()?;
         if text.truncated {
             return Err(host_unavailable(
-                "xc_get_output cannot preserve the C++ tail semantics from a truncated editor snapshot",
+                "host adapter could not provide the complete output snapshot needed for tail semantics",
             ));
         }
         let body = tail_text(&text.text, tail_lines, max_chars);
@@ -1656,25 +1654,25 @@ impl LiveTools {
             }
             return Ok(path);
         }
-        let mut roots = Vec::new();
+        let mut project_root = None;
         match self
             .host("project root")
             .and_then(|host| host.project(context))
         {
             Ok(project) if !project.directory.is_empty() => {
-                roots.push(PathBuf::from(project.directory));
+                project_root = Some(PathBuf::from(project.directory));
             }
             Ok(_) => {}
             Err(error) if error.kind == ErrorKind::HostUnavailable => {}
             Err(error) => return Err(error),
         }
-        if let Ok(ide_root) = ide_root_path() {
-            let data = ide_root.join("data");
-            if data.is_dir() {
-                roots.push(data.join("XC-Module"));
-                roots.push(data.join("XC-Module-dev"));
-            }
-        }
+        let paths = xcmcp_host_win::host_paths().ok();
+        let ide_root = ide_root_from_paths(
+            paths.as_ref(),
+            std::env::var_os("XC_IDE_ROOT").map(PathBuf::from),
+        )
+        .ok();
+        let roots = scoped_roots(project_root, ide_root.as_deref(), paths.as_ref());
         checked_path(path, false, &roots)
     }
 
@@ -2433,18 +2431,17 @@ fn tail_text(text: &str, lines: usize, chars: usize) -> String {
 }
 
 fn ide_root_path() -> Result<PathBuf, ToolError> {
-    if let Some(override_root) = std::env::var_os("XC_IDE_ROOT").map(PathBuf::from) {
-        if override_root.join("data").is_dir() {
-            return Ok(override_root);
-        }
-    }
+    let paths = xcmcp_host_win::host_paths().ok();
+    ide_root_from_paths(
+        paths.as_ref(),
+        std::env::var_os("XC_IDE_ROOT").map(PathBuf::from),
+    )
+}
 
-    let paths = xcmcp_host_win::host_paths().map_err(|error| {
-        host_unavailable(format!(
-            "IDE module root could not be resolved from the running IDE: {}",
-            error.message
-        ))
-    })?;
+fn ide_root_from_paths(
+    paths: Option<&xcmcp_host_win::HostPaths>,
+    override_root: Option<PathBuf>,
+) -> Result<PathBuf, ToolError> {
     let root_for_data = |candidate: &Path| {
         if candidate.join("data").is_dir() {
             Some(candidate.to_path_buf())
@@ -2459,23 +2456,52 @@ fn ide_root_path() -> Result<PathBuf, ToolError> {
         }
     };
 
-    if let Some(root) = root_for_data(&paths.ide_root) {
-        return Ok(root);
-    }
-    for ancestor in paths.plugin_file.ancestors() {
-        if ancestor
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case("data"))
-        {
-            if let Some(root) = ancestor.parent() {
-                return Ok(root.to_path_buf());
+    if let Some(paths) = paths {
+        if let Some(root) = root_for_data(&paths.ide_root) {
+            return Ok(root);
+        }
+        for ancestor in paths.plugin_file.ancestors() {
+            if ancestor
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("data"))
+            {
+                if let Some(root) = ancestor.parent() {
+                    return Ok(root.to_path_buf());
+                }
             }
         }
     }
+    if let Some(override_root) = override_root.as_deref() {
+        if let Some(root) = root_for_data(override_root) {
+            return Ok(root);
+        }
+    }
     Err(host_unavailable(
-        "IDE module root could not be found (XC_IDE_ROOT has no data directory and the running IDE location has no data directory)",
+        "IDE module root could not be found from the running IDE or XC_IDE_ROOT",
     ))
+}
+
+fn scoped_roots(
+    project_root: Option<PathBuf>,
+    ide_root: Option<&Path>,
+    host_paths: Option<&xcmcp_host_win::HostPaths>,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(project_root) = project_root {
+        roots.push(project_root);
+    }
+    if let Some(ide_root) = ide_root {
+        let data = ide_root.join("data");
+        if data.is_dir() {
+            roots.push(data.join("XC-Module"));
+            roots.push(data.join("XC-Module-dev"));
+        }
+    }
+    if let Some(plugin_dir) = host_paths.and_then(|paths| paths.plugin_file.parent()) {
+        roots.push(plugin_dir.to_path_buf());
+    }
+    roots
 }
 
 fn module_library_root(location: &str) -> Result<PathBuf, ToolError> {
@@ -3248,6 +3274,42 @@ mod tests {
                 ]
             )
         );
+    }
+
+    #[test]
+    fn installed_ide_root_wins_over_environment_and_plugin_directory_is_scoped() {
+        static NEXT_PATH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_PATH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("xcmcp-paths-{}-{id}", std::process::id()));
+        let installed = base.join("installed");
+        let override_root = base.join("override");
+        let plugin_dir = installed.join("data").join("plug");
+        fs::create_dir_all(installed.join("data")).unwrap();
+        fs::create_dir_all(override_root.join("data")).unwrap();
+        fs::create_dir_all(&plugin_dir).unwrap();
+        let paths = xcmcp_host_win::HostPaths {
+            ide_root: installed.clone(),
+            plugin_file: plugin_dir.join("plug_xcmcp.dll"),
+        };
+
+        assert_eq!(
+            ide_root_from_paths(Some(&paths), Some(override_root.clone())).unwrap(),
+            installed
+        );
+        assert_eq!(
+            ide_root_from_paths(None, Some(override_root.clone())).unwrap(),
+            override_root
+        );
+
+        let roots = scoped_roots(None, None, Some(&paths));
+        let candidate = plugin_dir.join("plugin-state.json");
+        assert_eq!(
+            checked_path(&candidate.to_string_lossy(), false, &roots).unwrap(),
+            fs::canonicalize(&plugin_dir)
+                .unwrap()
+                .join("plugin-state.json")
+        );
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]

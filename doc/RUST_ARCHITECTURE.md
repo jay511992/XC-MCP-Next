@@ -6,17 +6,7 @@ This is the single interface contract for the Rust migration. Consumers should i
 
 Keep one in-process Windows plugin DLL and replace implementation behind stable boundaries in small, reviewable increments. The Rust deliverable is an x64 `cdylib` named `plug_xcmcp.dll`, not a sidecar process and not a second transport. Preserve the current JSON/HTTP and MCP contract while ports are in progress. Do not expose raw C++/Rust objects, Rust strings, `Vec`, trait objects, or panic payloads across the plugin ABI.
 
-The initial workspace is in `rust/`:
-
-```text
-rust/
-  Cargo.toml
-  crates/
-    xcmcp-core/       # shared contracts, errors, tool/session traits; no Win32 calls
-    xcmcp-plugin/     # cdylib exports, lifecycle and composition root
-```
-
-The canonical product crate set (including the existing skeleton) is:
+The workspace is in `rust/`, with these seven canonical product crates:
 
 ```text
 rust/crates/xcmcp-core/       # portable contracts, shared error/session/context types
@@ -32,7 +22,7 @@ These seven names are canonical: consumers must not introduce alternate protocol
 
 Dependency direction is `plugin -> {mcp, transport, host-win, ide-tools, workspace, core}`, `mcp -> core`, `transport -> core`, `ide-tools -> {host-win, core}`, `workspace -> {host-win, core}`, and `host-win -> core`. The MCP handler receives a `ToolRegistry` from composition; HTTP transport receives a request handler and does not own JSON-RPC. The plugin is the only crate that exports host entry symbols and owns lifecycle/composition. The host-win crate alone owns unsafe `funSet`, XCGUI and Win32/UI-thread adapters; ide-tools may call its safe adapter interfaces but must not define them. Core never depends on a platform or product adapter. Keep `xcbuild/` and `bridge/` as separate optional clients, not DLL runtime dependencies.
 
-The checked-in `rust/` workspace is deliberately only a compilable boundary skeleton. It does not yet export callable plugin entrypoints or claim functional Rust parity.
+The integration candidate contains all seven crates and the four plugin exports. Candidate adoption, test evidence and remaining implementation are recorded in [the implementation status](rust-migration/IMPLEMENTATION_STATUS.md); functional parity and production cutover still require the gates below.
 
 ## Host ABI and ownership
 
@@ -53,11 +43,13 @@ Any future Rust-owned buffer crossing C must use an explicit pointer+length cont
 
 ## Runtime, threads, lifetime and cancellation
 
-There is one plugin runtime and one HTTP instance per IDE process. Runtime states are `Fresh -> Initializing -> Active -> Closing -> Closed`; duplicate init/exit calls are safe. Startup does not call `funSet` synchronously from init: the IDE panes/bridge are not ready then. Current C++ waits 6 seconds on a cancellable boot worker before querying panes and starting HTTP. Preserve deferred startup, cancellability, and truthful startup failure; the exact delay may change only with measured host-ready evidence.
+There is one plugin runtime and one HTTP instance per IDE process. Runtime states are `Fresh -> Initializing -> Active -> Closing -> Closed`; duplicate init/exit calls are safe. Normal pane queries and host work must wait until the IDE panes/bridge are ready. Current C++ waits 6 seconds on a cancellable boot worker before querying panes and starting HTTP. Event registration is a separate init-time operation: `src/plugin.cpp` calls `mcp_log::install`, which synchronously binds the event callback with `SET_BIND_EVENT`; the pane is created in event 11 using `Data.v[1]`, as documented in `doc/abi.md:129–139`. Preserve that registration timing, deferred ordinary host work, cancellability, and truthful startup failure; the six-second delay may change only with measured host-ready evidence.
 
 The listener accepts loopback connections, dispatches requests to connection workers, and serializes IDE-facing request execution with one process-wide dispatch lock. Only the UI thread may perform XCGUI or IDE UI work. The Rust host adapter must marshal those operations to the IDE UI thread; it must not block that thread waiting for work that itself needs the UI thread. A per-request cancellation token signals disconnect, timeout or unload to queued work. Cancellation is cooperative: once a mutating operation has begun, a caller timeout does not prove it did not complete. Return an explicit outcome-unknown error and require readback before retry; never imply rollback or kill a running IDE operation.
 
 Shutdown order is contractual: reject/cancel pending UI work; stop dialog/log dispatchers; mark HTTP unavailable and stop accepting; close active sockets to wake blocked workers; join accept and connection workers; stop/close owned child processes; release host references last. No thread may call host code after unload begins. Never detach threads that capture plugin state. ToolContext carries cancellation and an optional deadline (`None` means cancellation-only); set `Some` only for a documented operation-specific limit. HTTP/MCP must not impose a global handler deadline absent from the C++ contract.
+
+The inspected IDE build ignores the exit callback's return value and calls `FreeLibrary` immediately. A rejected shutdown therefore requires plugin-owned module residency; returning failure and retaining Rust state alone is unsafe. The exact loader instructions and normal caller sequence are recorded in [host exit evidence](rust-migration/HOST_EXIT_EVIDENCE.md). Successful owner-thread shutdown and failure-path residency both need isolated validation before real unload is accepted.
 
 ## MCP and tool registration
 
@@ -118,4 +110,4 @@ The numbered gates below match the matrix's slices exactly; no gate implies Rust
 8. **Rust cutover:** relevant native acceptance for 92/92 tools, schemas, MCP/HTTP, sessions, host lifetime and package; retain C++ rollback selection until the agreed rollback window closes.
 9. **Retire C++:** only after accepted Rust-only release, rollback window closure, no selector consumer, and retained release evidence.
 
-The checked-in workspace skeleton has only passed Rust metadata and compile checks. It has not passed any product adoption gate above.
+Use [the implementation status](rust-migration/IMPLEMENTATION_STATUS.md) for the accepted candidate and its evidence. Offline tests and a release DLL do not settle the real IDE load, callback lifetime, tool-parity or cutover gates.

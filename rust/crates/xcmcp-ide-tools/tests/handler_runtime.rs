@@ -5,10 +5,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use xcmcp_core::{Cancellation, ErrorKind, RetrySafety, ToolContext, ToolError, ToolRegistry};
 use xcmcp_host_win::{
-    CodeEditor, EditorSnapshot, EditorText, HostContext, HostElement, KeyCommand, MainWindow,
-    MenuCommand, ModuleInfo, ModuleLookup, ProjectInfo,
+    BuildResult, CodeEditor, DialogDiagnostic, DialogReadResult, DialogRow, EditorIdentity,
+    EditorSnapshot, EditorText, GotoFunctionResult, HostContext, HostDiagnostics, HostElement,
+    KeyCommand, MainWindow, MenuCommand, ModuleInfo, ModuleLookup, ParseCountReset,
+    ParseCountStatus, ProjectInfo,
 };
-use xcmcp_ide_tools::LiveTools;
+use xcmcp_ide_tools::{
+    LiveRuntime, LiveTools, RuntimeLogStats, RuntimeStatus, ServerAction, ServerActionResult,
+};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -37,6 +41,12 @@ struct FakeHost {
     project_error: Option<ToolError>,
     symbol_result: Result<xcmcp_host_win::SymbolInfo, ToolError>,
     symbol_queries: Mutex<Vec<SymbolQuery>>,
+    parse_status: ParseCountStatus,
+    reset_result: ParseCountReset,
+    diagnostics: HostDiagnostics,
+    dialog_result: Result<DialogReadResult, ToolError>,
+    build_result: BuildResult,
+    editor_identity: Option<EditorIdentity>,
     dispatches: AtomicUsize,
     calls: Mutex<Vec<String>>,
     menu_commands: Mutex<Vec<MenuCommand>>,
@@ -66,6 +76,57 @@ impl FakeHost {
                 file: "src/widget.xc".into(),
             }),
             symbol_queries: Mutex::new(Vec::new()),
+            parse_status: ParseCountStatus {
+                count: Some(2),
+                image_tag: "ts=69DB26DC,image=597000".into(),
+                writable: true,
+                block_reason: None,
+            },
+            reset_result: ParseCountReset {
+                wrote: true,
+                before: Some(2),
+                after: Some(0),
+                image_tag: "ts=69DB26DC,image=597000".into(),
+                block_reason: None,
+            },
+            diagnostics: HostDiagnostics {
+                version: 3,
+                fun_set: 0x1111,
+                main_frame: 0x2222,
+                ide_image: "ts=69DB26DC,image=597000".into(),
+                parse_count_writable: true,
+                parse_count_block_reason: None,
+            },
+            dialog_result: Ok(DialogReadResult {
+                ok: true,
+                complete: true,
+                pid: 1234,
+                count: 1,
+                truncated: false,
+                dialogs: vec![DialogRow {
+                    hwnd: "0x123".into(),
+                    pid: 1234,
+                    class_name: "#32770".into(),
+                    source: "win32".into(),
+                    title: "Build failed".into(),
+                    text: "Missing file".into(),
+                    readable: true,
+                    truncated: false,
+                    candidate: None,
+                    error: None,
+                }],
+                errors: Vec::new(),
+            }),
+            build_result: BuildResult {
+                sent: true,
+                main_frame_identity: 0x2222,
+                hwnd_identity: 0x3333,
+                main_frame_is_window: true,
+            },
+            editor_identity: Some(EditorIdentity {
+                file: format!("{project_dir}\\main.xc"),
+                handle_identity: Some(0x4444),
+            }),
             dispatches: AtomicUsize::new(0),
             calls: Mutex::new(Vec::new()),
             menu_commands: Mutex::new(Vec::new()),
@@ -106,6 +167,30 @@ impl HostContext for FakeHost {
         self.dispatches.fetch_add(1, Ordering::Relaxed);
         operation()?;
         context.check()
+    }
+
+    fn diagnostics(&self, context: &ToolContext<'_>) -> Result<HostDiagnostics, ToolError> {
+        self.route("diagnostics", context, || Ok(self.diagnostics.clone()))
+    }
+
+    fn dialogs(
+        &self,
+        _max_chars: usize,
+        context: &ToolContext<'_>,
+    ) -> Result<DialogReadResult, ToolError> {
+        self.route("dialogs", context, || self.dialog_result.clone())
+    }
+
+    fn parse_count_status(&self, context: &ToolContext<'_>) -> Result<ParseCountStatus, ToolError> {
+        self.route("parse_count_status", context, || {
+            Ok(self.parse_status.clone())
+        })
+    }
+
+    fn reset_parse_count(&self, context: &ToolContext<'_>) -> Result<ParseCountReset, ToolError> {
+        self.route("reset_parse_count", context, || {
+            Ok(self.reset_result.clone())
+        })
     }
 
     fn pane_handle(
@@ -157,6 +242,32 @@ impl HostContext for FakeHost {
                 file: format!("{}\\main.xc", self.project.directory),
             }))
         })
+    }
+
+    fn active_editor_identity(
+        &self,
+        context: &ToolContext<'_>,
+    ) -> Result<Option<EditorIdentity>, ToolError> {
+        self.route("active_editor_identity", context, || {
+            Ok(self.editor_identity.clone())
+        })
+    }
+
+    fn goto_function(
+        &self,
+        _name: &str,
+        context: &ToolContext<'_>,
+    ) -> Result<GotoFunctionResult, ToolError> {
+        self.route("goto_function", context, || {
+            Ok(GotoFunctionResult {
+                symbol: self.symbol_result.clone().unwrap(),
+                moved: true,
+            })
+        })
+    }
+
+    fn build(&self, context: &ToolContext<'_>) -> Result<BuildResult, ToolError> {
+        self.route("build", context, || Ok(self.build_result))
     }
 
     fn editor_text(
@@ -250,6 +361,68 @@ impl HostContext for FakeHost {
     }
 }
 
+struct FakeRuntime {
+    status: RuntimeStatus,
+    result: ServerActionResult,
+    actions: Mutex<Vec<ServerAction>>,
+    cancel_after_action: bool,
+}
+
+impl FakeRuntime {
+    fn new() -> Self {
+        Self {
+            status: RuntimeStatus {
+                running: true,
+                port: 19001,
+                instance_id: "1234-start".into(),
+                pid: 1234,
+                log: RuntimeLogStats {
+                    pane: false,
+                    visible: false,
+                    rows: 0,
+                    pending: 2,
+                    exchanges: 1,
+                    lines: 0,
+                    dropped: 0,
+                },
+            },
+            result: ServerActionResult {
+                ok: true,
+                running: true,
+                port: 19001,
+                instance_id: "1234-start".into(),
+                pid: 1234,
+            },
+            actions: Mutex::new(Vec::new()),
+            cancel_after_action: false,
+        }
+    }
+}
+
+impl LiveRuntime for FakeRuntime {
+    fn status(&self, context: &ToolContext<'_>) -> Result<RuntimeStatus, ToolError> {
+        context.check()?;
+        Ok(self.status.clone())
+    }
+
+    fn server_action(
+        &self,
+        action: ServerAction,
+        context: &ToolContext<'_>,
+    ) -> Result<ServerActionResult, ToolError> {
+        context.check()?;
+        self.actions.lock().unwrap().push(action);
+        if self.cancel_after_action {
+            context.cancellation.cancel();
+        }
+        let mut result = self.result.clone();
+        if action == ServerAction::Stop {
+            result.running = false;
+        }
+        Ok(result)
+    }
+}
+
 fn context(cancellation: &Cancellation) -> ToolContext<'_> {
     ToolContext {
         cancellation,
@@ -267,6 +440,317 @@ fn call_json(
         .call_json(name, arguments, &context(cancellation))
         .unwrap();
     serde_json::from_str(&output).unwrap()
+}
+
+#[test]
+fn typed_status_parse_reset_build_goto_and_runtime_responses_keep_cpp_fields() {
+    let project = TempDirectory::new();
+    let host = Arc::new(FakeHost::new(&project.0.to_string_lossy()));
+    let runtime = Arc::new(FakeRuntime::new());
+    let tools = LiveTools::with_host_and_runtime(host.clone(), runtime);
+    let cancellation = Cancellation::default();
+
+    assert_eq!(
+        call_json(&tools, "xc_parse_status", "{}", &cancellation),
+        json!({
+            "ok": true,
+            "count": 2,
+            "parsing": true,
+            "message": "代码解析中,请稍后!"
+        })
+    );
+    assert_eq!(
+        call_json(&tools, "xc_reset_parse_count", "{}", &cancellation),
+        json!({
+            "ok": true,
+            "wrote": true,
+            "before": 2,
+            "after": 0,
+            "ideImage": "ts=69DB26DC,image=597000"
+        })
+    );
+    assert_eq!(
+        call_json(&tools, "xc_build", "{}", &cancellation),
+        json!({
+            "ok": true,
+            "status": "dispatched",
+            "action": "F7",
+            "channel": "PostMessage WM_KEYDOWN/UP",
+            "hMainFrame": 0x2222,
+            "hwnd": 0x3333,
+            "mainFrameIsWindow": true,
+            "compiled": null,
+            "note": "ok/status 只表示快捷键已投递，不代表编译成功。必须用 xc_get_output 看输出里出现『错误列表』还是『跳过编译』。源码未更改时 IDE 可能跳过编译；强制重建可用 xc_menu_cmd recompile。"
+        })
+    );
+    assert_eq!(
+        call_json(
+            &tools,
+            "xc_goto_function",
+            r#"{"name":"Widget"}"#,
+            &cancellation
+        ),
+        json!({
+            "ok": true,
+            "symbol_type": 7,
+            "lineno": 23,
+            "col1": 4,
+            "col2": 19,
+            "extra1": -2,
+            "extra2": 11,
+            "name": "Widget",
+            "alias": "widget_alias",
+            "file": "src/widget.xc",
+            "moved": true
+        })
+    );
+}
+
+#[test]
+fn dialog_tool_preserves_snapshot_fields_diagnostics_and_cancellation() {
+    let project = TempDirectory::new();
+    let host = Arc::new(FakeHost::new(&project.0.to_string_lossy()));
+    let tools = LiveTools::with_host(host.clone());
+    let cancellation = Cancellation::default();
+
+    assert_eq!(
+        call_json(
+            &tools,
+            "xc_get_dialogs",
+            r#"{"maxChars":512}"#,
+            &cancellation
+        ),
+        json!({
+            "ok": true,
+            "complete": true,
+            "pid": 1234,
+            "count": 1,
+            "truncated": false,
+            "dialogs": [{
+                "hwnd": "0x123",
+                "pid": 1234,
+                "className": "#32770",
+                "source": "win32",
+                "title": "Build failed",
+                "text": "Missing file",
+                "readable": true,
+                "truncated": false
+            }],
+            "errors": []
+        })
+    );
+
+    let mut failed_host = FakeHost::new(&project.0.to_string_lossy());
+    failed_host.dialog_result = Ok(DialogReadResult {
+        ok: false,
+        complete: false,
+        pid: 1234,
+        count: 1,
+        truncated: false,
+        dialogs: vec![DialogRow {
+            hwnd: "0x456".into(),
+            pid: 1234,
+            class_name: "#32770".into(),
+            source: "win32".into(),
+            title: String::new(),
+            text: String::new(),
+            readable: false,
+            truncated: false,
+            candidate: Some(true),
+            error: Some("ui_thread_unavailable".into()),
+        }],
+        errors: vec![DialogDiagnostic {
+            code: "ui_thread_unavailable".into(),
+            message: "弹窗不属于已注册的 IDE UI 线程，未跨线程访问控件".into(),
+            hwnd: Some("0x456".into()),
+        }],
+    });
+    let failed = LiveTools::with_host(Arc::new(failed_host));
+    assert_eq!(
+        call_json(&failed, "xc_get_dialogs", "{}", &cancellation),
+        json!({
+            "ok": false,
+            "complete": false,
+            "pid": 1234,
+            "count": 1,
+            "truncated": false,
+            "dialogs": [{
+                "hwnd": "0x456",
+                "pid": 1234,
+                "className": "#32770",
+                "source": "win32",
+                "title": "",
+                "text": "",
+                "readable": false,
+                "truncated": false,
+                "candidate": true,
+                "error": "ui_thread_unavailable"
+            }],
+            "errors": [{
+                "code": "ui_thread_unavailable",
+                "message": "弹窗不属于已注册的 IDE UI 线程，未跨线程访问控件",
+                "hwnd": "0x456"
+            }]
+        })
+    );
+
+    let mut cancelled_host = FakeHost::new(&project.0.to_string_lossy());
+    cancelled_host.dialog_result = Err(ToolError::new(
+        ErrorKind::Cancelled,
+        "dialog read cancelled after dispatch began",
+        RetrySafety::OutcomeUnknown,
+    ));
+    let cancelled = LiveTools::with_host(Arc::new(cancelled_host));
+    let error = cancelled
+        .call_json("xc_get_dialogs", "{}", &context(&cancellation))
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Cancelled);
+    assert_eq!(error.retry_safety, RetrySafety::OutcomeUnknown);
+}
+
+#[test]
+fn parse_and_build_failures_preserve_host_safety_results() {
+    let project = TempDirectory::new();
+    let mut fake = FakeHost::new(&project.0.to_string_lossy());
+    fake.parse_status.count = None;
+    fake.parse_status.writable = false;
+    fake.parse_status.block_reason = Some("IDE image is not validated".into());
+    fake.reset_result = ParseCountReset {
+        wrote: false,
+        before: None,
+        after: None,
+        image_tag: "ts=00000000,image=0".into(),
+        block_reason: Some("IDE image is not validated".into()),
+    };
+    fake.build_result = BuildResult {
+        sent: false,
+        main_frame_identity: 0x2222,
+        hwnd_identity: 0,
+        main_frame_is_window: false,
+    };
+    let host = Arc::new(fake);
+    let tools = LiveTools::with_host(host);
+    let cancellation = Cancellation::default();
+
+    assert_eq!(
+        call_json(&tools, "xc_parse_status", "{}", &cancellation),
+        json!({
+            "ok": true,
+            "count": -1,
+            "parsing": false,
+            "warning": "解析计数器为负值，异常漂移"
+        })
+    );
+    assert_eq!(
+        call_json(&tools, "xc_reset_parse_count", "{}", &cancellation),
+        json!({
+            "ok": false,
+            "wrote": false,
+            "error": "拒绝写入宿主内存: IDE image is not validated",
+            "ideImage": "ts=00000000,image=0",
+            "note": "该工具直接写 IDE 主模块偏移 0x4B83EC，已加映像边界 + VirtualQuery 可写门禁；不匹配时不做任何写入。"
+        })
+    );
+    assert_eq!(
+        call_json(&tools, "xc_build", "{}", &cancellation),
+        json!({
+            "ok": false,
+            "status": "failed",
+            "action": "F7",
+            "channel": "PostMessage WM_KEYDOWN/UP",
+            "hMainFrame": 0x2222,
+            "hwnd": 0,
+            "mainFrameIsWindow": false,
+            "compiled": null,
+            "error": "主窗口句柄无效，无法投递编译快捷键"
+        })
+    );
+}
+
+#[test]
+fn server_actions_use_runtime_state_and_report_cancelled_mutations_as_unknown() {
+    let project = TempDirectory::new();
+    let host = Arc::new(FakeHost::new(&project.0.to_string_lossy()));
+    let runtime = Arc::new(FakeRuntime::new());
+    let tools = LiveTools::with_host_and_runtime(host, runtime.clone());
+    let cancellation = Cancellation::default();
+
+    assert_eq!(
+        call_json(&tools, "xc_server", r#"{"action":"status"}"#, &cancellation),
+        json!({
+            "ok": true,
+            "running": true,
+            "port": 19001,
+            "instanceId": "1234-start",
+            "pid": 1234
+        })
+    );
+    assert_eq!(
+        call_json(&tools, "xc_server", r#"{"action":"stop"}"#, &cancellation),
+        json!({"ok":true,"running":false})
+    );
+    assert_eq!(
+        call_json(&tools, "xc_server", r#"{"action":"start"}"#, &cancellation),
+        json!({"ok":true,"running":true})
+    );
+    assert_eq!(
+        runtime.actions.lock().unwrap().as_slice(),
+        [
+            ServerAction::Status,
+            ServerAction::Stop,
+            ServerAction::Start
+        ]
+    );
+
+    let runtime = Arc::new(FakeRuntime {
+        cancel_after_action: true,
+        ..FakeRuntime::new()
+    });
+    let tools = LiveTools::with_host_and_runtime(
+        Arc::new(FakeHost::new(&project.0.to_string_lossy())),
+        runtime,
+    );
+    let error = tools
+        .call_json("xc_server", r#"{"action":"stop"}"#, &context(&cancellation))
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Cancelled);
+    assert_eq!(error.retry_safety, RetrySafety::OutcomeUnknown);
+}
+
+#[cfg(windows)]
+#[test]
+fn xc_status_composes_live_runtime_and_numeric_host_diagnostics() {
+    let project = TempDirectory::new();
+    let host = Arc::new(FakeHost::new(&project.0.to_string_lossy()));
+    let tools = LiveTools::with_host_and_runtime(host.clone(), Arc::new(FakeRuntime::new()));
+    let cancellation = Cancellation::default();
+    let result = call_json(&tools, "xc_status", "{}", &cancellation);
+    let paths = xcmcp_host_win::host_paths().unwrap();
+
+    assert_eq!(result["ver"], 3);
+    assert_eq!(result["funSet"], 0x1111);
+    assert_eq!(result["hMainFrame"], 0x2222);
+    assert_eq!(result["port"], 19001);
+    assert_eq!(result["instanceId"], "1234-start");
+    assert_eq!(result["pid"], 1234);
+    assert_eq!(result["httpRunning"], true);
+    assert_eq!(result["toolCount"], 30);
+    assert_eq!(result["mcpLogPane"], false);
+    assert_eq!(result["mcpLogPending"], 2);
+    assert_eq!(result["mcpLogExchanges"], 1);
+    assert_eq!(result["mcpLogLines"], 0);
+    assert_eq!(result["mcpLogDropped"], 0);
+    assert_eq!(
+        result["pluginDir"],
+        paths
+            .plugin_file
+            .parent()
+            .unwrap()
+            .to_string_lossy()
+            .as_ref()
+    );
+    assert_eq!(result["ideImage"], "ts=69DB26DC,image=597000");
+    assert_eq!(host.calls.lock().unwrap().as_slice(), ["diagnostics"]);
 }
 
 #[test]
@@ -417,21 +901,29 @@ fn symbol_typed_not_found_errors_keep_cpp_lookup_messages() {
 }
 
 #[test]
-fn symbol_requests_without_a_name_remain_host_unavailable() {
+fn symbol_without_a_name_preserves_current_file_and_numeric_identity() {
     let project = TempDirectory::new();
     let host = Arc::new(FakeHost::new(&project.0.to_string_lossy()));
     let tools = LiveTools::with_host(host.clone());
     let cancellation = Cancellation::default();
 
     for arguments in ["{}", r#"{"name":""}"#] {
-        let error = tools
-            .call_json("xc_symbol", arguments, &context(&cancellation))
-            .unwrap_err();
-        assert_eq!(error.kind, ErrorKind::HostUnavailable);
-        assert!(error.message.contains("hEle"));
+        let result = call_json(&tools, "xc_symbol", arguments, &cancellation);
+        assert_eq!(
+            result,
+            json!({
+                "ok": true,
+                "hint": "不传参数时返回当前编辑器文件；查符号请传 name（可加 path）",
+                "current_file": format!("{}\\main.xc", project.0.display()),
+                "hEle": 0x4444_u64
+            })
+        );
     }
-    assert_eq!(host.dispatches.load(Ordering::Relaxed), 0);
-    assert!(host.calls.lock().unwrap().is_empty());
+    assert_eq!(host.dispatches.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        host.calls.lock().unwrap().as_slice(),
+        ["active_editor_identity", "active_editor_identity"]
+    );
     assert!(host.symbol_queries.lock().unwrap().is_empty());
 }
 

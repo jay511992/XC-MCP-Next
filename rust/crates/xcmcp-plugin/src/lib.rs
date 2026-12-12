@@ -10,14 +10,16 @@ pub use xcmcp_core as core;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::Duration;
 use xcmcp_core::{ErrorKind, RetrySafety, ToolContext, ToolError, ToolRegistry};
 use xcmcp_host_win::{
     HostContext, HostContextHandle, HostHandles, UiDispatcherShutdown, UiThreadDispatcher,
 };
-use xcmcp_ide_tools::LiveTools;
+use xcmcp_ide_tools::{
+    LiveRuntime, LiveTools, RuntimeLogStats, RuntimeStatus, ServerAction, ServerActionResult,
+};
 use xcmcp_mcp::Mcp;
 use xcmcp_transport::{
     request_handler, HostMetadata as TransportHostMetadata, Transport, TransportConfig,
@@ -166,23 +168,132 @@ trait RuntimeTransport: Send + Sync {
     fn stop(&self);
 }
 
-struct HttpTransport(Transport);
+struct HttpTransport(OnceLock<Transport>);
+
+impl HttpTransport {
+    fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    fn install(&self, transport: Transport) -> Result<(), String> {
+        self.0
+            .set(transport)
+            .map_err(|_| "HTTP transport was already installed".to_string())
+    }
+
+    fn transport(&self) -> Result<&Transport, String> {
+        self.0
+            .get()
+            .ok_or_else(|| "HTTP transport is not installed".to_string())
+    }
+}
 
 impl RuntimeTransport for HttpTransport {
     fn start(&self) -> Result<(), String> {
         self.0
+            .get()
+            .ok_or_else(|| "HTTP transport is not installed".to_string())?
             .start()
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
 
     fn request_stop(&self) {
-        self.0.request_stop();
+        if let Some(transport) = self.0.get() {
+            transport.request_stop();
+        }
     }
 
     fn stop(&self) {
-        self.0.stop();
+        if let Some(transport) = self.0.get() {
+            transport.stop();
+        }
     }
+}
+
+struct HttpLiveRuntime {
+    transport: Weak<HttpTransport>,
+}
+
+impl HttpLiveRuntime {
+    fn transport(&self) -> Result<Arc<HttpTransport>, ToolError> {
+        self.transport.upgrade().ok_or_else(|| {
+            ToolError::new(
+                ErrorKind::HostUnavailable,
+                "plugin HTTP runtime is shutting down",
+                RetrySafety::SafeToRetry,
+            )
+        })
+    }
+}
+
+impl LiveRuntime for HttpLiveRuntime {
+    fn status(&self, context: &ToolContext<'_>) -> Result<RuntimeStatus, ToolError> {
+        context.check()?;
+        let owner = self.transport()?;
+        let transport = owner.transport().map_err(runtime_error)?;
+        let info = transport.server_info();
+        let transcript = transport.transcript_stats();
+        let status = RuntimeStatus {
+            running: transport.is_running(),
+            port: info
+                .as_ref()
+                .map_or_else(|| transport.preferred_port(), |server| server.port),
+            instance_id: info.map_or_else(String::new, |server| server.instance_id),
+            pid: std::process::id(),
+            log: RuntimeLogStats {
+                pane: false,
+                visible: false,
+                rows: 0,
+                pending: transcript.pending,
+                exchanges: transcript.exchanges,
+                lines: transcript.lines,
+                dropped: transcript.dropped,
+            },
+        };
+        context.check()?;
+        Ok(status)
+    }
+
+    fn server_action(
+        &self,
+        action: ServerAction,
+        context: &ToolContext<'_>,
+    ) -> Result<ServerActionResult, ToolError> {
+        context.check()?;
+        let owner = self.transport()?;
+        let transport = owner.transport().map_err(runtime_error)?;
+        let ok = match action {
+            ServerAction::Status => true,
+            ServerAction::Start => transport.start().is_ok(),
+            // A request worker may stop its own listener. The plugin lifecycle
+            // owner performs joins later, after the response worker can exit.
+            ServerAction::Stop => {
+                transport.request_stop();
+                true
+            }
+        };
+        let info = transport.server_info();
+        let result = ServerActionResult {
+            ok,
+            running: transport.is_running(),
+            port: info
+                .as_ref()
+                .map_or_else(|| transport.preferred_port(), |server| server.port),
+            instance_id: info.map_or_else(String::new, |server| server.instance_id),
+            pid: std::process::id(),
+        };
+        context.check()?;
+        Ok(result)
+    }
+}
+
+fn runtime_error(message: String) -> ToolError {
+    ToolError::new(
+        ErrorKind::HostUnavailable,
+        message,
+        RetrySafety::SafeToRetry,
+    )
 }
 
 struct StartupControl {
@@ -539,8 +650,9 @@ fn runtime() -> &'static LifecycleManager {
 fn compose_tool_registry(
     host: Arc<dyn HostContext>,
     workspace_host: Arc<dyn WorkspaceHost>,
+    runtime: Arc<dyn LiveRuntime>,
 ) -> Result<Arc<PluginToolRegistry>, ToolError> {
-    let live: Arc<dyn ToolRegistry> = Arc::new(LiveTools::with_host(host));
+    let live: Arc<dyn ToolRegistry> = Arc::new(LiveTools::with_host_and_runtime(host, runtime));
     let workspace: Arc<dyn ToolRegistry> = Arc::new(WorkspaceTools::new(workspace_host));
     PluginToolRegistry::new(live, workspace).map(Arc::new)
 }
@@ -572,13 +684,25 @@ fn build_production_runtime(
     let ui_shutdown: Box<dyn UiShutdown> = Box::new(WindowsUiShutdown(ui_shutdown));
     let handle = Arc::new(HostContextHandle::new(handles, Some(dispatcher)));
     let host = HostOwner::from_handle(Arc::clone(&handle));
+    if let Err(error) = handle.enable_dialog_reader() {
+        let resources = RuntimeResources::incomplete(thread::current().id(), ui_shutdown, host);
+        return Err(BuildFailure {
+            message: format_tool_error(error),
+            resources: Some(Box::new(resources)),
+        });
+    }
     let host_context = Arc::clone(&host.context);
 
     // No concrete IDE/process WorkspaceHost is part of this integration. The
     // default preserves session-only calls and fails closed for host operations;
     // compose_tool_registry is the seam for the separately owned adapter.
     let workspace_host: Arc<dyn WorkspaceHost> = Arc::new(HostUnavailableWorkspaceHost);
-    let tools = match compose_tool_registry(Arc::clone(&host_context), workspace_host) {
+    let transport = Arc::new(HttpTransport::new());
+    let live_runtime: Arc<dyn LiveRuntime> = Arc::new(HttpLiveRuntime {
+        transport: Arc::downgrade(&transport),
+    });
+    let tools = match compose_tool_registry(Arc::clone(&host_context), workspace_host, live_runtime)
+    {
         Ok(tools) => tools,
         Err(error) => {
             let resources = RuntimeResources::incomplete(thread::current().id(), ui_shutdown, host);
@@ -601,10 +725,16 @@ fn build_production_runtime(
             project_name: metadata.project_name,
         })
     });
-    let transport = Arc::new(HttpTransport(Transport::new(
+    if let Err(error) = transport.install(Transport::new(
         TransportConfig::new(metadata_provider),
         handler,
-    )));
+    )) {
+        let resources = RuntimeResources::incomplete(thread::current().id(), ui_shutdown, host);
+        return Err(BuildFailure {
+            message: error,
+            resources: Some(Box::new(resources)),
+        });
+    }
     let mut runtime = RuntimeResources::new(
         thread::current().id(),
         ui_shutdown,

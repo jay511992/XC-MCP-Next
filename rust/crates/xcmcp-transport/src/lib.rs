@@ -12,8 +12,8 @@ use std::fmt;
 use std::sync::Arc;
 use xcmcp_core::ToolContext;
 
-pub use server::ServerInfo;
 use server::TransportInner;
+pub use server::{McpLogStats, ServerInfo};
 
 /// MCP request callback supplied by plugin composition; the transport owns the
 /// per-request cancellation token. The transport does not add a deadline;
@@ -120,6 +120,15 @@ impl Transport {
 
     pub fn server_info(&self) -> Option<ServerInfo> {
         self.inner.server_info()
+    }
+
+    pub fn transcript_stats(&self) -> McpLogStats {
+        self.inner.transcript_stats()
+    }
+
+    /// Preferred port reported before the first listener generation starts.
+    pub fn preferred_port(&self) -> u16 {
+        self.inner.preferred_port()
     }
 }
 

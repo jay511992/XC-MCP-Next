@@ -14,6 +14,9 @@ use std::sync::{Arc, OnceLock};
 use xcmcp_core::{ErrorKind, RetrySafety, ToolContext, ToolError, ToolRegistry};
 use xcmcp_host_win::{HostContext, KeyCommand, MenuCommand, ModuleLookup};
 
+mod runtime;
+pub use runtime::{LiveRuntime, RuntimeLogStats, RuntimeStatus, ServerAction, ServerActionResult};
+
 const LIVE_TOOL_CATALOG: &str = include_str!("catalog.json");
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const FILE_READ_CHUNK_BYTES: usize = 64 * 1024;
@@ -25,12 +28,14 @@ const FUNCTION_MATCH_CHECK_STEPS: usize = 16 * 1024;
 /// Registry for the canonical 30 live tools.
 pub struct LiveTools {
     host: Option<Arc<dyn HostContext>>,
+    runtime: Option<Arc<dyn LiveRuntime>>,
 }
 
 impl Clone for LiveTools {
     fn clone(&self) -> Self {
         Self {
             host: self.host.as_ref().map(Arc::clone),
+            runtime: self.runtime.as_ref().map(Arc::clone),
         }
     }
 }
@@ -39,6 +44,7 @@ impl std::fmt::Debug for LiveTools {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LiveTools")
             .field("host_installed", &self.host.is_some())
+            .field("runtime_installed", &self.runtime.is_some())
             .finish()
     }
 }
@@ -52,18 +58,44 @@ impl Default for LiveTools {
 impl LiveTools {
     /// Offline/catalog constructor. Host-backed calls remain unavailable.
     pub const fn new() -> Self {
-        Self { host: None }
+        Self {
+            host: None,
+            runtime: None,
+        }
     }
 
     /// Compose the live registry with the audited Windows host adapter.
     pub fn with_host(host: Arc<dyn HostContext>) -> Self {
-        Self { host: Some(host) }
+        Self {
+            host: Some(host),
+            runtime: None,
+        }
+    }
+
+    /// Compose the live registry with both the audited host adapter and its
+    /// process-owned runtime/transport services.
+    pub fn with_host_and_runtime(
+        host: Arc<dyn HostContext>,
+        runtime: Arc<dyn LiveRuntime>,
+    ) -> Self {
+        Self {
+            host: Some(host),
+            runtime: Some(runtime),
+        }
     }
 
     fn host(&self, operation: &str) -> Result<&dyn HostContext, ToolError> {
         self.host.as_deref().ok_or_else(|| {
             host_unavailable(format!(
                 "{operation} requires the running IDE and its UI dispatcher"
+            ))
+        })
+    }
+
+    fn runtime(&self, operation: &str) -> Result<&dyn LiveRuntime, ToolError> {
+        self.runtime.as_deref().ok_or_else(|| {
+            host_unavailable(format!(
+                "{operation} requires the plugin's live runtime/transport service"
             ))
         })
     }
@@ -123,16 +155,14 @@ impl LiveTools {
         context: &ToolContext<'_>,
     ) -> Result<Value, ToolError> {
         match name {
-            // These operations belong to runtime/transport or to an
-            // image-specific ABI that has deliberately not been exposed.
-            "xc_status"
-            | "xc_parse_status"
-            | "xc_reset_parse_count"
-            | "xc_server"
-            | "xc_get_dialogs"
-            | "xc_probe_cmd" => Err(host_unavailable(format!(
-                "{name} is not exposed by the safe host/runtime boundary"
-            ))),
+            "xc_status" => self.status(context),
+            "xc_parse_status" => self.parse_status(context),
+            "xc_reset_parse_count" => self.reset_parse_count(context),
+            "xc_get_dialogs" => self.dialogs(arguments, context),
+            "xc_probe_cmd" => Err(host_unavailable(
+                "xc_probe_cmd is not run: type 20/21 task_plug behavior and side effects are not established",
+            )),
+            "xc_server" => self.server_action(arguments, context),
             "xc_get_project" => {
                 let project = self.host("xc_get_project")?.project(context)?;
                 Ok(json!({
@@ -158,12 +188,7 @@ impl LiveTools {
                     "note": "已在 IDE 主线程执行保存全部菜单事件；请回读目标文件确认保存结果"
                 }))
             }
-            // C++ includes raw hMainFrame/hwnd fields in this response.  The
-            // typed API intentionally cannot expose them, so do not claim a
-            // wire-compatible success or leak a handle as a number.
-            "xc_build" => Err(host_unavailable(
-                "xc_build cannot preserve the C++ hMainFrame/hwnd fields through the safe API",
-            )),
+            "xc_build" => self.build(context),
             "xc_menu_cmd" => self.menu_command(arguments, context),
             "xc_editor_get" => {
                 let snapshot = self
@@ -187,9 +212,7 @@ impl LiveTools {
             }
             "xc_editor_set" => self.editor_set(arguments, context),
             "xc_symbol" => self.symbol(arguments, context),
-            "xc_goto_function" => Err(host_unavailable(
-                "xc_goto_function has no measured safe caret-movement API",
-            )),
+            "xc_goto_function" => self.goto_function(arguments, context),
             "xc_tree_probe" => self.tree_probe(arguments, context),
             "xc_list_functions" => self.list_functions(arguments, context),
             "xc_read_file" => self.read_file(arguments, context),
@@ -210,6 +233,238 @@ impl LiveTools {
                 RetrySafety::NotRetryable,
             )),
         }
+    }
+
+    fn status(&self, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+        let runtime = self.runtime("xc_status")?.status(context)?;
+        let host = self.host("xc_status")?.diagnostics(context)?;
+        let paths = xcmcp_host_win::host_paths()?;
+        context.check()?;
+        let plugin_dir = paths
+            .plugin_file
+            .parent()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut result = json!({
+            "ok": true,
+            "server": "xc-mcp-next",
+            "version": "1.4.0",
+            "workspaceBackend": "native Rust",
+            "ver": host.version,
+            "funSet": host.fun_set,
+            "hMainFrame": host.main_frame,
+            "port": runtime.port,
+            "instanceId": runtime.instance_id,
+            "pid": runtime.pid,
+            "httpRunning": runtime.running,
+            "toolCount": 30,
+            "mcpLogPane": runtime.log.pane,
+            "mcpLogVisible": runtime.log.visible,
+            "mcpLogRows": runtime.log.rows,
+            "mcpLogPending": runtime.log.pending,
+            "mcpLogExchanges": runtime.log.exchanges,
+            "mcpLogLines": runtime.log.lines,
+            "mcpLogDropped": runtime.log.dropped,
+            "abi": "3.3.9",
+            "pluginDir": plugin_dir,
+            "ideImage": host.ide_image,
+            "modCacheHits": 0,
+            "modCacheMisses": 0,
+            "parseCountWritable": host.parse_count_writable
+        });
+        if let Some(reason) = host.parse_count_block_reason {
+            if !reason.is_empty() {
+                result["parseCountBlockReason"] = Value::String(reason);
+            }
+        }
+        Ok(result)
+    }
+
+    fn parse_status(&self, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+        let status = self.host("xc_parse_status")?.parse_count_status(context)?;
+        let count = status.count.unwrap_or(-1);
+        let mut result = json!({
+            "ok": true,
+            "count": count,
+            "parsing": count > 0
+        });
+        if count > 0 {
+            result["message"] = json!("代码解析中,请稍后!");
+        } else if count < 0 {
+            result["warning"] = json!("解析计数器为负值，异常漂移");
+        }
+        Ok(result)
+    }
+
+    fn reset_parse_count(&self, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+        let reset = self
+            .host("xc_reset_parse_count")?
+            .reset_parse_count(context)?;
+        if !reset.wrote {
+            let reason = reset
+                .block_reason
+                .as_deref()
+                .unwrap_or("parse-count access was not performed");
+            return Ok(json!({
+                "ok": false,
+                "wrote": false,
+                "error": format!("拒绝写入宿主内存: {reason}"),
+                "ideImage": reset.image_tag,
+                "note": "该工具直接写 IDE 主模块偏移 0x4B83EC，已加映像边界 + VirtualQuery 可写门禁；不匹配时不做任何写入。"
+            }));
+        }
+        Ok(json!({
+            "ok": true,
+            "wrote": true,
+            "before": reset.before,
+            "after": reset.after,
+            "ideImage": reset.image_tag
+        }))
+    }
+
+    fn dialogs(
+        &self,
+        arguments: &Map<String, Value>,
+        context: &ToolContext<'_>,
+    ) -> Result<Value, ToolError> {
+        let max_chars = arguments
+            .get("maxChars")
+            .and_then(Value::as_f64)
+            .map(|value| value as usize)
+            .unwrap_or(16000);
+        let result = self.host("xc_get_dialogs")?.dialogs(max_chars, context)?;
+        let dialogs = result
+            .dialogs
+            .into_iter()
+            .map(|dialog| {
+                let mut row = json!({
+                    "hwnd": dialog.hwnd,
+                    "pid": dialog.pid,
+                    "className": dialog.class_name,
+                    "source": dialog.source,
+                    "title": dialog.title,
+                    "text": dialog.text,
+                    "readable": dialog.readable,
+                    "truncated": dialog.truncated
+                });
+                if let Some(candidate) = dialog.candidate {
+                    row["candidate"] = json!(candidate);
+                }
+                if let Some(error) = dialog.error {
+                    row["error"] = json!(error);
+                }
+                row
+            })
+            .collect::<Vec<_>>();
+        let errors = result
+            .errors
+            .into_iter()
+            .map(|error| {
+                let mut diagnostic = json!({
+                    "code": error.code,
+                    "message": error.message
+                });
+                if let Some(hwnd) = error.hwnd {
+                    diagnostic["hwnd"] = json!(hwnd);
+                }
+                diagnostic
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({
+            "ok": result.ok,
+            "complete": result.complete,
+            "pid": result.pid,
+            "count": result.count,
+            "truncated": result.truncated,
+            "dialogs": dialogs,
+            "errors": errors
+        }))
+    }
+
+    fn server_action(
+        &self,
+        arguments: &Map<String, Value>,
+        context: &ToolContext<'_>,
+    ) -> Result<Value, ToolError> {
+        context.check()?;
+        let action = match arguments.get("action").and_then(Value::as_str) {
+            Some("start") => ServerAction::Start,
+            Some("stop") => ServerAction::Stop,
+            _ => ServerAction::Status,
+        };
+        let result = self.runtime("xc_server")?.server_action(action, context)?;
+        context.check()?;
+        match action {
+            ServerAction::Status => Ok(json!({
+                "ok": result.ok,
+                "running": result.running,
+                "port": result.port,
+                "instanceId": result.instance_id,
+                "pid": result.pid
+            })),
+            ServerAction::Start | ServerAction::Stop => Ok(json!({
+                "ok": result.ok,
+                "running": result.running
+            })),
+        }
+    }
+
+    fn build(&self, context: &ToolContext<'_>) -> Result<Value, ToolError> {
+        let result = self.host("xc_build")?.build(context)?;
+        let mut value = json!({
+            "ok": result.sent,
+            "status": if result.sent { "dispatched" } else { "failed" },
+            "action": "F7",
+            "channel": "PostMessage WM_KEYDOWN/UP",
+            "hMainFrame": result.main_frame_identity,
+            "hwnd": result.hwnd_identity,
+            "mainFrameIsWindow": result.main_frame_is_window,
+            "compiled": Value::Null
+        });
+        if result.sent {
+            value["note"] = Value::String(
+                "ok/status 只表示快捷键已投递，不代表编译成功。必须用 xc_get_output 看输出里出现『错误列表』还是『跳过编译』。源码未更改时 IDE 可能跳过编译；强制重建可用 xc_menu_cmd recompile。".into(),
+            );
+        } else {
+            value["error"] = Value::String("主窗口句柄无效，无法投递编译快捷键".into());
+        }
+        Ok(value)
+    }
+
+    fn goto_function(
+        &self,
+        arguments: &Map<String, Value>,
+        context: &ToolContext<'_>,
+    ) -> Result<Value, ToolError> {
+        let name = string_arg(arguments, "name")?;
+        let result = match self.host("xc_goto_function")?.goto_function(name, context) {
+            Ok(result) => result,
+            Err(error)
+                if error.kind == ErrorKind::OperationFailed
+                    && error.message == "IDE symbol was not found" =>
+            {
+                return Ok(business_error("未找到函数定义"));
+            }
+            Err(error) => return Err(error),
+        };
+        let symbol = result.symbol;
+        let mut value = json!({
+            "ok": true,
+            "symbol_type": symbol.kind,
+            "lineno": symbol.line,
+            "col1": symbol.column,
+            "col2": symbol.end_column,
+            "extra1": symbol.extra1,
+            "extra2": symbol.extra2,
+            "name": symbol.name,
+            "alias": symbol.alias,
+            "file": symbol.file,
+            "moved": result.moved
+        });
+        if !result.moved {
+            value["note"] = Value::String("定位到行失败，仅返回定义位置".into());
+        }
+        Ok(value)
     }
 
     fn output(
@@ -318,20 +573,25 @@ impl LiveTools {
         arguments: &Map<String, Value>,
         context: &ToolContext<'_>,
     ) -> Result<Value, ToolError> {
-        let Some(name) = arguments.get("name").and_then(Value::as_str) else {
-            return Err(host_unavailable(
-                "xc_symbol without name cannot preserve the C++ hEle field",
-            ));
-        };
+        let name = arguments.get("name").and_then(Value::as_str).unwrap_or("");
         let location = arguments
             .get("path")
             .and_then(Value::as_str)
             .filter(|path| !path.is_empty())
             .map(|path| (path, cpp_int(arguments.get("lineno"), 0)));
         if name.is_empty() {
-            return Err(host_unavailable(
-                "xc_symbol without name cannot preserve the C++ hEle field",
-            ));
+            let identity = self.host("xc_symbol")?.active_editor_identity(context)?;
+            let mut result = json!({
+                "ok": true,
+                "hint": "不传参数时返回当前编辑器文件；查符号请传 name（可加 path）"
+            });
+            if let Some(identity) = identity {
+                result["current_file"] = json!(identity.file);
+                if let Some(handle) = identity.handle_identity {
+                    result["hEle"] = json!(handle);
+                }
+            }
+            return Ok(result);
         }
         let symbol = match self.host("xc_symbol")?.symbol(name, location, context) {
             Ok(symbol) => symbol,
@@ -878,10 +1138,10 @@ impl LiveTools {
             rows.push(row);
         }
         let mut result = json!({"ok":true,"totalScanned":modules.len(),"count":rows.len(),"hasProject":has_project,"projectModules":project_items.iter().map(|(path,name)| json!({"path":path,"name":name})).collect::<Vec<_>>(),"modules":rows});
-        if let Some(ide_root) = std::env::var_os("XC_IDE_ROOT") {
-            result["ideRoot"] = json!(PathBuf::from(ide_root).to_string_lossy());
-        }
         if let Some(root) = roots.first() {
+            if let Some(ide_root) = root.parent().and_then(Path::parent) {
+                result["ideRoot"] = json!(ide_root.to_string_lossy());
+            }
             result["rootDir"] = json!(root);
         }
         if let Some(root) = roots.get(1) {
@@ -1052,7 +1312,7 @@ impl LiveTools {
                     .unwrap_or_else(|| file.clone()),
                 Err(error)
                     if error.kind == ErrorKind::HostUnavailable
-                        && error.message.starts_with("XC_IDE_ROOT") =>
+                        && error.message.starts_with("IDE module root") =>
                 {
                     file.clone()
                 }
@@ -1408,7 +1668,7 @@ impl LiveTools {
             Err(error) if error.kind == ErrorKind::HostUnavailable => {}
             Err(error) => return Err(error),
         }
-        if let Some(ide_root) = std::env::var_os("XC_IDE_ROOT").map(PathBuf::from) {
+        if let Ok(ide_root) = ide_root_path() {
             let data = ide_root.join("data");
             if data.is_dir() {
                 roots.push(data.join("XC-Module"));
@@ -1424,17 +1684,11 @@ impl LiveTools {
         limit: usize,
         context: &ToolContext<'_>,
     ) -> Result<(Vec<ModuleEntry>, Vec<PathBuf>), ToolError> {
-        let ide_root = std::env::var_os("XC_IDE_ROOT")
-            .map(PathBuf::from)
-            .ok_or_else(|| {
-                host_unavailable(
-                    "XC_IDE_ROOT is not set; safe host API does not expose the IDE module root",
-                )
-            })?;
+        let ide_root = ide_root_path()?;
         let data = ide_root.join("data");
         if !data.is_dir() {
             return Err(host_unavailable(
-                "XC_IDE_ROOT does not contain a data directory",
+                "IDE module root does not contain a data directory",
             ));
         }
         let mut roots = vec![data.join("XC-Module")];
@@ -2178,18 +2432,58 @@ fn tail_text(text: &str, lines: usize, chars: usize) -> String {
     output
 }
 
+fn ide_root_path() -> Result<PathBuf, ToolError> {
+    if let Some(override_root) = std::env::var_os("XC_IDE_ROOT").map(PathBuf::from) {
+        if override_root.join("data").is_dir() {
+            return Ok(override_root);
+        }
+    }
+
+    let paths = xcmcp_host_win::host_paths().map_err(|error| {
+        host_unavailable(format!(
+            "IDE module root could not be resolved from the running IDE: {}",
+            error.message
+        ))
+    })?;
+    let root_for_data = |candidate: &Path| {
+        if candidate.join("data").is_dir() {
+            Some(candidate.to_path_buf())
+        } else if candidate
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("data"))
+        {
+            candidate.parent().map(Path::to_path_buf)
+        } else {
+            None
+        }
+    };
+
+    if let Some(root) = root_for_data(&paths.ide_root) {
+        return Ok(root);
+    }
+    for ancestor in paths.plugin_file.ancestors() {
+        if ancestor
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("data"))
+        {
+            if let Some(root) = ancestor.parent() {
+                return Ok(root.to_path_buf());
+            }
+        }
+    }
+    Err(host_unavailable(
+        "IDE module root could not be found (XC_IDE_ROOT has no data directory and the running IDE location has no data directory)",
+    ))
+}
+
 fn module_library_root(location: &str) -> Result<PathBuf, ToolError> {
-    let root = std::env::var_os("XC_IDE_ROOT")
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            host_unavailable(
-                "XC_IDE_ROOT is not set; safe host API does not expose module-library paths",
-            )
-        })?;
+    let root = ide_root_path()?;
     let data = root.join("data");
     if !data.is_dir() {
         return Err(host_unavailable(
-            "XC_IDE_ROOT does not contain a data directory",
+            "IDE module root does not contain a data directory",
         ));
     }
     match location {

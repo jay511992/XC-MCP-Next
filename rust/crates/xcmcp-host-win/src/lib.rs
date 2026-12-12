@@ -11,6 +11,8 @@ use xcmcp_core::{ErrorKind, ToolContext, ToolError};
 
 mod ui_dispatch;
 pub use ui_dispatch::{UiDispatcherShutdown, UiThreadDispatcher};
+mod dialogs;
+pub use dialogs::{DialogDiagnostic, DialogReadResult, DialogRow};
 
 pub const EVENT_CREATE_VIEW: i32 = 11;
 pub const PANE_FILEVIEW: i32 = 1001;
@@ -124,6 +126,35 @@ pub struct HostMetadata {
     pub project_name: String,
 }
 
+/// Read-only numeric identities used to preserve diagnostic JSON fields.
+/// These values are never accepted back as callable host or Win32 handles.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostDiagnostics {
+    pub version: i32,
+    pub fun_set: u64,
+    pub main_frame: u64,
+    pub ide_image: String,
+    pub parse_count_writable: bool,
+    pub parse_count_block_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParseCountStatus {
+    pub count: Option<i32>,
+    pub image_tag: String,
+    pub writable: bool,
+    pub block_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParseCountReset {
+    pub wrote: bool,
+    pub before: Option<i32>,
+    pub after: Option<i32>,
+    pub image_tag: String,
+    pub block_reason: Option<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SymbolInfo {
     pub kind: i32,
@@ -191,6 +222,26 @@ fn decode_symbol_record_result(
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CodeEditor {
     pub file: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EditorIdentity {
+    pub file: String,
+    pub handle_identity: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GotoFunctionResult {
+    pub symbol: SymbolInfo,
+    pub moved: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BuildResult {
+    pub sent: bool,
+    pub main_frame_identity: u64,
+    pub hwnd_identity: u64,
+    pub main_frame_is_window: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -380,6 +431,36 @@ pub trait HostContext: Send + Sync {
             "live host metadata is unavailable from this adapter",
         ))
     }
+    fn diagnostics(&self, _context: &ToolContext<'_>) -> Result<HostDiagnostics, ToolError> {
+        Err(host_unavailable(
+            "numeric host diagnostic identities are unavailable from this adapter",
+        ))
+    }
+    /// Reads current error dialogs after marshaling their controls to the IDE
+    /// UI thread. Existing host adapters may leave this optional capability
+    /// unavailable.
+    fn dialogs(
+        &self,
+        _max_chars: usize,
+        _context: &ToolContext<'_>,
+    ) -> Result<DialogReadResult, ToolError> {
+        Err(host_unavailable(
+            "IDE dialog reading is unavailable from this adapter",
+        ))
+    }
+    fn parse_count_status(
+        &self,
+        _context: &ToolContext<'_>,
+    ) -> Result<ParseCountStatus, ToolError> {
+        Err(host_unavailable(
+            "IDE parse-count status is unavailable from this adapter",
+        ))
+    }
+    fn reset_parse_count(&self, _context: &ToolContext<'_>) -> Result<ParseCountReset, ToolError> {
+        Err(host_unavailable(
+            "IDE parse-count reset is unavailable from this adapter",
+        ))
+    }
     fn pane_handle(
         &self,
         pane_id: i32,
@@ -395,6 +476,31 @@ pub trait HostContext: Send + Sync {
         context: &ToolContext<'_>,
     ) -> Result<SymbolInfo, ToolError>;
     fn active_editor(&self, context: &ToolContext<'_>) -> Result<Option<CodeEditor>, ToolError>;
+    fn active_editor_identity(
+        &self,
+        context: &ToolContext<'_>,
+    ) -> Result<Option<EditorIdentity>, ToolError> {
+        self.active_editor(context).map(|editor| {
+            editor.map(|editor| EditorIdentity {
+                file: editor.file,
+                handle_identity: None,
+            })
+        })
+    }
+    fn goto_function(
+        &self,
+        _name: &str,
+        _context: &ToolContext<'_>,
+    ) -> Result<GotoFunctionResult, ToolError> {
+        Err(host_unavailable(
+            "IDE caret movement is unavailable from this adapter",
+        ))
+    }
+    fn build(&self, _context: &ToolContext<'_>) -> Result<BuildResult, ToolError> {
+        Err(host_unavailable(
+            "IDE build dispatch diagnostics are unavailable from this adapter",
+        ))
+    }
     fn editor_text(
         &self,
         pane_id: i32,
@@ -434,6 +540,7 @@ pub trait HostContext: Send + Sync {
 pub struct HostContextHandle {
     handles: HostHandles,
     dispatcher: Option<Arc<dyn UiDispatcher>>,
+    dialog_main_window: std::sync::Mutex<Option<usize>>,
 }
 
 pub trait UiDispatcher: Send + Sync {
@@ -462,11 +569,33 @@ impl HostContextHandle {
         Self {
             handles,
             dispatcher,
+            dialog_main_window: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Capture the HWND used to exclude the IDE's main window during dialog
+    /// enumeration. Call on the plugin initialization/UI thread after the
+    /// actual dispatcher has been installed.
+    pub fn enable_dialog_reader(&self) -> Result<(), ToolError> {
+        if ui_dispatch::current_thread_id() != self.handles.init_thread_id {
+            return Err(host_unavailable(
+                "dialog reader must be enabled on the plugin initialization thread",
+            ));
+        }
+        let main_window = self.handles.main_window()? as usize;
+        let mut installed = self
+            .dialog_main_window
+            .lock()
+            .map_err(|_| host_unavailable("dialog reader state is unavailable"))?;
+        *installed = Some(main_window);
+        Ok(())
     }
 
     pub fn invalidate(&self) {
         self.handles.invalidate();
+        if let Ok(mut main_window) = self.dialog_main_window.lock() {
+            *main_window = None;
+        }
     }
 
     fn dispatch_result<T>(
@@ -545,6 +674,149 @@ impl HostContext for HostContextHandle {
             }
         })
     }
+    fn diagnostics(&self, context: &ToolContext<'_>) -> Result<HostDiagnostics, ToolError> {
+        self.dispatch_result(context, &mut || {
+            #[cfg(windows)]
+            {
+                let image = abi::image_status();
+                Ok(HostDiagnostics {
+                    version: self.handles.version(),
+                    fun_set: self.handles.fun_set as *const () as usize as u64,
+                    main_frame: self.handles.main_frame as usize as u64,
+                    ide_image: image.image_tag,
+                    parse_count_writable: image.writable,
+                    parse_count_block_reason: image.block_reason,
+                })
+            }
+            #[cfg(not(windows))]
+            {
+                Err(host_unavailable("Windows IDE host is unavailable"))
+            }
+        })
+    }
+    fn dialogs(
+        &self,
+        max_chars: usize,
+        context: &ToolContext<'_>,
+    ) -> Result<DialogReadResult, ToolError> {
+        context.check()?;
+        if !(128..=65536).contains(&max_chars) {
+            return Ok(DialogReadResult::failure("invalid_arguments", None));
+        }
+        if self.dispatcher.is_none() {
+            return Ok(DialogReadResult::failure("reader_unavailable", None));
+        }
+        if ui_dispatch::current_thread_id() == self.handles.init_thread_id {
+            return Ok(DialogReadResult::failure("ui_thread_unavailable", None));
+        }
+        let main_window = self
+            .dialog_main_window
+            .lock()
+            .map_err(|_| host_unavailable("dialog reader state is unavailable"))?
+            .ok_or_else(|| host_unavailable("IDE dialog reader is not initialized"))?;
+        #[cfg(windows)]
+        {
+            let started = std::time::Instant::now();
+            let reader_deadline = started + std::time::Duration::from_millis(1800);
+            let discovery =
+                dialogs::win32::discover(main_window, self.handles.init_thread_id, reader_deadline);
+            if discovery.windows.is_empty() {
+                if let Some(error) = discovery.error {
+                    return Ok(DialogReadResult::from_parts(
+                        Vec::new(),
+                        vec![dialogs::diagnostic(&error, None)],
+                    ));
+                }
+                return Ok(DialogReadResult::empty());
+            }
+
+            let outer_deadline = context.deadline;
+            let local_deadline =
+                outer_deadline.map_or(reader_deadline, |deadline| deadline.min(reader_deadline));
+            let bounded_context = ToolContext {
+                cancellation: context.cancellation,
+                deadline: Some(local_deadline),
+            };
+            let mut result = None;
+            let mut operation = || {
+                result = Some(dialogs::win32::inspect(
+                    discovery.clone(),
+                    max_chars,
+                    reader_deadline,
+                    &bounded_context,
+                )?);
+                Ok(())
+            };
+            match self.dispatch_result(&bounded_context, &mut operation) {
+                Ok(()) => result.ok_or_else(|| {
+                    host_unavailable("IDE dialog reader completed without a result")
+                }),
+                Err(error)
+                    if error.kind == ErrorKind::TimedOut
+                        && !context.cancellation.is_cancelled()
+                        && outer_deadline.map_or(true, |deadline| reader_deadline < deadline) =>
+                {
+                    Ok(dialogs::win32::failure(discovery, "ui_timeout"))
+                }
+                Err(error) => Err(error),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (main_window, max_chars, context);
+            Err(host_unavailable("Windows IDE host is unavailable"))
+        }
+    }
+    fn parse_count_status(&self, context: &ToolContext<'_>) -> Result<ParseCountStatus, ToolError> {
+        context.check()?;
+        let _guard = self
+            .handles
+            .call_lock
+            .lock()
+            .map_err(|_| host_unavailable("IDE host call lock is unavailable"))?;
+        if !self
+            .handles
+            .active
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(host_unavailable("IDE host is shutting down"));
+        }
+        #[cfg(windows)]
+        {
+            let status = abi::parse_count_status();
+            context.check()?;
+            Ok(status)
+        }
+        #[cfg(not(windows))]
+        {
+            Err(host_unavailable("Windows IDE host is unavailable"))
+        }
+    }
+    fn reset_parse_count(&self, context: &ToolContext<'_>) -> Result<ParseCountReset, ToolError> {
+        context.check()?;
+        let _guard = self
+            .handles
+            .call_lock
+            .lock()
+            .map_err(|_| host_unavailable("IDE host call lock is unavailable"))?;
+        if !self
+            .handles
+            .active
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(host_unavailable("IDE host is shutting down"));
+        }
+        #[cfg(windows)]
+        {
+            let result = abi::reset_parse_count()?;
+            context.check()?;
+            Ok(result)
+        }
+        #[cfg(not(windows))]
+        {
+            Err(host_unavailable("Windows IDE host is unavailable"))
+        }
+    }
     fn pane_handle(
         &self,
         pane_id: i32,
@@ -615,11 +887,71 @@ impl HostContext for HostContextHandle {
         })
     }
 
+    fn goto_function(
+        &self,
+        name: &str,
+        context: &ToolContext<'_>,
+    ) -> Result<GotoFunctionResult, ToolError> {
+        self.dispatch_result(context, &mut || {
+            #[cfg(windows)]
+            {
+                let symbol = abi::symbol(&self.handles, name, None)?;
+                let editor = abi::active_editor(&self.handles)?;
+                let moved = match editor {
+                    Some((_file, element)) if symbol.line > 0 => {
+                        abi::set_caret(&self.handles, element, symbol.line, symbol.column.max(0))?
+                    }
+                    _ => false,
+                };
+                Ok(GotoFunctionResult { symbol, moved })
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = name;
+                Err(host_unavailable("Windows IDE host is unavailable"))
+            }
+        })
+    }
+
+    fn build(&self, context: &ToolContext<'_>) -> Result<BuildResult, ToolError> {
+        self.dispatch_result(context, &mut || {
+            #[cfg(windows)]
+            {
+                abi::build(&self.handles)
+            }
+            #[cfg(not(windows))]
+            {
+                Err(host_unavailable("Windows IDE host is unavailable"))
+            }
+        })
+    }
+
     fn active_editor(&self, context: &ToolContext<'_>) -> Result<Option<CodeEditor>, ToolError> {
         self.dispatch_result(context, &mut || {
             #[cfg(windows)]
             {
                 Ok(abi::active_editor(&self.handles)?.map(|(file, _element)| CodeEditor { file }))
+            }
+            #[cfg(not(windows))]
+            {
+                Err(host_unavailable("Windows IDE host is unavailable"))
+            }
+        })
+    }
+
+    fn active_editor_identity(
+        &self,
+        context: &ToolContext<'_>,
+    ) -> Result<Option<EditorIdentity>, ToolError> {
+        self.dispatch_result(context, &mut || {
+            #[cfg(windows)]
+            {
+                Ok(
+                    abi::active_editor(&self.handles)?.map(|(file, element)| EditorIdentity {
+                        file,
+                        handle_identity: Some(element as usize as u64),
+                    }),
+                )
             }
             #[cfg(not(windows))]
             {
@@ -791,6 +1123,14 @@ mod abi {
             module: *mut *mut c_void,
         ) -> i32;
         fn GetModuleFileNameW(module: *mut c_void, path: *mut u16, size: u32) -> u32;
+        fn VirtualQuery(address: *const c_void, information: *mut c_void, length: usize) -> usize;
+        fn WriteProcessMemory(
+            process: *mut c_void,
+            address: *mut c_void,
+            input: *const c_void,
+            size: usize,
+            written: *mut usize,
+        ) -> i32;
         fn GetProcAddress(module: *mut c_void, name: *const i8) -> *mut c_void;
     }
     #[link(name = "user32")]
@@ -818,6 +1158,19 @@ mod abi {
     #[inline(never)]
     fn host_module_anchor() {}
 
+    #[cfg(target_pointer_width = "64")]
+    #[repr(C)]
+    struct MemoryBasicInformation {
+        base_address: *mut c_void,
+        allocation_base: *mut c_void,
+        allocation_protect: u32,
+        partition_id: u16,
+        region_size: usize,
+        state: u32,
+        protect: u32,
+        kind: u32,
+    }
+
     fn module_file(module: *mut c_void) -> Result<std::path::PathBuf, ToolError> {
         use std::os::windows::ffi::OsStringExt;
 
@@ -836,6 +1189,299 @@ mod abi {
             return Err(host_unavailable("Windows returned an empty module path"));
         }
         Ok(path)
+    }
+
+    const PARSE_COUNT_RVA: usize = 0x4B83EC;
+    const VALID_PARSE_IMAGE_TAG: &str = "ts=69DB26DC,image=597000";
+
+    struct ImageHeaders {
+        base: usize,
+        image_size: usize,
+        image_tag: String,
+    }
+
+    pub(super) struct ImageStatus {
+        pub(super) image_tag: String,
+        pub(super) writable: bool,
+        pub(super) block_reason: Option<String>,
+    }
+
+    fn read_process_memory(address: usize, size: usize) -> Result<Vec<u8>, String> {
+        let mut bytes = vec![0u8; size];
+        let mut read = 0usize;
+        // SAFETY: Win32 writes at most `size` bytes into the owned output
+        // buffer; `address` is only inspected by ReadProcessMemory.
+        let read_ok = unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                address as *const c_void,
+                bytes.as_mut_ptr().cast(),
+                size,
+                &mut read,
+            )
+        };
+        if read_ok == 0 || read != size {
+            return Err("IDE image memory could not be read safely".into());
+        }
+        Ok(bytes)
+    }
+
+    fn image_headers_at(base: usize) -> Result<ImageHeaders, String> {
+        if base == 0 {
+            return Err("IDE main module is unavailable".into());
+        }
+        let dos = read_process_memory(base, 64)?;
+        if u16::from_le_bytes([dos[0], dos[1]]) != 0x5A4D {
+            return Err("IDE main module has an invalid DOS header".into());
+        }
+        let pe_offset = i32::from_le_bytes(dos[0x3C..0x40].try_into().unwrap());
+        if pe_offset <= 0 || pe_offset > 0x100000 {
+            return Err("IDE main module has an invalid PE-header offset".into());
+        }
+        let pe_address = base
+            .checked_add(pe_offset as usize)
+            .ok_or_else(|| "IDE PE-header address overflowed".to_string())?;
+        let pe = read_process_memory(pe_address, 84)?;
+        if u32::from_le_bytes(pe[0..4].try_into().unwrap()) != 0x00004550 {
+            return Err("IDE main module has an invalid PE signature".into());
+        }
+        if u16::from_le_bytes(pe[4..6].try_into().unwrap()) != 0x8664
+            || u16::from_le_bytes(pe[24..26].try_into().unwrap()) != 0x20B
+        {
+            return Err("IDE main module is not the measured x64 image format".into());
+        }
+        let optional_header_size = u16::from_le_bytes(pe[20..22].try_into().unwrap());
+        if optional_header_size < 60 {
+            return Err("IDE main module has a truncated optional PE header".into());
+        }
+        let timestamp = u32::from_le_bytes(pe[8..12].try_into().unwrap());
+        let image_size = u32::from_le_bytes(pe[80..84].try_into().unwrap()) as usize;
+        let image_tag = format!("ts={timestamp:08X},image={image_size:X}");
+        Ok(ImageHeaders {
+            base,
+            image_size,
+            image_tag,
+        })
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn writable_region(address: usize, size: usize, allocation_base: usize) -> Result<(), String> {
+        const MEM_COMMIT: u32 = 0x1000;
+        const PAGE_GUARD: u32 = 0x100;
+        const PAGE_NOACCESS: u32 = 0x01;
+        const WRITABLE: [u32; 4] = [0x04, 0x08, 0x40, 0x80];
+
+        let end = address
+            .checked_add(size)
+            .ok_or_else(|| "parse-count address range overflowed".to_string())?;
+        let mut current = address;
+        while current < end {
+            // SAFETY: The output struct matches the 64-bit MEMORY_BASIC_INFORMATION
+            // layout and remains alive for the VirtualQuery call.
+            let mut information: MemoryBasicInformation = unsafe { std::mem::zeroed() };
+            let queried = unsafe {
+                VirtualQuery(
+                    current as *const c_void,
+                    (&mut information as *mut MemoryBasicInformation).cast(),
+                    std::mem::size_of::<MemoryBasicInformation>(),
+                )
+            };
+            if queried != std::mem::size_of::<MemoryBasicInformation>() {
+                return Err("VirtualQuery failed for the parse-count address".into());
+            }
+            if information.state != MEM_COMMIT {
+                return Err("parse-count memory is not committed".into());
+            }
+            if information.allocation_base as usize != allocation_base {
+                return Err("parse-count memory is outside the IDE image allocation".into());
+            }
+            if information.protect & PAGE_GUARD != 0 {
+                return Err("parse-count memory has PAGE_GUARD".into());
+            }
+            if information.protect & PAGE_NOACCESS != 0 {
+                return Err("parse-count memory has PAGE_NOACCESS".into());
+            }
+            if !WRITABLE.contains(&(information.protect & 0xFF)) {
+                return Err("parse-count memory is not writable".into());
+            }
+            let region_end = (information.base_address as usize)
+                .checked_add(information.region_size)
+                .ok_or_else(|| "parse-count memory region overflowed".to_string())?;
+            if region_end <= current {
+                return Err("parse-count memory region is invalid".into());
+            }
+            current = region_end.min(end);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_pointer_width = "64"))]
+    fn writable_region(
+        _address: usize,
+        _size: usize,
+        _allocation_base: usize,
+    ) -> Result<(), String> {
+        Err("parse-count access requires the measured x64 IDE image".into())
+    }
+
+    fn parse_count_address(headers: &ImageHeaders) -> Result<usize, String> {
+        if headers.image_tag != VALID_PARSE_IMAGE_TAG {
+            return Err(format!(
+                "IDE image {} is not the validated parse-count build ({VALID_PARSE_IMAGE_TAG})",
+                headers.image_tag
+            ));
+        }
+        let end_rva = PARSE_COUNT_RVA
+            .checked_add(std::mem::size_of::<i32>())
+            .ok_or_else(|| "parse-count RVA range overflowed".to_string())?;
+        if end_rva > headers.image_size {
+            return Err("parse-count RVA is outside the IDE image".into());
+        }
+        let address = headers
+            .base
+            .checked_add(PARSE_COUNT_RVA)
+            .ok_or_else(|| "parse-count address overflowed".to_string())?;
+        writable_region(address, std::mem::size_of::<i32>(), headers.base)?;
+        Ok(address)
+    }
+
+    fn image_status_at(base: usize) -> ImageStatus {
+        let headers = match image_headers_at(base) {
+            Ok(headers) => headers,
+            Err(reason) => {
+                return ImageStatus {
+                    image_tag: String::new(),
+                    writable: false,
+                    block_reason: Some(reason),
+                }
+            }
+        };
+        match parse_count_address(&headers) {
+            Ok(_) => ImageStatus {
+                image_tag: headers.image_tag,
+                writable: true,
+                block_reason: None,
+            },
+            Err(reason) => ImageStatus {
+                image_tag: headers.image_tag,
+                writable: false,
+                block_reason: Some(reason),
+            },
+        }
+    }
+
+    pub(super) fn image_status() -> ImageStatus {
+        let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+        image_status_at(base)
+    }
+
+    fn parse_count_status_at(base: usize) -> ParseCountStatus {
+        let image = image_status_at(base);
+        if !image.writable {
+            return ParseCountStatus {
+                count: None,
+                image_tag: image.image_tag,
+                writable: false,
+                block_reason: image.block_reason,
+            };
+        }
+        let headers = match image_headers_at(base) {
+            Ok(headers) => headers,
+            Err(reason) => {
+                return ParseCountStatus {
+                    count: None,
+                    image_tag: image.image_tag,
+                    writable: true,
+                    block_reason: Some(reason),
+                }
+            }
+        };
+        let address = match parse_count_address(&headers) {
+            Ok(address) => address,
+            Err(reason) => {
+                return ParseCountStatus {
+                    count: None,
+                    image_tag: image.image_tag,
+                    writable: false,
+                    block_reason: Some(reason),
+                }
+            }
+        };
+        match read_process_memory(address, std::mem::size_of::<i32>()) {
+            Ok(bytes) => ParseCountStatus {
+                count: Some(i32::from_le_bytes(bytes.try_into().unwrap())),
+                image_tag: image.image_tag,
+                writable: true,
+                block_reason: None,
+            },
+            Err(reason) => ParseCountStatus {
+                count: None,
+                image_tag: image.image_tag,
+                writable: true,
+                block_reason: Some(reason),
+            },
+        }
+    }
+
+    pub(super) fn parse_count_status() -> ParseCountStatus {
+        let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+        parse_count_status_at(base)
+    }
+
+    fn reset_parse_count_at(base: usize) -> Result<ParseCountReset, ToolError> {
+        let status = parse_count_status_at(base);
+        let Some(before) = status.count else {
+            return Ok(ParseCountReset {
+                wrote: false,
+                before: None,
+                after: None,
+                image_tag: status.image_tag,
+                block_reason: status.block_reason,
+            });
+        };
+        let headers = image_headers_at(base).map_err(|message| host_unavailable(&message))?;
+        let address =
+            parse_count_address(&headers).map_err(|message| host_unavailable(&message))?;
+        let reset = 0i32;
+        let mut written = 0usize;
+        // SAFETY: The address is confined to the validated parse-count RVA of
+        // the exact measured image and passed the writable-page checks above.
+        let write_ok = unsafe {
+            WriteProcessMemory(
+                GetCurrentProcess(),
+                address as *mut c_void,
+                (&reset as *const i32).cast(),
+                std::mem::size_of::<i32>(),
+                &mut written,
+            )
+        };
+        if write_ok == 0 || written != std::mem::size_of::<i32>() {
+            return Err(ToolError::new(
+                ErrorKind::OperationFailed,
+                "parse-count write result is unknown; read the counter before retrying",
+                xcmcp_core::RetrySafety::OutcomeUnknown,
+            ));
+        }
+        let after_bytes =
+            read_process_memory(address, std::mem::size_of::<i32>()).map_err(|_| {
+                ToolError::new(
+                    ErrorKind::OperationFailed,
+                    "parse-count write completed but readback failed",
+                    xcmcp_core::RetrySafety::OutcomeUnknown,
+                )
+            })?;
+        Ok(ParseCountReset {
+            wrote: true,
+            before: Some(before),
+            after: Some(i32::from_le_bytes(after_bytes.try_into().unwrap())),
+            image_tag: status.image_tag,
+            block_reason: None,
+        })
+    }
+
+    pub(super) fn reset_parse_count() -> Result<ParseCountReset, ToolError> {
+        let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+        reset_parse_count_at(base)
     }
 
     pub(super) fn host_paths() -> Result<HostPaths, ToolError> {
@@ -1197,6 +1843,59 @@ mod abi {
         Ok(())
     }
 
+    pub(super) fn set_caret(
+        handles: &HostHandles,
+        element: *mut c_void,
+        line: i32,
+        column: i32,
+    ) -> Result<bool, ToolError> {
+        let _guard = handles
+            .call_lock
+            .lock()
+            .map_err(|_| host_unavailable("IDE host call lock is unavailable"))?;
+        if !handles.active.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(host_unavailable("IDE host is shutting down"));
+        }
+        if element.is_null() {
+            return Ok(false);
+        }
+        Ok(xcgui_call!(
+            "XEdit_SetCurPosEx",
+            unsafe extern "system" fn(*mut c_void, i32, i32) -> i32,
+            element,
+            line,
+            column
+        ) != 0)
+    }
+
+    pub(super) fn build(handles: &HostHandles) -> Result<BuildResult, ToolError> {
+        let _guard = handles
+            .call_lock
+            .lock()
+            .map_err(|_| host_unavailable("IDE host call lock is unavailable"))?;
+        if !handles.active.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(host_unavailable("IDE host is shutting down"));
+        }
+
+        let main_frame_identity = handles.main_frame as usize as u64;
+        let (hwnd, main_frame_is_window) = match main_window(handles.main_frame) {
+            Ok(hwnd) => (hwnd, true),
+            Err(_) => (std::ptr::null_mut(), false),
+        };
+        let mut sent = false;
+        if main_frame_is_window {
+            let down = unsafe { PostMessageW(hwnd, 0x0100, 0x76, 1) } != 0;
+            let up = unsafe { PostMessageW(hwnd, 0x0101, 0x76, 0xC0000001u32 as isize) } != 0;
+            sent = down && up;
+        }
+        Ok(BuildResult {
+            sent,
+            main_frame_identity,
+            hwnd_identity: hwnd as usize as u64,
+            main_frame_is_window,
+        })
+    }
+
     pub(super) fn main_window(main_frame: *mut c_void) -> Result<*mut c_void, ToolError> {
         // SAFETY: The frame is the live XCGUI handle captured at initialization.
         let hwnd: *mut c_void = xcgui_call!(
@@ -1264,6 +1963,22 @@ mod tests {
             std::fs::canonicalize(paths.plugin_file).unwrap(),
             std::fs::canonicalize(executable).unwrap()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_count_image_gate_reads_the_current_pe_and_rejects_the_test_executable() {
+        let image = abi::image_status();
+        assert!(!image.image_tag.is_empty());
+        assert!(!image.writable);
+        assert!(image
+            .block_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("not the validated parse-count build")));
+
+        let status = abi::parse_count_status();
+        assert_eq!(status.count, None);
+        assert!(!status.writable);
     }
 
     fn write_record_field<T: Copy>(record_start: *mut u8, offset: usize, value: T) {

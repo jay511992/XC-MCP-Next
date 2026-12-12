@@ -21,6 +21,7 @@ const IO_POLL: Duration = Duration::from_millis(200);
 const MAX_CONNECTIONS: usize = 128;
 const KEEP_ALIVE_CONNECTION_LIMIT: usize = 64;
 const MAX_REQUESTS_PER_CONNECTION: usize = 1000;
+const MAX_TRANSCRIPT_LINES: usize = 4096;
 
 static PROCESS_DISPATCH: OnceLock<Arc<Mutex<()>>> = OnceLock::new();
 static PROCESS_LISTENER: OnceLock<Mutex<Weak<Runtime>>> = OnceLock::new();
@@ -30,6 +31,57 @@ pub struct ServerInfo {
     pub port: u16,
     pub instance_id: String,
     pub url: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct McpLogStats {
+    pub exchanges: u64,
+    /// Lines appended to the native IDE pane. Rust currently has no pane.
+    pub lines: u64,
+    pub dropped: u64,
+    pub pending: usize,
+}
+
+#[derive(Default)]
+struct TranscriptState {
+    lines: std::collections::VecDeque<String>,
+    stats: McpLogStats,
+    next_id: u64,
+}
+
+#[derive(Default)]
+struct Transcript(Mutex<TranscriptState>);
+
+impl Transcript {
+    fn record(
+        &self,
+        method: &str,
+        path: &str,
+        request_bytes: usize,
+        status: u16,
+        response_bytes: usize,
+    ) {
+        let mut state = lock(&self.0);
+        state.next_id = state.next_id.saturating_add(1);
+        let id = state.next_id;
+        let rows = [
+            format!("#{id} <- {method} {path} body={request_bytes}B"),
+            format!("#{id} -> HTTP {status} body={response_bytes}B"),
+        ];
+        for row in rows {
+            if state.lines.len() == MAX_TRANSCRIPT_LINES {
+                state.lines.pop_front();
+                state.stats.dropped = state.stats.dropped.saturating_add(1);
+            }
+            state.lines.push_back(row);
+        }
+        state.stats.exchanges = state.stats.exchanges.saturating_add(1);
+        state.stats.pending = state.lines.len();
+    }
+
+    fn stats(&self) -> McpLogStats {
+        lock(&self.0).stats
+    }
 }
 
 struct Running {
@@ -54,7 +106,9 @@ pub(crate) struct TransportInner {
     handler: RequestHandler,
     dispatch: Arc<Mutex<()>>,
     running: Mutex<Option<Lifecycle>>,
+    retired: Mutex<Vec<Running>>,
     lifecycle_changed: Condvar,
+    transcript: Arc<Transcript>,
 }
 
 struct Runtime {
@@ -68,6 +122,7 @@ struct Runtime {
     connections: Mutex<HashMap<u64, ConnectionControl>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     next_connection: AtomicU64,
+    transcript: Arc<Transcript>,
 }
 
 struct ConnectionControl {
@@ -217,7 +272,9 @@ impl TransportInner {
             handler,
             dispatch,
             running: Mutex::new(None),
+            retired: Mutex::new(Vec::new()),
             lifecycle_changed: Condvar::new(),
+            transcript: Arc::new(Transcript::default()),
         }
     }
 
@@ -231,11 +288,6 @@ impl TransportInner {
                 {
                     return Ok(running.info.clone());
                 }
-                Some(Lifecycle::Running(_)) => {
-                    return Err(TransportError::new(
-                        "the stopped MCP server still has workers; call stop to join them before restarting",
-                    ));
-                }
                 Some(Lifecycle::Starting(_)) => {
                     return Err(TransportError::new(
                         "MCP server startup is already in progress",
@@ -245,6 +297,16 @@ impl TransportInner {
                     return Err(TransportError::new(
                         "MCP server is stopping; wait for stop to finish before restarting",
                     ));
+                }
+                Some(Lifecycle::Running(_)) => {
+                    let Some(Lifecycle::Running(running)) = state.take() else {
+                        unreachable!("the stopped running lifecycle remains installed")
+                    };
+                    *state = Some(Lifecycle::Starting(Starting {
+                        cancellation: Arc::clone(&cancellation),
+                        metadata_thread: None,
+                    }));
+                    lock(&self.retired).push(running);
                 }
                 None => {
                     *state = Some(Lifecycle::Starting(Starting {
@@ -257,7 +319,10 @@ impl TransportInner {
 
         let process_guard = PROCESS_LISTENER.get_or_init(|| Mutex::new(Weak::new()));
         let mut active_listener = lock(process_guard);
-        if active_listener.upgrade().is_some() {
+        if active_listener
+            .upgrade()
+            .is_some_and(|runtime| !runtime.stopped.load(Ordering::Acquire))
+        {
             self.clear_startup(&cancellation);
             return Err(TransportError::new(
                 "an MCP HTTP server is already active in this IDE process",
@@ -362,6 +427,7 @@ impl TransportInner {
             connections: Mutex::new(HashMap::new()),
             workers: Mutex::new(Vec::new()),
             next_connection: AtomicU64::new(1),
+            transcript: Arc::clone(&self.transcript),
         });
         let accept_runtime = Arc::clone(&runtime);
         let accept_thread = match thread::Builder::new()
@@ -435,34 +501,39 @@ impl TransportInner {
                     }
                     Some(lifecycle) => {
                         *state = Some(Lifecycle::Stopping);
-                        break lifecycle;
+                        break Some(lifecycle);
                     }
-                    None => return,
+                    None => {
+                        *state = Some(Lifecycle::Stopping);
+                        break None;
+                    }
                 }
             }
         };
+        let mut generations = std::mem::take(&mut *lock(&self.retired));
         match lifecycle {
-            Lifecycle::Starting(startup) => {
+            Some(Lifecycle::Starting(startup)) => {
                 startup.cancellation.cancel();
                 if let Some(metadata_thread) = startup.metadata_thread {
                     let _ = metadata_thread.join();
                 }
             }
-            Lifecycle::Running(mut running) => {
-                running.runtime.cancel_and_close();
-                if let Some(thread) = running.accept_thread.take() {
-                    let _ = thread.join();
-                }
-                let workers = std::mem::take(&mut *lock(&running.runtime.workers));
-                for worker in workers {
-                    let _ = worker.join();
-                }
-                crate::logging::log(format_args!(
-                    "xcmcp-transport: stopped instance {}",
-                    running.info.instance_id
-                ));
+            Some(Lifecycle::Running(running)) => generations.push(running),
+            Some(Lifecycle::Stopping) | None => {}
+        }
+        for mut running in generations {
+            running.runtime.cancel_and_close();
+            if let Some(thread) = running.accept_thread.take() {
+                let _ = thread.join();
             }
-            Lifecycle::Stopping => {}
+            let workers = std::mem::take(&mut *lock(&running.runtime.workers));
+            for worker in workers {
+                let _ = worker.join();
+            }
+            crate::logging::log(format_args!(
+                "xcmcp-transport: stopped instance {}",
+                running.info.instance_id
+            ));
         }
         let mut state = lock(&self.running);
         if matches!(state.as_ref(), Some(Lifecycle::Stopping)) {
@@ -489,6 +560,14 @@ impl TransportInner {
                 Lifecycle::Running(running) => Some(running.info.clone()),
                 Lifecycle::Stopping => None,
             })
+    }
+
+    pub(crate) fn transcript_stats(&self) -> McpLogStats {
+        self.transcript.stats()
+    }
+
+    pub(crate) fn preferred_port(&self) -> u16 {
+        self.config.preferred_port
     }
 }
 
@@ -824,6 +903,13 @@ fn connection_loop(stream: &mut TcpStream, runtime: &Arc<Runtime>, connection_id
             request.body.len()
         ));
         let response = handle_request(stream, &request, path, runtime, connection_id);
+        runtime.transcript.record(
+            logged_method,
+            logged_path,
+            request.body.len(),
+            response.status,
+            response.body.len(),
+        );
         crate::logging::log(format_args!(
             "xcmcp-transport: response status={} body={}B",
             response.status,
@@ -1655,6 +1741,31 @@ mod tests {
     }
 
     #[test]
+    fn transcript_counters_cover_accepted_lines_and_bound_pending_work() {
+        let transcript = Transcript::default();
+        transcript.record("POST", "/mcp", 12, 200, 34);
+        assert_eq!(
+            transcript.stats(),
+            McpLogStats {
+                exchanges: 1,
+                lines: 0,
+                dropped: 0,
+                pending: 2,
+            }
+        );
+
+        let exchanges = MAX_TRANSCRIPT_LINES / 2 + 3;
+        for _ in 0..exchanges - 1 {
+            transcript.record("POST", "/mcp", 12, 202, 0);
+        }
+        let stats = transcript.stats();
+        assert_eq!(stats.exchanges, exchanges as u64);
+        assert_eq!(stats.pending, MAX_TRANSCRIPT_LINES);
+        assert_eq!(stats.dropped, 6);
+        assert_eq!(stats.lines, 0);
+    }
+
+    #[test]
     fn loopback_http_mcp_health_guards_and_lifecycle_work() {
         let _environment = environment_lock();
         let project = if cfg!(windows) {
@@ -1741,6 +1852,15 @@ mod tests {
             "{\"notification\":true}",
         );
         assert_eq!(exchange(info.port, &notification).0, 202);
+        assert_eq!(
+            transport.transcript_stats(),
+            McpLogStats {
+                exchanges: 3,
+                lines: 0,
+                dropped: 0,
+                pending: 6,
+            }
+        );
         assert_eq!(
             exchange(info.port, &request(info.port, "GET", "/mcp", "", "")).0,
             405
@@ -2325,6 +2445,50 @@ mod tests {
         let record = directory.join(format!("{}.json", info.instance_id));
         assert!(!record.exists());
         transport.stop();
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn handler_can_restart_while_its_stopped_generation_is_still_on_stack() {
+        let _environment = environment_lock();
+        let transport_ref = Arc::new(Mutex::new(Weak::<Transport>::new()));
+        let handler_ref = Arc::clone(&transport_ref);
+        let restarted = Arc::new(Mutex::new(None));
+        let handler_restarted = Arc::clone(&restarted);
+        let handler = request_handler(move |_, _| {
+            let transport = lock(&handler_ref).upgrade().unwrap();
+            transport.request_stop();
+            let next = transport.start().unwrap();
+            *lock(&handler_restarted) = Some(next);
+            "{\"ok\":true}".to_string()
+        });
+        let (transport, directory) = test_transport(
+            18766,
+            Arc::new(Mutex::new("C:\\Projects\\Demo.xcproj".to_string())),
+            handler,
+        );
+        let transport = Arc::new(transport);
+        *lock(&transport_ref) = Arc::downgrade(&transport);
+        let original = transport.start().unwrap();
+
+        let (_, _, body) = exchange(
+            original.port,
+            &request(
+                original.port,
+                "POST",
+                "/mcp",
+                "Content-Type: application/json\r\n",
+                "{}",
+            ),
+        );
+
+        assert_eq!(body, "{\"ok\":true}");
+        assert!(lock(&restarted).is_some());
+        assert!(transport.is_running());
+        assert!(transport.server_info().unwrap().port > 0);
+        transport.stop();
+        assert!(!transport.is_running());
+        assert!(transport.server_info().is_none());
         let _ = std::fs::remove_dir_all(directory);
     }
 

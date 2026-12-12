@@ -12,7 +12,12 @@ and `UiDispatcher`; this crate never receives a raw XCGUI pointer.
 Filesystem handlers implement bounded UTF-8 reads, BOM/CRLF-preserving atomic
 writes, project discovery, source function scanning, tree listing, new-file
 creation, and module XML edits. Project-scoped paths require a host project
-snapshot unless `allowOutsideProject=true` is explicitly supplied.
+snapshot unless `allowOutsideProject=true` is explicitly supplied. New source
+files receive the C++ BOM/CRLF defaults; an existing empty source file keeps no
+BOM or CRLF, just like any other existing file. Function scans check the tool
+context around bounded reads and throughout long line scans. A project snapshot
+error falls back to `XC_IDE_ROOT` module roots only when the host reports
+`HostUnavailable`; cancellation and deadlines propagate to the caller.
 
 The current plugin composition has no `UiDispatcher`. As a result, every
 otherwise-supported IDE call (project/editor/output snapshots, symbol and

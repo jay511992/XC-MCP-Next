@@ -70,7 +70,7 @@ fn cpp_golden_protocol_and_live_tool_error_envelopes_match() {
 }
 
 #[test]
-fn completed_host_calls_fail_truthfully_until_the_safe_host_api_is_wired() {
+fn transport_owned_status_remains_unavailable_from_the_host_api() {
     let cancellation = Cancellation::default();
     let context = make_context(&cancellation);
     let error = LiveTools::new()

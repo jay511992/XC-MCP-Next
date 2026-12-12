@@ -5,6 +5,7 @@
 //! IDE APIs, or a process-global handler fallback.
 
 mod instance;
+mod logging;
 mod server;
 
 use std::fmt;
@@ -15,7 +16,8 @@ pub use server::ServerInfo;
 use server::TransportInner;
 
 /// MCP request callback supplied by plugin composition; the transport owns the
-/// per-request cancellation token and deadline passed to the protocol layer.
+/// per-request cancellation token. The transport does not add a deadline;
+/// `ToolContext::deadline` is `None` unless an operation owner supplies one.
 pub type RequestHandler = Arc<dyn for<'a> Fn(&str, &ToolContext<'a>) -> String + Send + Sync>;
 
 /// Live fields supplied by the host adapter. The closure must read project
@@ -29,8 +31,11 @@ pub struct HostMetadata {
 }
 
 /// A closure rather than a new public host trait keeps the transport interface
-/// small and lets composition provide the already-owned host adapter.
-pub type HostMetadataProvider = Arc<dyn Fn() -> Result<HostMetadata, String> + Send + Sync>;
+/// small and lets composition provide the already-owned host adapter. It is
+/// called with a cancellable startup or request context; composition remains
+/// responsible for the host adapter's approved UI-thread dispatch path.
+pub type HostMetadataProvider =
+    Arc<dyn for<'a> Fn(&ToolContext<'a>) -> Result<HostMetadata, String> + Send + Sync>;
 
 /// Bind configuration. An unset `XC_MCP_PORT` uses `preferred_port`, then an
 /// OS-assigned port if that preferred port is occupied. Explicit nonzero ports
@@ -91,19 +96,20 @@ impl Transport {
     pub fn start(&self) -> Result<ServerInfo, TransportError> {
         let result = self.inner.start();
         if let Err(error) = &result {
-            eprintln!("xcmcp-transport: start failed: {error}");
+            crate::logging::log(format_args!("xcmcp-transport: start failed: {error}"));
         }
         result
     }
 
-    /// Stops accepting immediately while allowing active responses to finish.
-    /// The lifecycle owner must still call `stop` to cancel and join every worker.
+    /// Stops accepting immediately and cancels an in-progress startup metadata
+    /// read. Active responses may finish; the owner must still call `stop` to
+    /// cancel and join every worker.
     pub fn request_stop(&self) {
         self.inner.request_stop();
     }
 
-    /// Stops and joins every worker. This must not be called from the request
-    /// handler; handlers should call `request_stop` and let the owner join later.
+    /// Stops and joins every worker. This must not be called from a request
+    /// handler or metadata provider; use `request_stop` and let the owner join.
     pub fn stop(&self) {
         self.inner.stop();
     }

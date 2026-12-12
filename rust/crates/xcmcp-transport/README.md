@@ -37,9 +37,15 @@ listener, including one configured with port 0.
   `X-XC-Project` value that does not match the current absolute Windows project
   path. Token headers are ignored: `.token`, `tokenFile`, `XC_MCP_TOKEN`,
   `X-XC-Token`, and `Authorization` remain compatibility metadata, not auth.
-- Limits headers to 64 KiB, `Content-Length` bodies to 4 MiB, and unframed POST
-  bodies to 8 MiB. Socket reads and writes time out after 15 seconds; a handler
-  receives a 120-second deadline and cancellation token.
+- Limits headers to 64 KiB and `Content-Length` bodies to 4 MiB. Unframed POST
+  bodies are read until the client closes its write side. Socket reads and
+  writes time out after 15 seconds; handlers receive a cancellation context
+  without a transport-wide deadline.
+- The metadata provider receives a `ToolContext`: startup uses a lifecycle
+  cancellation token, and each request uses the same token as its health,
+  project-guard, MCP, and post-call metadata work. Unload and client disconnect
+  cancel that context; the adapter remains responsible for routing host access
+  through its approved UI-thread path.
 - Publishes a complete schema-version-1 record only after bind succeeds, then
   removes the `.json` and `.token` records when stopping. `GET /health` obtains
   project fields through the provider on each request. Windows instance IDs use

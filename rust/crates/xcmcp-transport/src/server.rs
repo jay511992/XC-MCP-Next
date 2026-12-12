@@ -15,11 +15,9 @@ use xcmcp_core::{Cancellation, ToolContext};
 
 const HEADER_LIMIT: usize = 64 * 1024;
 const CONTENT_LENGTH_LIMIT: usize = 4 * 1024 * 1024;
-const UNFRAMED_BODY_LIMIT: usize = 8 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const IO_POLL: Duration = Duration::from_millis(200);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_CONNECTIONS: usize = 128;
 const KEEP_ALIVE_CONNECTION_LIMIT: usize = 64;
 const MAX_REQUESTS_PER_CONNECTION: usize = 1000;
@@ -40,11 +38,22 @@ struct Running {
     info: ServerInfo,
 }
 
+struct Starting {
+    cancellation: Arc<Cancellation>,
+    metadata_thread: Option<JoinHandle<()>>,
+}
+
+enum Lifecycle {
+    Starting(Starting),
+    Running(Running),
+}
+
 pub(crate) struct TransportInner {
     config: TransportConfig,
     handler: RequestHandler,
     dispatch: Arc<Mutex<()>>,
-    running: Mutex<Option<Running>>,
+    starting: Mutex<()>,
+    running: Mutex<Option<Lifecycle>>,
 }
 
 struct Runtime {
@@ -183,12 +192,17 @@ impl Response {
     }
 }
 
-enum HandlerOutcome {
-    Response(String),
-    Timeout,
+enum WorkOutcome<T> {
+    Completed(T),
     Disconnected,
     Stopped,
     Panicked,
+}
+
+#[derive(Clone, Copy)]
+enum TerminationReason {
+    Disconnected,
+    Stopped,
 }
 
 impl TransportInner {
@@ -200,37 +214,123 @@ impl TransportInner {
             config,
             handler,
             dispatch,
+            starting: Mutex::new(()),
             running: Mutex::new(None),
         }
     }
 
     pub(crate) fn start(&self) -> Result<ServerInfo, TransportError> {
-        let mut state = lock(&self.running);
-        if let Some(running) = state.as_ref() {
-            if !running.runtime.stopped.load(Ordering::Acquire) {
+        let _starting = lock(&self.starting);
+        match lock(&self.running).as_ref() {
+            Some(Lifecycle::Running(running))
+                if !running.runtime.stopped.load(Ordering::Acquire) =>
+            {
                 return Ok(running.info.clone());
             }
-            return Err(TransportError::new(
-                "the stopped MCP server still has workers; call stop to join them before restarting",
-            ));
+            Some(Lifecycle::Running(_)) => {
+                return Err(TransportError::new(
+                    "the stopped MCP server still has workers; call stop to join them before restarting",
+                ));
+            }
+            Some(Lifecycle::Starting(_)) => {
+                return Err(TransportError::new(
+                    "MCP server startup is already in progress",
+                ));
+            }
+            None => {}
         }
+
+        let cancellation = Arc::new(Cancellation::default());
+        *lock(&self.running) = Some(Lifecycle::Starting(Starting {
+            cancellation: Arc::clone(&cancellation),
+            metadata_thread: None,
+        }));
 
         let process_guard = PROCESS_LISTENER.get_or_init(|| Mutex::new(Weak::new()));
         let mut active_listener = lock(process_guard);
         if active_listener.upgrade().is_some() {
+            self.clear_startup(&cancellation);
             return Err(TransportError::new(
                 "an MCP HTTP server is already active in this IDE process",
             ));
         }
 
-        let bound = bind_listener(self.config.preferred_port)?;
+        if cancellation.is_cancelled() {
+            self.clear_startup(&cancellation);
+            return Err(TransportError::new("MCP startup was cancelled by stop"));
+        }
+        let bound = match bind_listener(self.config.preferred_port) {
+            Ok(bound) => bound,
+            Err(error) => {
+                self.clear_startup(&cancellation);
+                return Err(error);
+            }
+        };
         let port = bound.port;
-        let listener = bound.listener;
-        let host = (self.config.host_metadata)().map_err(|error| {
+        let worker_cancellation = Arc::clone(&cancellation);
+        let provider = Arc::clone(&self.config.host_metadata);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let mut state = lock(&self.running);
+        let Some(Lifecycle::Starting(startup)) = state.as_mut() else {
+            return Err(TransportError::new("MCP startup was cancelled by stop"));
+        };
+        if !Arc::ptr_eq(&startup.cancellation, &cancellation) {
+            return Err(TransportError::new("MCP startup generation changed"));
+        }
+        if cancellation.is_cancelled() {
+            drop(state);
+            self.clear_startup(&cancellation);
+            return Err(TransportError::new("MCP startup was cancelled by stop"));
+        }
+        let metadata_thread = thread::Builder::new()
+            .name("xc-mcp-startup-metadata".to_string())
+            .spawn(move || {
+                let context = ToolContext {
+                    cancellation: &worker_cancellation,
+                    deadline: None,
+                };
+                let result = host_metadata_from_provider(&provider, &context);
+                let _ = sender.send(result);
+            })
+            .map_err(|error| {
+                TransportError::new(format!("cannot start MCP metadata worker: {error}"))
+            });
+        let metadata_thread = match metadata_thread {
+            Ok(thread) => thread,
+            Err(error) => {
+                drop(state);
+                self.clear_startup(&cancellation);
+                return Err(error);
+            }
+        };
+        startup.metadata_thread = Some(metadata_thread);
+        drop(state);
+
+        let host = match receiver.recv() {
+            Ok(result) => result,
+            Err(_) => Err("host metadata worker stopped unexpectedly".to_string()),
+        };
+        let mut state = lock(&self.running);
+        let Some(Lifecycle::Starting(mut startup)) = state.take() else {
+            return Err(TransportError::new("MCP startup was cancelled by stop"));
+        };
+        if !Arc::ptr_eq(&startup.cancellation, &cancellation) {
+            *state = Some(Lifecycle::Starting(startup));
+            return Err(TransportError::new("MCP startup generation changed"));
+        }
+        if let Some(metadata_thread) = startup.metadata_thread.take() {
+            let _ = metadata_thread.join();
+        }
+        if startup.cancellation.is_cancelled() {
+            return Err(TransportError::new("MCP startup was cancelled by stop"));
+        }
+        let host = host.map_err(|error| {
             TransportError::new(format!(
                 "cannot read host metadata for MCP instance: {error}"
             ))
         })?;
+
+        let listener = bound.listener;
         let mut identity = Identity::new(port).map_err(TransportError::new)?;
         identity.publish(&host).map_err(TransportError::new)?;
         let info = ServerInfo {
@@ -264,52 +364,93 @@ impl TransportInner {
             }
         };
         *active_listener = Arc::downgrade(&runtime);
-        *state = Some(Running {
+        *state = Some(Lifecycle::Running(Running {
             runtime,
             accept_thread: Some(accept_thread),
             info: info.clone(),
-        });
-        eprintln!(
+        }));
+        drop(state);
+        drop(active_listener);
+        crate::logging::log(format_args!(
             "xcmcp-transport: listening on {} (instance {})",
             info.url, info.instance_id
-        );
+        ));
         Ok(info)
     }
 
+    fn clear_startup(&self, cancellation: &Arc<Cancellation>) {
+        let startup = {
+            let mut state = lock(&self.running);
+            match state.as_ref() {
+                Some(Lifecycle::Starting(startup))
+                    if Arc::ptr_eq(&startup.cancellation, cancellation) =>
+                {
+                    state.take()
+                }
+                _ => None,
+            }
+        };
+        if let Some(Lifecycle::Starting(mut startup)) = startup {
+            startup.cancellation.cancel();
+            if let Some(metadata_thread) = startup.metadata_thread.take() {
+                let _ = metadata_thread.join();
+            }
+        }
+    }
+
     pub(crate) fn request_stop(&self) {
-        if let Some(running) = lock(&self.running).as_ref() {
-            running.runtime.stop_accepting();
+        if let Some(lifecycle) = lock(&self.running).as_ref() {
+            match lifecycle {
+                Lifecycle::Starting(startup) => startup.cancellation.cancel(),
+                Lifecycle::Running(running) => running.runtime.stop_accepting(),
+            }
         }
     }
 
     pub(crate) fn stop(&self) {
-        let Some(mut running) = lock(&self.running).take() else {
+        let Some(lifecycle) = lock(&self.running).take() else {
             return;
         };
-        running.runtime.cancel_and_close();
-        if let Some(thread) = running.accept_thread.take() {
-            let _ = thread.join();
+        match lifecycle {
+            Lifecycle::Starting(startup) => {
+                startup.cancellation.cancel();
+                if let Some(metadata_thread) = startup.metadata_thread {
+                    let _ = metadata_thread.join();
+                }
+            }
+            Lifecycle::Running(mut running) => {
+                running.runtime.cancel_and_close();
+                if let Some(thread) = running.accept_thread.take() {
+                    let _ = thread.join();
+                }
+                let workers = std::mem::take(&mut *lock(&running.runtime.workers));
+                for worker in workers {
+                    let _ = worker.join();
+                }
+                crate::logging::log(format_args!(
+                    "xcmcp-transport: stopped instance {}",
+                    running.info.instance_id
+                ));
+            }
         }
-        let workers = std::mem::take(&mut *lock(&running.runtime.workers));
-        for worker in workers {
-            let _ = worker.join();
-        }
-        eprintln!(
-            "xcmcp-transport: stopped instance {}",
-            running.info.instance_id
-        );
     }
 
     pub(crate) fn is_running(&self) -> bool {
         lock(&self.running)
             .as_ref()
-            .is_some_and(|running| !running.runtime.stopped.load(Ordering::Acquire))
+            .is_some_and(|lifecycle| match lifecycle {
+                Lifecycle::Starting(_) => false,
+                Lifecycle::Running(running) => !running.runtime.stopped.load(Ordering::Acquire),
+            })
     }
 
     pub(crate) fn server_info(&self) -> Option<ServerInfo> {
         lock(&self.running)
             .as_ref()
-            .map(|running| running.info.clone())
+            .and_then(|lifecycle| match lifecycle {
+                Lifecycle::Starting(_) => None,
+                Lifecycle::Running(running) => Some(running.info.clone()),
+            })
     }
 }
 
@@ -529,7 +670,7 @@ fn accept_loop(listener: TcpListener, runtime: Arc<Runtime>) {
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => {
-                eprintln!("xcmcp-transport: accept failed: {error}");
+                crate::logging::log(format_args!("xcmcp-transport: accept failed: {error}"));
                 runtime.cancel_and_close();
                 break;
             }
@@ -572,7 +713,7 @@ fn accept_connection(mut stream: TcpStream, runtime: &Arc<Runtime>) {
                 connection_loop(&mut stream, &worker_runtime, connection_id)
             }));
             if result.is_err() {
-                eprintln!("xcmcp-transport: connection worker panicked");
+                crate::logging::log(format_args!("xcmcp-transport: connection worker panicked"));
                 let _ = stream.shutdown(Shutdown::Both);
             }
             worker_runtime.remove_connection(connection_id);
@@ -582,7 +723,9 @@ fn accept_connection(mut stream: TcpStream, runtime: &Arc<Runtime>) {
             if let Some(connection) = lock(&runtime.connections).remove(&connection_id) {
                 let _ = connection.socket.shutdown(Shutdown::Both);
             }
-            eprintln!("xcmcp-transport: cannot start connection worker: {error}");
+            crate::logging::log(format_args!(
+                "xcmcp-transport: cannot start connection worker: {error}"
+            ));
         }
     }
 }
@@ -636,18 +779,18 @@ fn connection_loop(stream: &mut TcpStream, runtime: &Arc<Runtime>, connection_id
             "/health" => path,
             _ => "other",
         };
-        eprintln!(
+        crate::logging::log(format_args!(
             "xcmcp-transport: request {} {} body={}B",
             logged_method,
             logged_path,
             request.body.len()
-        );
+        ));
         let response = handle_request(stream, &request, path, runtime, connection_id);
-        eprintln!(
+        crate::logging::log(format_args!(
             "xcmcp-transport: response status={} body={}B",
             response.status,
             response.body.len()
-        );
+        ));
         send_response(
             stream,
             &response,
@@ -708,8 +851,6 @@ fn read_request(
                 return Ok(Some(build_request(buffer, end, length, parsed, true)));
             } else if !body_until_eof {
                 return Ok(Some(build_request(buffer, end, 0, parsed, false)));
-            } else if buffer.len().saturating_sub(end) > UNFRAMED_BODY_LIMIT {
-                return Err(Response::new(413, "payload too large (max 8MB)"));
             } else {
                 head = Some(parsed);
             }
@@ -729,12 +870,6 @@ fn read_request(
             }
             Ok(read) => {
                 buffer.extend_from_slice(&chunk[..read]);
-                if body_until_eof
-                    && header_end
-                        .is_some_and(|end| buffer.len().saturating_sub(end) > UNFRAMED_BODY_LIMIT)
-                {
-                    return Err(Response::new(413, "payload too large (max 8MB)"));
-                }
             }
             Err(error)
                 if matches!(
@@ -906,24 +1041,47 @@ fn handle_request(
         return Response::new(404, "not found");
     }
 
-    let deadline = Instant::now() + REQUEST_TIMEOUT;
-    let Some(_dispatch) = wait_for_dispatch(&runtime.dispatch, stream, runtime, deadline) else {
-        if runtime.stopped.load(Ordering::Acquire) {
+    let cancellation = Arc::new(Cancellation::default());
+    runtime.set_cancellation(connection_id, Arc::clone(&cancellation));
+    if runtime.cancelled.load(Ordering::Acquire) {
+        cancellation.cancel();
+    }
+    let context = ToolContext {
+        cancellation: &cancellation,
+        deadline: None,
+    };
+    let Some(_dispatch) = wait_for_dispatch(
+        &runtime.dispatch,
+        stream,
+        runtime,
+        &context,
+        request.body_until_eof,
+    ) else {
+        cancellation.cancel();
+        if runtime.stopped.load(Ordering::Acquire) || runtime.cancelled.load(Ordering::Acquire) {
             return Response::new(503, "this IDE MCP instance has stopped");
         }
-        if peer_closed(stream) {
-            return Response::new(503, "client disconnected");
-        }
-        return Response::new(504, "request timed out");
+        return Response::new(499, "client disconnected");
     };
     if runtime.stopped.load(Ordering::Acquire) {
+        cancellation.cancel();
         return Response::new(503, "this IDE MCP instance has stopped");
     }
 
-    let host = match host_metadata(runtime) {
-        Ok(host) => host,
-        Err(error) => {
-            eprintln!("xcmcp-transport: host metadata failed: {error}");
+    let host = match host_metadata(stream, runtime, &context, request.body_until_eof) {
+        WorkOutcome::Completed(Ok(host)) => host,
+        WorkOutcome::Completed(Err(error)) => {
+            crate::logging::log(format_args!(
+                "xcmcp-transport: host metadata failed: {error}"
+            ));
+            return Response::new(500, "host metadata unavailable");
+        }
+        WorkOutcome::Disconnected => return Response::new(499, "client disconnected"),
+        WorkOutcome::Stopped => return Response::new(503, "this IDE MCP instance has stopped"),
+        WorkOutcome::Panicked => {
+            crate::logging::log(format_args!(
+                "xcmcp-transport: host metadata provider panicked"
+            ));
             return Response::new(500, "host metadata unavailable");
         }
     };
@@ -940,11 +1098,24 @@ fn handle_request(
     }
     if request.method == "GET" && path == "/health" {
         let info = lock(&runtime.identity).info(&host);
-        if project_header.is_some() && !project_still_matches(runtime, project_header.unwrap()) {
-            return Response::new(
-                409,
-                "project changed while reading health; snapshot discarded",
-            );
+        if let Some(expected) = project_header {
+            match project_still_matches(stream, runtime, expected, &context, request.body_until_eof)
+            {
+                WorkOutcome::Completed(true) => {}
+                WorkOutcome::Completed(false) => {
+                    return Response::new(
+                        409,
+                        "project changed while reading health; snapshot discarded",
+                    );
+                }
+                WorkOutcome::Disconnected => {
+                    return Response::new(499, "client disconnected");
+                }
+                WorkOutcome::Stopped => {
+                    return Response::new(503, "this IDE MCP instance has stopped");
+                }
+                WorkOutcome::Panicked => return Response::new(500, "host metadata unavailable"),
+            }
         }
         return Response::json(200, encode_json(&info));
     }
@@ -961,28 +1132,35 @@ fn handle_request(
         return Response::new(400, "request body must be valid UTF-8");
     };
 
-    let cancellation = Arc::new(Cancellation::default());
-    runtime.set_cancellation(connection_id, Arc::clone(&cancellation));
     let outcome = invoke_handler(
         stream,
         runtime,
-        Arc::clone(&cancellation),
+        &context,
         body.to_string(),
-        deadline,
+        request.body_until_eof,
     );
     let output = match outcome {
-        HandlerOutcome::Response(output) => output,
-        HandlerOutcome::Timeout => return Response::new(504, "request timed out"),
-        HandlerOutcome::Disconnected => return Response::new(499, "client disconnected"),
-        HandlerOutcome::Stopped => return Response::new(503, "this IDE MCP instance has stopped"),
-        HandlerOutcome::Panicked => return Response::new(500, "internal error"),
+        WorkOutcome::Completed(output) => output,
+        WorkOutcome::Disconnected => return Response::new(499, "client disconnected"),
+        WorkOutcome::Stopped => return Response::new(503, "this IDE MCP instance has stopped"),
+        WorkOutcome::Panicked => return Response::new(500, "internal error"),
     };
 
-    if project_header.is_some() && !project_still_matches(runtime, project_header.unwrap()) {
-        return Response::new(
-            409,
-            "project changed during the request; result discarded, inspect IDE before retrying",
-        );
+    if let Some(expected) = project_header {
+        match project_still_matches(stream, runtime, expected, &context, request.body_until_eof) {
+            WorkOutcome::Completed(true) => {}
+            WorkOutcome::Completed(false) => {
+                return Response::new(
+                    409,
+                    "project changed during the request; result discarded, inspect IDE before retrying",
+                );
+            }
+            WorkOutcome::Disconnected => return Response::new(499, "client disconnected"),
+            WorkOutcome::Stopped => {
+                return Response::new(503, "this IDE MCP instance has stopped");
+            }
+            WorkOutcome::Panicked => return Response::new(500, "host metadata unavailable"),
+        }
     }
     if output.is_empty() {
         Response::new(202, "")
@@ -995,10 +1173,15 @@ fn wait_for_dispatch<'a>(
     dispatch: &'a Mutex<()>,
     stream: &TcpStream,
     runtime: &Runtime,
-    deadline: Instant,
+    context: &ToolContext<'_>,
+    allow_write_half_close: bool,
 ) -> Option<MutexGuard<'a, ()>> {
     loop {
-        if runtime.stopped.load(Ordering::Acquire) || peer_closed(stream) {
+        if runtime.stopped.load(Ordering::Acquire)
+            || runtime.cancelled.load(Ordering::Acquire)
+            || context.cancellation.is_cancelled()
+            || (!allow_write_half_close && peer_closed(stream))
+        {
             return None;
         }
         match dispatch.try_lock() {
@@ -1006,22 +1189,55 @@ fn wait_for_dispatch<'a>(
             Err(std::sync::TryLockError::Poisoned(error)) => return Some(error.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => {}
         }
-        if Instant::now() >= deadline {
-            return None;
-        }
         thread::sleep(Duration::from_millis(10));
     }
 }
 
-fn host_metadata(runtime: &Runtime) -> Result<HostMetadata, String> {
-    catch_unwind(AssertUnwindSafe(|| (runtime.host_metadata)()))
+fn host_metadata_from_provider(
+    provider: &crate::HostMetadataProvider,
+    context: &ToolContext<'_>,
+) -> Result<HostMetadata, String> {
+    catch_unwind(AssertUnwindSafe(|| provider(context)))
         .map_err(|_| "host metadata provider panicked".to_string())?
 }
 
-fn project_still_matches(runtime: &Runtime, expected: &str) -> bool {
-    host_metadata(runtime)
-        .map(|current| matches_project(expected, &current.project_file))
-        .unwrap_or(false)
+fn host_metadata(
+    stream: &TcpStream,
+    runtime: &Runtime,
+    context: &ToolContext<'_>,
+    allow_write_half_close: bool,
+) -> WorkOutcome<Result<HostMetadata, String>> {
+    let provider = Arc::clone(&runtime.host_metadata);
+    invoke_cancelable(
+        stream,
+        runtime,
+        context,
+        allow_write_half_close,
+        move |context| host_metadata_from_provider(&provider, context),
+    )
+}
+
+fn project_still_matches(
+    stream: &TcpStream,
+    runtime: &Runtime,
+    expected: &str,
+    context: &ToolContext<'_>,
+    allow_write_half_close: bool,
+) -> WorkOutcome<bool> {
+    match host_metadata(stream, runtime, context, allow_write_half_close) {
+        WorkOutcome::Completed(Ok(current)) => {
+            WorkOutcome::Completed(matches_project(expected, &current.project_file))
+        }
+        WorkOutcome::Completed(Err(error)) => {
+            crate::logging::log(format_args!(
+                "xcmcp-transport: host metadata failed during project recheck: {error}"
+            ));
+            WorkOutcome::Completed(false)
+        }
+        WorkOutcome::Disconnected => WorkOutcome::Disconnected,
+        WorkOutcome::Stopped => WorkOutcome::Stopped,
+        WorkOutcome::Panicked => WorkOutcome::Panicked,
+    }
 }
 
 fn is_json_content_type(content_type: &str) -> bool {
@@ -1035,59 +1251,92 @@ fn encode_json(value: &Value) -> String {
     serde_json::to_string(value).expect("serializing a JSON value cannot fail")
 }
 
-fn invoke_handler(
-    stream: &mut TcpStream,
+fn invoke_cancelable<T, F>(
+    stream: &TcpStream,
     runtime: &Runtime,
-    cancellation: Arc<Cancellation>,
-    body: String,
-    deadline: Instant,
-) -> HandlerOutcome {
-    let _ = stream.set_read_timeout(Some(IO_POLL));
-    let outcome = thread::scope(|scope| {
+    context: &ToolContext<'_>,
+    allow_write_half_close: bool,
+    operation: F,
+) -> WorkOutcome<T>
+where
+    T: Send,
+    F: FnOnce(&ToolContext<'_>) -> T + Send,
+{
+    thread::scope(|scope| {
         let (sender, receiver) = mpsc::sync_channel(1);
-        let handler = Arc::clone(&runtime.handler);
-        let worker_cancel = Arc::clone(&cancellation);
-        let worker_body = body;
         let worker = scope.spawn(move || {
-            let context = ToolContext {
-                cancellation: &worker_cancel,
-                deadline,
-            };
-            let result = catch_unwind(AssertUnwindSafe(|| handler(&worker_body, &context)));
+            let result = catch_unwind(AssertUnwindSafe(|| operation(context)));
             let _ = sender.send(result);
         });
 
-        let mut timed_out = false;
-        let mut disconnected = false;
-        let mut stopped = false;
-        let result = loop {
+        let mut termination = None;
+        loop {
             match receiver.recv_timeout(Duration::from_millis(25)) {
-                Ok(result) => break Some(result),
-                Err(mpsc::RecvTimeoutError::Disconnected) => break None,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Ok(result) => {
+                    let termination = if runtime.cancelled.load(Ordering::Acquire) {
+                        context.cancellation.cancel();
+                        Some(TerminationReason::Stopped)
+                    } else if termination.is_some() {
+                        termination
+                    } else if context.cancellation.is_cancelled() {
+                        Some(TerminationReason::Stopped)
+                    } else if !allow_write_half_close && peer_closed(stream) {
+                        context.cancellation.cancel();
+                        Some(TerminationReason::Disconnected)
+                    } else {
+                        None
+                    };
+                    let joined = worker.join();
+                    if joined.is_err() {
+                        return WorkOutcome::Panicked;
+                    }
+                    return match termination {
+                        Some(TerminationReason::Stopped) => WorkOutcome::Stopped,
+                        Some(TerminationReason::Disconnected) => WorkOutcome::Disconnected,
+                        None => match result {
+                            Ok(value) => WorkOutcome::Completed(value),
+                            Err(_) => WorkOutcome::Panicked,
+                        },
+                    };
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = worker.join();
+                    return WorkOutcome::Panicked;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if runtime.cancelled.load(Ordering::Acquire) {
+                        context.cancellation.cancel();
+                        termination = Some(TerminationReason::Stopped);
+                    } else if termination.is_none() && context.cancellation.is_cancelled() {
+                        termination = Some(TerminationReason::Stopped);
+                    } else if !allow_write_half_close
+                        && termination.is_none()
+                        && peer_closed(stream)
+                    {
+                        context.cancellation.cancel();
+                        termination = Some(TerminationReason::Disconnected);
+                    }
+                }
             }
-            if runtime.cancelled.load(Ordering::Acquire) {
-                stopped = true;
-                cancellation.cancel();
-            } else if Instant::now() >= deadline {
-                timed_out = true;
-                cancellation.cancel();
-            } else if !disconnected && peer_closed(stream) {
-                disconnected = true;
-                cancellation.cancel();
-            }
-        };
-        let joined = worker.join();
-        match result {
-            Some(Ok(_)) if joined.is_ok() && stopped => HandlerOutcome::Stopped,
-            Some(Ok(_)) if joined.is_ok() && disconnected => HandlerOutcome::Disconnected,
-            Some(Ok(_)) if joined.is_ok() && timed_out => HandlerOutcome::Timeout,
-            Some(Ok(response)) if joined.is_ok() => HandlerOutcome::Response(response),
-            Some(Err(_)) | None | Some(Ok(_)) => HandlerOutcome::Panicked,
         }
-    });
-    let _ = stream.set_read_timeout(Some(IO_POLL));
-    outcome
+    })
+}
+
+fn invoke_handler(
+    stream: &TcpStream,
+    runtime: &Runtime,
+    context: &ToolContext<'_>,
+    body: String,
+    allow_write_half_close: bool,
+) -> WorkOutcome<String> {
+    let handler = Arc::clone(&runtime.handler);
+    invoke_cancelable(
+        stream,
+        runtime,
+        context,
+        allow_write_half_close,
+        move |context| handler(&body, context),
+    )
 }
 
 fn peer_closed(stream: &TcpStream) -> bool {
@@ -1124,7 +1373,6 @@ fn send_response(stream: &mut TcpStream, response: &Response, keep_alive: bool) 
         499 => "Client Closed Request",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
-        504 => "Gateway Timeout",
         _ => "Internal Server Error",
     };
     let connection = if keep_alive { "keep-alive" } else { "close" };
@@ -1152,7 +1400,9 @@ fn send_response(stream: &mut TcpStream, response: &Response, keep_alive: bool) 
         .and_then(|()| stream.write_all(response.body.as_bytes()))
         .and_then(|()| stream.flush());
     if let Err(error) = result {
-        eprintln!("xcmcp-transport: response write failed: {error}");
+        crate::logging::log(format_args!(
+            "xcmcp-transport: response write failed: {error}"
+        ));
     }
 }
 
@@ -1163,7 +1413,7 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{Ipv4Addr, TcpStream};
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
 
     static ENVIRONMENT: OnceLock<Mutex<()>> = OnceLock::new();
@@ -1177,6 +1427,24 @@ mod tests {
         project_file: Arc<Mutex<String>>,
         handler: RequestHandler,
     ) -> (Transport, PathBuf) {
+        let provider_file = Arc::clone(&project_file);
+        let provider: HostMetadataProvider = Arc::new(move |context| {
+            assert!(context.deadline.is_none());
+            Ok(HostMetadata {
+                hwnd: 0x121,
+                project_file: lock(&provider_file).clone(),
+                project_dir: "C:\\Projects".to_string(),
+                project_name: "Demo".to_string(),
+            })
+        });
+        test_transport_with_provider(preferred_port, provider, handler)
+    }
+
+    fn test_transport_with_provider(
+        preferred_port: u16,
+        provider: HostMetadataProvider,
+        handler: RequestHandler,
+    ) -> (Transport, PathBuf) {
         static NEXT_DIRECTORY: AtomicUsize = AtomicUsize::new(1);
         let directory = std::env::temp_dir().join(format!(
             "xc-mcp-transport-test-{}-{}",
@@ -1186,15 +1454,6 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         std::env::set_var("XC_MCP_INSTANCE_DIR", &directory);
         std::env::set_var("XC_MCP_PORT", "0");
-        let provider_file = Arc::clone(&project_file);
-        let provider: HostMetadataProvider = Arc::new(move || {
-            Ok(HostMetadata {
-                hwnd: 0x121,
-                project_file: lock(&provider_file).clone(),
-                project_dir: "C:\\Projects".to_string(),
-                project_name: "Demo".to_string(),
-            })
-        });
         let config = TransportConfig::new(provider).with_preferred_port(preferred_port);
         (Transport::new(config, handler), directory)
     }
@@ -1268,7 +1527,8 @@ mod tests {
             "/Projects/Demo.xcproj"
         };
         let project_file = Arc::new(Mutex::new(project.to_string()));
-        let handler = request_handler(|body, _context| {
+        let handler = request_handler(|body, context| {
+            assert!(context.deadline.is_none());
             if body.contains("notification") {
                 String::new()
             } else {
@@ -1319,7 +1579,7 @@ mod tests {
         assert_eq!(published["port"], info.port);
 
         let duplicate = Transport::new(
-            TransportConfig::new(Arc::new(|| Ok(HostMetadata::default()))),
+            TransportConfig::new(Arc::new(|_context| Ok(HostMetadata::default()))),
             request_handler(|_, _| String::new()),
         );
         assert!(duplicate.start().is_err());
@@ -1499,6 +1759,55 @@ mod tests {
     }
 
     #[test]
+    fn unframed_post_over_eight_mib_reaches_handler_after_write_close() {
+        let _environment = environment_lock();
+        let received_length = Arc::new(AtomicUsize::new(0));
+        let handler_received_length = Arc::clone(&received_length);
+        let handler = request_handler(move |body, _context| {
+            handler_received_length.store(body.len(), Ordering::SeqCst);
+            format!(r#"{{"received":{}}}"#, body.len())
+        });
+        let (transport, directory) = test_transport(
+            18766,
+            Arc::new(Mutex::new("C:\\Projects\\Demo.xcproj".to_string())),
+            handler,
+        );
+        let info = transport.start().unwrap();
+        let body = format!(r#"{{"payload":"{}"}}"#, "x".repeat(8 * 1024 * 1024 + 1));
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, info.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+            host_header(info.port)
+        )
+        .unwrap();
+        stream.write_all(body.as_bytes()).unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (headers, response_body) = response.split_once("\r\n\r\n").unwrap();
+        let status = headers
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<u16>()
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(received_length.load(Ordering::SeqCst), body.len());
+        let result: Value = serde_json::from_str(response_body).unwrap();
+        assert_eq!(result["received"], body.len());
+        transport.stop();
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
     fn http_11_keep_alive_serves_multiple_health_requests() {
         let _environment = environment_lock();
         let (transport, directory) = test_transport(
@@ -1507,7 +1816,7 @@ mod tests {
             request_handler(|_, _| String::new()),
         );
         assert_eq!(
-            TransportConfig::new(Arc::new(|| Ok(HostMetadata::default()))).preferred_port,
+            TransportConfig::new(Arc::new(|_context| Ok(HostMetadata::default()))).preferred_port,
             18766
         );
         let info = transport.start().unwrap();
@@ -1568,6 +1877,83 @@ mod tests {
     }
 
     #[test]
+    fn health_guards_handler_and_readback_share_request_context() {
+        let _environment = environment_lock();
+        let project = if cfg!(windows) {
+            r"C:\Projects\Demo.xcproj"
+        } else {
+            "/Projects/Demo.xcproj"
+        };
+        let provider_contexts = Arc::new(Mutex::new(Vec::new()));
+        let provider_context_log = Arc::clone(&provider_contexts);
+        let project_file = project.to_string();
+        let provider: HostMetadataProvider = Arc::new(move |context| {
+            assert!(context.deadline.is_none());
+            lock(&provider_context_log).push(context.cancellation as *const Cancellation as usize);
+            Ok(HostMetadata {
+                project_file: project_file.clone(),
+                ..HostMetadata::default()
+            })
+        });
+        let handler_context = Arc::new(AtomicUsize::new(0));
+        let handler_context_log = Arc::clone(&handler_context);
+        let handler = request_handler(move |_, context| {
+            assert!(context.deadline.is_none());
+            handler_context_log.store(
+                context.cancellation as *const Cancellation as usize,
+                Ordering::SeqCst,
+            );
+            r#"{"ok":true}"#.to_string()
+        });
+        let (transport, directory) = test_transport_with_provider(18766, provider, handler);
+        let info = transport.start().unwrap();
+        let guard = if cfg!(windows) {
+            "C%3A%5CProjects%5CDemo.xcproj"
+        } else {
+            "%2FProjects%2FDemo.xcproj"
+        };
+
+        assert_eq!(
+            exchange(
+                info.port,
+                &request(
+                    info.port,
+                    "GET",
+                    "/health",
+                    &format!("X-XC-Project: {guard}\r\n"),
+                    ""
+                )
+            )
+            .0,
+            200
+        );
+        let get_contexts = lock(&provider_contexts).clone();
+        assert_eq!(get_contexts.len(), 3);
+        assert_eq!(get_contexts[1], get_contexts[2]);
+
+        assert_eq!(
+            exchange(
+                info.port,
+                &request(
+                    info.port,
+                    "POST",
+                    "/mcp",
+                    &format!("Content-Type: application/json\r\nX-XC-Project: {guard}\r\n"),
+                    "{}"
+                )
+            )
+            .0,
+            200
+        );
+        let contexts = lock(&provider_contexts).clone();
+        assert_eq!(contexts.len(), 5);
+        assert_eq!(contexts[3], handler_context.load(Ordering::SeqCst));
+        assert_eq!(contexts[3], contexts[4]);
+        transport.stop();
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
     fn cancellation_is_signalled_and_workers_are_joined() {
         let _environment = environment_lock();
         let project = Arc::new(Mutex::new("C:\\Projects\\Demo.xcproj".to_string()));
@@ -1607,6 +1993,134 @@ mod tests {
         transport.stop();
         client.join().unwrap();
         assert_eq!(finished.load(Ordering::SeqCst), 1);
+        assert!(!transport.is_running());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn stop_cancels_blocked_host_metadata_and_joins_its_worker() {
+        let _environment = environment_lock();
+        let provider_calls = Arc::new(AtomicUsize::new(0));
+        let provider_call_count = Arc::clone(&provider_calls);
+        let metadata_observed_cancel = Arc::new(AtomicBool::new(false));
+        let observed_cancel = Arc::clone(&metadata_observed_cancel);
+        let metadata_finished = Arc::new(AtomicBool::new(false));
+        let finished = Arc::clone(&metadata_finished);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let provider: HostMetadataProvider = Arc::new(move |context| {
+            if provider_call_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(HostMetadata::default());
+            }
+            entered_tx.send(()).unwrap();
+            while !context.cancellation.is_cancelled() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            observed_cancel.store(true, Ordering::SeqCst);
+            finished.store(true, Ordering::SeqCst);
+            Err("metadata request cancelled".to_string())
+        });
+        let (transport, directory) =
+            test_transport_with_provider(18766, provider, request_handler(|_, _| String::new()));
+        let info = transport.start().unwrap();
+        let port = info.port;
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream
+                .write_all(request(port, "GET", "/health", "", "").as_bytes())
+                .unwrap();
+            let mut response = Vec::new();
+            let _ = stream.read_to_end(&mut response);
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        transport.stop();
+        client.join().unwrap();
+        assert!(metadata_observed_cancel.load(Ordering::SeqCst));
+        assert!(metadata_finished.load(Ordering::SeqCst));
+        assert!(!transport.is_running());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn client_disconnect_cancels_blocked_host_metadata() {
+        let _environment = environment_lock();
+        let provider_calls = Arc::new(AtomicUsize::new(0));
+        let provider_call_count = Arc::clone(&provider_calls);
+        let metadata_observed_cancel = Arc::new(AtomicBool::new(false));
+        let observed_cancel = Arc::clone(&metadata_observed_cancel);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (cancelled_tx, cancelled_rx) = mpsc::channel();
+        let provider: HostMetadataProvider = Arc::new(move |context| {
+            if provider_call_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(HostMetadata::default());
+            }
+            entered_tx.send(()).unwrap();
+            while !context.cancellation.is_cancelled() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            observed_cancel.store(true, Ordering::SeqCst);
+            cancelled_tx.send(()).unwrap();
+            Err("metadata request cancelled".to_string())
+        });
+        let (transport, directory) =
+            test_transport_with_provider(18766, provider, request_handler(|_, _| String::new()));
+        let info = transport.start().unwrap();
+        let (close_tx, close_rx) = mpsc::channel();
+        let port = info.port;
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream
+                .write_all(request(port, "GET", "/health", "", "").as_bytes())
+                .unwrap();
+            close_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            stream.shutdown(Shutdown::Both).unwrap();
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        close_tx.send(()).unwrap();
+        cancelled_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        client.join().unwrap();
+        transport.stop();
+        assert!(metadata_observed_cancel.load(Ordering::SeqCst));
+        assert!(!transport.is_running());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn stop_cancels_blocked_startup_metadata_before_publication() {
+        let _environment = environment_lock();
+        let metadata_observed_cancel = Arc::new(AtomicBool::new(false));
+        let observed_cancel = Arc::clone(&metadata_observed_cancel);
+        let metadata_finished = Arc::new(AtomicBool::new(false));
+        let finished = Arc::clone(&metadata_finished);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let provider: HostMetadataProvider = Arc::new(move |context| {
+            entered_tx.send(()).unwrap();
+            while !context.cancellation.is_cancelled() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            observed_cancel.store(true, Ordering::SeqCst);
+            finished.store(true, Ordering::SeqCst);
+            Err("startup metadata cancelled".to_string())
+        });
+        let (transport, directory) =
+            test_transport_with_provider(18766, provider, request_handler(|_, _| String::new()));
+        let transport = Arc::new(transport);
+        let starter = Arc::clone(&transport);
+        let start_thread = thread::spawn(move || starter.start());
+
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        transport.stop();
+        assert!(metadata_observed_cancel.load(Ordering::SeqCst));
+        assert!(metadata_finished.load(Ordering::SeqCst));
+        assert!(start_thread.join().unwrap().is_err());
+        assert!(transport.server_info().is_none());
         assert!(!transport.is_running());
         let _ = std::fs::remove_dir_all(directory);
     }
@@ -1654,7 +2168,7 @@ mod tests {
         let reserve = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = reserve.local_addr().unwrap().port();
         std::env::set_var("XC_MCP_PORT", port.to_string());
-        let provider: HostMetadataProvider = Arc::new(|| Ok(HostMetadata::default()));
+        let provider: HostMetadataProvider = Arc::new(|_context| Ok(HostMetadata::default()));
         let explicit = Transport::new(
             TransportConfig::new(Arc::clone(&provider)).with_preferred_port(port),
             request_handler(|_, _| String::new()),

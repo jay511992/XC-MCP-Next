@@ -16,6 +16,8 @@ mod log_pane;
 pub use log_pane::{LogPaneStats, McpLogPane};
 mod dialogs;
 pub use dialogs::{DialogDiagnostic, DialogReadResult, DialogRow};
+#[cfg(all(feature = "ide-acceptance", windows))]
+mod dialog_fixture;
 
 /// Test-build lifecycle evidence for the isolated IDE fixture only.
 #[cfg(feature = "ide-acceptance")]
@@ -1222,7 +1224,7 @@ mod abi {
         fn PostMessageW(hwnd: *mut c_void, message: u32, wparam: usize, lparam: isize) -> i32;
     }
 
-    unsafe fn xcgui_proc(name: &'static [u8]) -> Result<*mut c_void, ToolError> {
+    pub(super) unsafe fn xcgui_proc(name: &'static [u8]) -> Result<*mut c_void, ToolError> {
         let module_name: Vec<u16> = "XCGUI.dll".encode_utf16().chain(Some(0)).collect();
         // SAFETY: module/name are NUL-terminated strings for the Win32 loader.
         let module = unsafe { GetModuleHandleW(module_name.as_ptr()) };

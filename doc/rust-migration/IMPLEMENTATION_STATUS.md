@@ -1,10 +1,9 @@
 # Rust implementation and acceptance status
 
-**C++ remains the production default.** Integration commit `2ea7ed1` includes
-the `ModuleLease` fix from `b6cb6d9`. The tested worktree also included the
-subsequent `complete_init` race fix and updated `private_ide.py` assertions.
-The `ide-acceptance` build, targeted private IDE run and integrated DLL
-lifecycle harness all passed with those changes.
+**C++ remains the production default.** The Rust candidate includes the
+`ModuleLease` change (`2ea7ed1`) and the `complete_init` race fix (`baea244`).
+The private IDE runs used disposable copies of IDE 3.3.9 x64 and the
+`ide-acceptance` feature. The default release excludes the test controls.
 
 ## Current implementation
 
@@ -27,8 +26,16 @@ selected live and workspace calls. The 92-tool count covers registration and
 schemas.
 
 - **Tools:** The workspace tools built a project in a nested private IDE and
-  ran the program. `xc_get_dialogs` returned zero dialogs. Reading text from
-  visible native and XCGUI popups remains unverified.
+  ran the program. A second build with an undefined function returned a
+  diagnostic on line 2 and no executable.
+- **Dialogs:** `private_ide.py --dialogs` opened a Win32 `MessageBoxW` and an
+  XCGUI `XMsg` in turn. For each visible, same-process popup, `xc_get_dialogs`
+  returned the expected title, multiline Chinese text and stable window identity.
+  A 128-character limit kept the entire emoji at the boundary. The next full
+  read restored the original text and closing the popup returned the list to
+  empty. PID `37216` loaded and unloaded the DLL on UI thread `5704`. The
+  Win32 client capture matched the fixture. XMsg returned a blank `PrintWindow`
+  surface, so its visual appearance remains unverified.
 - **UI:** The `log-pane` feature is off by default. With `ide-acceptance`
   enabled, the [MCP output pane](LOG_PANE_DESIGN.md) showed the selected
   `MCP 输出` tab and request metadata without obscuring the editor or adjacent
@@ -41,8 +48,34 @@ schemas.
 The [IDE loader](HOST_EXIT_EVIDENCE.md) calls `FreeLibrary` even when exit
 fails. After the `complete_init` fix, the integrated plugin passed all
 `LoadLibraryW`/`FreeLibrary` harness scenarios, including clean unload,
-retention after failed cleanup and an owner-thread retry. The real IDE run
-covered normal exit only. Whether the IDE retries a failed exit remains unknown.
+retention after failed cleanup and an explicit owner-thread retry. In the
+[failed-return IDE run](HOST_EXIT_EVIDENCE.md#measured-normal-and-failed-exits),
+the host called exit once and did not retry. The fault followed successful
+resource cleanup. Recovery from an actual active-resource failure in the IDE
+remains unverified.
+
+## Reproduce the focused IDE checks
+
+Run from the repository root on Windows with the installed IDE and Python
+fixture dependencies. Both scripts use private desktops and temporary projects.
+
+```powershell
+$target = Join-Path $PWD 'rust/target/dialog-acceptance'
+cargo +1.75.0 build --manifest-path rust/Cargo.toml -p xcmcp-plugin --features ide-acceptance --release --locked --offline --target x86_64-pc-windows-msvc --target-dir $target
+python -X utf8 -B test/rust-migration/private_ide.py --dialogs
+python -X utf8 -B test/rust-migration/failed_exit_ide.py --dll (Join-Path $target 'x86_64-pc-windows-msvc/release/plug_xcmcp.dll')
+```
+
+Each test writes `result.json` under `rust/target/dialog-acceptance` or
+`rust/target/exit-acceptance`. The longer build/run test uses
+`rust/target/ide-acceptance` and `private_ide.py` without `--dialogs`.
+
+## Minimum supported Rust version
+
+Rust 1.75.0 passed the locked, offline all-features workspace tests for
+`x86_64-pc-windows-msvc` and built the acceptance and default release DLLs.
+`dumpbin /exports` on the default release reported exactly `OnInitPlug`,
+`OnPlugInit`, `OnExitPlug` and `OnPlugExit`.
 
 ## Earlier evidence by revision
 
@@ -65,6 +98,3 @@ Enabling these operations requires a valid payload and recipient/effect
 contract, not a confirmation flag. The documented crashing tree traversal and
 destructive XCGUI editor replacement also remain excluded; their established
 filesystem alternatives are retained. See [probe evidence](PROBE_EVIDENCE.md).
-
-The build machine has Rust 1.96. Compilation with the declared Rust 1.75
-minimum remains unverified because that toolchain is unavailable there.

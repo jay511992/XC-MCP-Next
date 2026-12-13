@@ -47,7 +47,7 @@ build and program execution. The table describes handler behavior.
 | `xc_build` | Posts F7 and preserves numeric `hMainFrame`/`hwnd` diagnostics plus the C++ response fields. `ok` means the message was dispatched, not that compilation succeeded. |
 | `xc_symbol` without `name` | Returns the C++ hint, current file, and numeric `hEle` diagnostic identity when an editor is open. |
 | `xc_goto_function` | Performs the type-3 symbol lookup, active-editor lookup and `XEdit_SetCurPosEx` call. Check `moved` to distinguish caret movement from a successful lookup. The C++ functional fixture expects `moved=true`. |
-| `xc_get_dialogs` | Reads same-process popups through the host's registered UI dispatcher. Native `#32770` controls and measured XCGUI control APIs are bounded; XMsg's private body is read only when the exact XCGUI PE identity, instruction bytes, object registry identity, and string bounds match. The private-IDE run returned zero dialogs, so it did not validate non-empty native or XCGUI popup content. |
+| `xc_get_dialogs` | Reads same-process popups through the host's registered UI dispatcher. Native `#32770` controls and measured XCGUI control APIs are bounded; XMsg's private body is read only when the exact XCGUI PE identity, instruction bytes, object registry identity, and string bounds match. The private IDE `--dialogs` run verified full and truncated text, repeated reads and an empty list after closing each popup. |
 | `xc_probe_cmd` | Preserves the `cmd_id`, `allow_unsafe`, and `confirm` inputs but rejects every call; those flags never enable execution. Static inspection of the IDE build confirms types 20/21 enqueue plugin callbacks 13/14; type 21 dereferences the C++ tool's null UTF-16 payload when the queue is active, and type 20 also forwards null. These calls can crash the IDE or invoke installed-plugin handlers; do not run either type. Other command IDs have no validated safe call contract. |
 
 The transcript pane has an opt-in `log-pane` configuration; the default build
@@ -90,5 +90,5 @@ semantics, and no-name symbol response; host-win also reads an isolated native
 dialog on a real Windows message loop. After the `complete_init` race fix,
 the private IDE run passed with load, UI work and normal unload on the same
 thread. The [integrated DLL harness](../../../doc/rust-migration/IMPLEMENTATION_STATUS.md#integrated-dll-lifecycle)
-verified retry after failed exit. The real IDE run covered normal exit only
-and does not establish whether the IDE retries a failed exit.
+explicitly retried cleanup on the owner thread. The private IDE did not retry
+when the acceptance DLL returned failure after cleanup.

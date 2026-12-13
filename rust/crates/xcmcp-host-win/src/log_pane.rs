@@ -227,6 +227,8 @@ mod native {
         window_owns_arc: AtomicBool,
         binding_attempted: AtomicBool,
         callbacks: AtomicUsize,
+        #[cfg(feature = "ide-acceptance")]
+        dialogs: OnceLock<crate::dialog_fixture::Fixture>,
         view: Mutex<Option<View>>,
         api: Box<dyn PaneApi>,
         callback_retired: Box<dyn Fn() -> Result<bool, ToolError> + Send + Sync>,
@@ -293,6 +295,10 @@ mod native {
             #[cfg(feature = "ide-acceptance")]
             if select {
                 self.api.select_for_capture(*current);
+                if self.dialogs.get().is_some() {
+                    let hwnd = self.window.load(Ordering::Acquire);
+                    crate::trace_lifecycle(&format!("dialog.control.{hwnd}"));
+                }
             }
             for line in &lines {
                 self.api.append(*current, line);
@@ -382,7 +388,7 @@ mod native {
         0
     }
 
-    fn check_host_thread(host: &HostHandles) -> Result<(), ToolError> {
+    fn check_host_thread(host: &HostHandles) -> Result<usize, ToolError> {
         let main = host.main_window()?;
         // SAFETY: main_window has validated this same-process HWND. This
         // owner needs the window's UI thread, not merely the init caller.
@@ -391,7 +397,7 @@ mod native {
                 "MCP pane installation requires the IDE UI thread",
             ));
         }
-        Ok(())
+        Ok(main as usize)
     }
 
     pub(super) fn prepare(host: &HostHandles) -> Result<Arc<Inner>, ToolError> {
@@ -412,7 +418,11 @@ mod native {
     }
 
     pub(super) fn install(inner: &Arc<Inner>, host: &HostHandles) -> Result<(), ToolError> {
-        check_host_thread(host)?;
+        let _main = check_host_thread(host)?;
+        #[cfg(feature = "ide-acceptance")]
+        if let Some(dialogs) = crate::dialog_fixture::Fixture::load(_main)? {
+            let _ = inner.dialogs.set(dialogs);
+        }
         if current_thread() != inner.owner || lock(&inner.queue).closing {
             return Err(host_unavailable(
                 "MCP pane installation requires its active owner",
@@ -481,6 +491,8 @@ mod native {
             window_owns_arc: AtomicBool::new(false),
             binding_attempted: AtomicBool::new(false),
             callbacks: AtomicUsize::new(0),
+            #[cfg(feature = "ide-acceptance")]
+            dialogs: OnceLock::new(),
             view: Mutex::new(None),
             api,
             callback_retired: retired,
@@ -634,6 +646,16 @@ mod native {
         if message == WM_FLUSH {
             let _ = catch_unwind(AssertUnwindSafe(|| inner.flush()));
             return 0;
+        }
+        #[cfg(feature = "ide-acceptance")]
+        if let Some(dialogs) = inner.dialogs.get() {
+            if catch_unwind(AssertUnwindSafe(|| {
+                dialogs.dispatch(window, message, wparam, lparam)
+            }))
+            .unwrap_or(false)
+            {
+                return 0;
+            }
         }
         if message == WM_NCDESTROY {
             unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, 0) };

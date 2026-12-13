@@ -27,7 +27,7 @@ The final lifecycle shutdown joins every remaining generation.
 |---|---|
 | Default | Runs the live and workspace tools without registering a pane callback. Pane flags and counters stay false or zero. |
 | `log-pane` | Registers the create-view callback during initialization and sends bounded HTTP summaries to the IDE's MCP output pane. Initialization fails if the IDE image or required XCGUI exports cannot be validated. |
-| `ide-acceptance` | Enables `log-pane` and writes process, thread and lifecycle events to `plug_xcmcp.events` beside the DLL for the disposable IDE fixture. Use only in the private copy. |
+| `ide-acceptance` | Enables `log-pane` and writes process, thread and lifecycle events to `plug_xcmcp.events` beside the DLL for the disposable IDE fixture. The private fixtures also use marker files to enable fixed-content modal dialogs or a one-time failed return after cleanup. Use only in the private copy. |
 
 In every build `mcpLogExchanges` counts responses handed to the HTTP writer,
 including framing errors. It cannot confirm network delivery. With `log-pane`,
@@ -79,10 +79,10 @@ DLL before `OnPlugExit` returns. An owner-thread retry can still destroy the
 dispatcher and release the other resources. Off-thread exit leaves the runtime
 in its current phase. Failed cleanup retains its resources in `Closing`.
 
-The inspected IDE has no proven retry path. Its normal static caller runs
-cleanup after `XRunXCGUI` returns. The private IDE fixture observed init,
-event-11 callbacks, normal exit and unload on the main window's UI thread. This
-establishes only the tested normal path, not retry behavior after failure.
+The inspected IDE runs normal cleanup after `XRunXCGUI` returns. The private
+fixture observed init, event-11 callbacks, normal exit and unload on the main
+window's UI thread. When the acceptance DLL returned failure after cleanup,
+the IDE called exit only once. The plugin cannot rely on a retry.
 The C++ backend remains the production default.
 
 ## Isolated loader check
@@ -99,7 +99,7 @@ panic, the harness releases the loader's
 reference first, dispatches an in-DLL callback through the live dispatcher
 window, then retries through `OnPlugExit` on the owner thread. It checks that
 the DLL remains loaded after retry and the dispatcher is gone. Only this
-separate build includes the fault injection and test exports.
+separate build exposes the loader harness test exports.
 
 ## Private IDE evidence
 
@@ -107,7 +107,9 @@ The [private IDE fixture](../../../test/rust-migration/private_ide.py) observed
 DLL load, initialization, the recorded host callbacks, successful exit and DLL
 unload on the main window's UI thread. It also exercised a nested private IDE,
 compiled a temporary x64 project and ran the resulting executable. These
-observations cover normal shutdown on the measured IDE build. The isolated
-loader harness supplies the failure and retry evidence. See the
+observations cover normal shutdown on the measured IDE build. The separate
+[failed-return test](../../../test/rust-migration/failed_exit_ide.py) injected
+failure after successful cleanup. The isolated loader harness exercises
+failures with resources still active and initiates its own retry. See the
 [acceptance status](../../../doc/rust-migration/IMPLEMENTATION_STATUS.md) for
 the tested configuration and remaining limits. C++ remains the production default.

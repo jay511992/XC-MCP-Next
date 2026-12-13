@@ -4,16 +4,17 @@ This is the historical review of the first concrete backend candidate. The
 coordinator accepted the repairs in `586311a` and `8a170c9` after checking the
 implementation and focused regressions against this report and its follow-up.
 The implementation and repairs are adopted on the integration branch as
-`34c0722`, `b1a6d6a` and `c80373c`. Final plugin lifecycle composition and
-private IDE/compiler acceptance remain separate work.
+`34c0722`, `b1a6d6a` and `c80373c`. See the [integrated results](IMPLEMENTATION_STATUS.md) for plugin and
+private compiler acceptance.
 
 The producer reports default-parallel offline workspace tests, formatting,
 warnings-denied Clippy and the 92-tool inventory check passing at `8a170c9`.
 The added regressions exercise native project creation/example copying and
 history/undo, XML normalization, missing-parent errors, selected-project
 dry-run validation, compatible preview cache reuse, and HTTP body limits.
-Direct compilation with Rust 1.75 remains unverified because that toolchain is
-not installed. C++ regression tests establish the baseline only.
+Rust 1.75 was unavailable during this review. The later integrated workspace
+[passed on Rust 1.75.0](IMPLEMENTATION_STATUS.md#minimum-supported-rust-version).
+C++ regression tests establish the baseline only.
 
 The original findings below explain why `b085673` alone was not accepted.
 

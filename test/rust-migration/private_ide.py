@@ -1,4 +1,5 @@
-"""Exercise the ide-acceptance DLL on an owned Windows desktop and disposable project."""
+"""Exercise an acceptance DLL on an owned Windows desktop and disposable project."""
+import argparse
 import ctypes as C
 from ctypes import wintypes as W
 from concurrent.futures import ThreadPoolExecutor
@@ -50,9 +51,10 @@ def observe_plugin(process, plugin, report):
     process.api.WaitForDebugEventEx = observe
 
 
-def exercise(target, project, temporary, report):
+def exercise(target, project, temporary, report, *, dialog_context=None):
     def rpc(method, **params):
-        result = json.loads(target.post(dict(jsonrpc='2.0', id=1, method=method, params=params), timeout=145))
+        result = json.loads(target.post(dict(jsonrpc='2.0', id=1, method=method, params=params),
+                                        timeout=5 if dialog_context else 145))
         if 'result' not in result:
             raise RuntimeError(str(result)[:500])
         return result['result']
@@ -75,7 +77,17 @@ def exercise(target, project, temporary, report):
     assert Path(call('xc_get_project')['project_file']) == project
     assert 'parsing' in call('xc_parse_status')
     dialogs = call('xc_get_dialogs')
-    assert dialogs['complete'] and dialogs['count'] == 0, dialogs
+    assert dialogs['ok'] and dialogs['complete'] and not dialogs['truncated'], dialogs
+    assert dialogs['pid'] == report['pid'] and dialogs['count'] == 0, dialogs
+    assert dialogs['dialogs'] == [] and dialogs['errors'] == [], dialogs
+    if dialog_context:
+        from dialog_checks import exercise_dialogs
+        report['initial_dialogs'] = dialogs
+        exercise_dialogs(call, report=report, **dialog_context)
+        status = call('xc_status')
+        assert status['mcpLogPane'] and status['mcpLogVisible'], status
+        report['pane'] = {k: v for k, v in status.items() if k.startswith('mcpLog')}
+        return
     assert '入口函数_窗口' in call('xc_editor_get')['text']
     assert call('xc_list_functions', filter='入口函数')['count'] > 0
     assert call('xc_symbol', name='入口函数_窗口')['lineno'] == 1
@@ -151,14 +163,16 @@ def exercise(target, project, temporary, report):
     report['pane'] = {k: v for k, v in status.items() if k.startswith('mcpLog')}
 
 
-def verify(report):
+def verify(report, *, dialogs=False, output=TARGET, dll=DLL):
     with ExitStack() as stack:
         temporary = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='xcmcp-accept-')))
         project = Path(projects.create_project(temporary, 'HostNative', configuration='调试版', platform='x64')['project_file'])
         base, executable, data = build._isolated_ide(projects.resolve_ide_root(None), project)
         stack.callback(build._remove_isolated_ide, base)
         plugin = data / 'plug/plug_xcmcp.dll'
-        shutil.copyfile(DLL, plugin)
+        shutil.copyfile(dll, plugin)
+        if dialogs:
+            plugin.with_suffix('.dialogs').write_text('xcmcp-dialog-test', encoding='utf-8')
         events = plugin.with_suffix('.events')
         desktop = PrivateDesktop()
         stack.callback(desktop.close)
@@ -215,9 +229,12 @@ def verify(report):
                     f'window_pid={pid.value}, process_pid={process.pid}, '
                     f'ui_thread={report["ui_thread"]}'
                 )
-            wait(lambda: exercise(target, project, temporary, report), 300)
+            dialog_context = dict(events=events, pid=process.pid, ui_thread=report['ui_thread'],
+                                  executable=executable, desktop=desktop.handle, output=output) if dialogs else None
+            wait(lambda: exercise(target, project, temporary, report,
+                                  dialog_context=dialog_context), 90 if dialogs else 300)
             assert window in build._ide_windows(process.pid, executable, desktop.handle)
-            report['client_size'] = wait(lambda: capture(window, TARGET / 'pane.png'), 10)
+            report['client_size'] = wait(lambda: capture(window, output / 'pane.png'), 10)
         finally:
             if target and process.exit_code is None:
                 if window in build._ide_windows(process.pid, executable, desktop.handle):
@@ -245,13 +262,20 @@ def verify(report):
 
 
 if __name__ == '__main__':
-    if not DLL.is_file() or not __debug__:
-        raise SystemExit('Build the ide-acceptance DLL first and run Python with assertions enabled.')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--dialogs', action='store_true',
+                        help='Exercise owned native and XCGUI modal dialogs instead of build/run tests.')
+    args = parser.parse_args()
+    output = ROOT / 'rust/target/dialog-acceptance' if args.dialogs else TARGET
+    dll = output / 'x86_64-pc-windows-msvc/release/plug_xcmcp.dll'
+    if not dll.is_file() or not __debug__:
+        raise SystemExit(f'Build the ide-acceptance feature DLL into {output} first and run '
+                         'Python with assertions enabled.')
     report = {}
     try:
-        verify(report)
+        verify(report, dialogs=args.dialogs, output=output, dll=dll)
         report['passed'] = True
     finally:
-        output = json.dumps(report, ensure_ascii=False, indent=2)
-        (TARGET / 'result.json').write_text(output, encoding='utf-8')
-        print(output)
+        serialized = json.dumps(report, ensure_ascii=False, indent=2)
+        (output / 'result.json').write_text(serialized, encoding='utf-8')
+        print(serialized)

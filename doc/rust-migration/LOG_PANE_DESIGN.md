@@ -40,10 +40,11 @@ The 1920 × 1040 `pane.png` capture from a disposable IDE showed the selected
 `MCP 输出` tab and request metadata lines. The docked pane did not overlap the
 editor, menus or side panes. The corresponding pane/group trace was
 `pane.true.true.625.832.1686.993` (rectangle `625,832` to `1686,993`).
-Load, UI work and normal unload ran on the same thread. Every observed event-11
-entry had a matching return. These measurements cover the observed layout and
-normal exit; they do not rule out a callback selected before shutdown but not
-yet entered.
+`rust/target/ide-acceptance/result.json` records PID `31096`, with load, UI work,
+`exit.ok` and DLL unload on thread `28872`. Every observed callback entry,
+including event 11, had a matching return. These measurements cover the
+observed layout and normal exit; they do not rule out a callback selected
+before shutdown but not yet entered.
 
 ## Shutdown requirements
 
@@ -53,9 +54,22 @@ On the owner thread, stop enqueueing and check that the event handler is no
 longer registered or executing. Destroy the notification window synchronously
 and unregister its class after `DestroyWindow` returns.
 
-The loader calls `FreeLibrary` even after a failed exit. The plugin must keep
-the DLL resident if initialization cannot roll back or shutdown fails. Clean
-first-call shutdown must still permit unload. After the `complete_init` fix,
-the [integrated DLL harness](IMPLEMENTATION_STATUS.md#integrated-dll-lifecycle)
-passed both clean unload and failure retention checks. The pane-enabled IDE
-run covered normal exit only. Whether the IDE retries a failed exit is unknown.
+The loader calls `FreeLibrary` even after a failed exit. `ModuleLease` is
+acquired before resource creation. Clean rollback or successful first-call
+shutdown releases it and permits unload. A refused exit or failed cleanup
+keeps the DLL resident until process termination, even if a later owner-thread
+retry cleans up the remaining resources.
+
+After the `complete_init` fix, the
+[integrated DLL harness](IMPLEMENTATION_STATUS.md#integrated-dll-lifecycle)
+passed clean unload and failure-retention checks using real loader calls.
+Following loader release after a failure, it executed an owned dispatcher
+callback and explicitly retried cleanup on the owner thread.
+
+The separate real-IDE failed-exit test recorded one exit call, no retry and no
+DLL unload before process termination. The injected failure occurred after
+runtime cleanup, including pane shutdown, had succeeded. This verifies the
+measured host's failed-return behavior, not recovery from an active pane or
+callback failure. The plugin cannot rely on the IDE calling exit again. See
+[exit evidence](HOST_EXIT_EVIDENCE.md#measured-normal-and-failed-exits) for the
+run identities and scope.

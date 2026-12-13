@@ -94,10 +94,10 @@ The test directory is intentionally owned as a suite rather than split into priv
 
 ## Evidence and remaining release requirements
 
-**C++ remains the production default.** The private IDE run exercised selected live and workspace calls, including a nested private IDE build and program execution. `xc_get_dialogs` returned zero dialogs. Visible popup contents still need verification. `xc_probe_cmd` retains its schema but [refuses unsafe execution](rust-migration/PROBE_EVIDENCE.md).
+**C++ remains the production default.** The private IDE run exercised selected live and workspace calls, including a nested private IDE build and program execution. The [private dialog checks](rust-migration/IMPLEMENTATION_STATUS.md#what-the-private-ide-run-verified) verified text, Unicode truncation and closure for visible Win32 and XCGUI dialogs. Rust 1.75.0 passed the all-features workspace tests and built the x64 release DLL. `xc_probe_cmd` retains its schema but [refuses unsafe execution](rust-migration/PROBE_EVIDENCE.md).
 
 With the opt-in `ide-acceptance` feature, load, UI work and normal unload ran on the same thread, and event-11 callback entries and returns balanced. The [output pane](rust-migration/LOG_PANE_DESIGN.md) was visible and remains off by default.
 
-`2ea7ed1` includes the `ModuleLease` fix (`b6cb6d9`). After the subsequent `complete_init` fix, the [integrated DLL harness](rust-migration/IMPLEMENTATION_STATUS.md#integrated-dll-lifecycle) passed all scenarios, including immediate loader release after a failed exit and an owner-thread retry. The real IDE run covered normal exit only and does not establish whether the IDE retries a failed exit.
+`2ea7ed1` includes the `ModuleLease` fix (`b6cb6d9`). After the subsequent `complete_init` fix, the [integrated DLL harness](rust-migration/IMPLEMENTATION_STATUS.md#integrated-dll-lifecycle) passed all scenarios, including immediate loader release after a failed exit and an owner-thread retry. The separate [failed-return test](rust-migration/HOST_EXIT_EVIDENCE.md#measured-normal-and-failed-exits) recorded a single exit call with no IDE retry after an injected failure following cleanup.
 
 The measured ABI is for IDE 3.3.9 x64 and does not authorize calls beyond its documented verified branches. The current DLL explicitly disables token authentication despite retained token metadata.

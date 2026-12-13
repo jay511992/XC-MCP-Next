@@ -752,8 +752,13 @@ impl LifecycleManager {
         state.last_error = None;
         drop(state);
 
-        let result = catch_unwind(AssertUnwindSafe(|| resources.shutdown()))
-            .unwrap_or_else(|_| Err("plugin runtime shutdown panicked".into()));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            resources.shutdown()?;
+            #[cfg(feature = "ide-acceptance")]
+            acceptance_fail_first_exit_after_cleanup()?;
+            Ok(())
+        }))
+        .unwrap_or_else(|_| Err("plugin runtime shutdown panicked".into()));
         let mut state = lock(&self.state);
         match result {
             Ok(()) => {
@@ -767,6 +772,26 @@ impl LifecycleManager {
             }
         }
     }
+}
+
+/// This test-build-only fault measures whether the real loader retries FALSE.
+/// It is deliberately injected after all runtime resources have been cleaned
+/// up, while the module lease is still owned. A later exit can therefore retry
+/// the ordinary lifecycle without keeping active callbacks or processes alive.
+#[cfg(feature = "ide-acceptance")]
+fn acceptance_fail_first_exit_after_cleanup() -> Result<(), String> {
+    let Ok(paths) = xcmcp_host_win::host_paths() else {
+        return Ok(());
+    };
+    let flag = paths.plugin_file.with_extension("fail-first-exit");
+    if std::fs::read_to_string(&flag).ok().as_deref()
+        == Some("xcmcp-ide-acceptance: fail first exit after cleanup\n")
+        && std::fs::remove_file(flag).is_ok()
+    {
+        xcmcp_host_win::trace_lifecycle("exit.injected_failure_after_cleanup");
+        return Err("isolated IDE acceptance injected a first-exit failure after cleanup".into());
+    }
+    Ok(())
 }
 
 static RUNTIME: OnceLock<LifecycleManager> = OnceLock::new();

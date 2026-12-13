@@ -69,24 +69,60 @@ The direct call chain found in the PE is:
   1A9FDF -> 1AFFF0                 ; plugin unload loop above
 ```
 
-This establishes the normal exit call order on the caller's stack. It supports
-owner-thread cleanup after the UI loop, but does not measure the actual init
-and exit thread IDs, cover indirect/exceptional paths, or prove a dispatcher
-window remains valid at that point. The isolated IDE acceptance must record
-those facts and exercise successful cleanup.
+This establishes the normal exit call order on the caller's stack. The private
+IDE measurements below confirm owner-thread cleanup for the tested normal
+close. The static chain does not cover indirect or exceptional exit paths.
 
-## Required Rust behavior
+## Measured normal and failed exits
 
-The existing owner-thread check and synchronous dispatcher destruction remain
-necessary. The plugin must also keep its code resident if cleanup fails; merely
-retaining Rust objects and returning `FALSE` leaves their callbacks and workers
-exposed to the loader's unconditional `FreeLibrary`.
+Both runs used a disposable copy of this IDE build on a private desktop.
+Results are saved under `rust/target/` in the integration worktree.
 
-The live-runtime implementation owns this repair and an isolated loader
-regression that deliberately calls `FreeLibrary` after a rejected exit.
-Successful owner-thread shutdown must still join workers and release resources.
-Any failure-only retention policy must state its recovery and unload limits;
-unconditional permanent pinning is not a substitute for normal cleanup.
+- **Normal cleanup:** `ide-acceptance/result.json` records PID `31096` and
+  thread `28872` for DLL load, initialization, UI callbacks, `exit.ok` and DLL
+  unload. Every observed callback entry had a matching return. The process
+  exited with code `1`, with no recorded unhandled exception.
+- **Failed return:** [failed_exit_ide.py](../../test/rust-migration/failed_exit_ide.py)
+  armed a one-shot fault only beside the copied acceptance DLL. It returned
+  `FALSE` after `RuntimeResources::shutdown()` succeeded, before releasing the
+  module lease. `exit-acceptance/result.json` records PID `29136` and thread
+  `32240` for load, UI work and the only exit call. The sequence was
+  `exit.enter`, `exit.injected_failure_after_cleanup`, `exit.retained`.
+  The IDE did not retry before process termination. No DLL-unload event was
+  observed; the process exited with code `1`, without an unhandled exception
+  or forced termination.
+
+The failed-return run measures this build's response to one normal close with
+an injected failure after cleanup. It does not demonstrate recovery from a
+real failure with active resources, or establish retry behavior on other host
+paths. The plugin must not depend on the IDE retrying.
+
+## Rust containment and loader-harness evidence
+
+The plugin acquires `ModuleLease` before creating runtime resources. A clean
+initialization rollback or successful first owner-thread exit releases that
+extra reference while the loader still owns its original reference. A refused
+exit or failed cleanup retains the lease for the rest of the process. An
+owner-thread retry can release the remaining runtime resources, but cannot
+release the retained module reference: the loader may already have called
+`FreeLibrary`, making it the last reference to executing code.
+
+The [isolated loader harness](../../rust/crates/xcmcp-plugin/tests/loader_harness.ps1)
+uses real `LoadLibraryW` and `FreeLibrary` calls. Its eight scenarios cover
+lease-acquisition failure before resource creation, clean init failure and
+panic rollback, failed rollback, successful first exit, off-thread exit and
+shutdown panic. After failed rollback or exit, it releases the loader's
+reference, executes an in-DLL callback through the retained dispatcher, then
+explicitly retries cleanup on the owner thread. Cleanup removes the dispatcher
+while the DLL stays loaded. Clean first-exit and rollback cases unload normally.
+The integrated harness passed; its explicit retry is not evidence that the IDE
+performs that retry.
+
+Normal cleanup still requires owner-thread dispatcher destruction, worker and
+process shutdown, and pane-callback retirement. The recorded IDE events cover
+the observed normal path, not every indirect callback schedule or a callback
+selected before shutdown but not yet entered. Failure-only retention contains
+blocked cleanup; it does not make that cleanup complete.
 
 The inspection used `pefile` for imports, strings and exception-directory
 function bounds, and Capstone for x64 instructions. The reproducible local

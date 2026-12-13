@@ -61,8 +61,8 @@ Integration commit `2ea7ed1` includes the lease change. After the subsequent
 `complete_init` race fix, the integrated DLL passed all `LoadLibraryW` and
 `FreeLibrary` harness scenarios, including immediate loader release after
 failed initialization or exit and cleanup retry on the owner thread. The
-private IDE run covered normal exit only. It did not establish whether the
-IDE retries a failed exit.
+[private IDE failed-return test](../../../doc/rust-migration/HOST_EXIT_EVIDENCE.md#measured-normal-and-failed-exits)
+observed one exit call with no retry after cleanup.
 
 Dispatch calls run inline on the UI thread or post to its message queue from a
 worker. At most 32 requests may be queued; a full queue returns
@@ -128,7 +128,7 @@ project/module file operations on the workspace/filesystem boundary.
 | `main_window` | `src/plug_abi.cpp` and `doc/abi.md` §9: convert XCGUI frame with `XWnd_GetHWND`, validate `IsWindow` and current-process ownership. | Only obtainable by dispatch-routed `HostContext::main_window`. |
 | `diagnostics` | Copies the init version, numeric `funSet`/`hMainFrame`, PE tag, and parse-count write gate through the UI dispatcher. | Numbers preserve C++ status JSON only; they are not callable pointers. |
 | `parse_count_status` / `reset_parse_count` | `src/tools.cpp` §18.9: only the x64 image tagged `ts=69DB26DC,image=597000` may use RVA `0x4B83EC`; PE header, image-size, committed-region, allocation-base, and writable-page checks precede access. Reset revalidates the image/page immediately before `WriteProcessMemory`, then reads back the value. | Wrong-image or non-writable pages refuse without mutation. Write, readback, or post-write cancellation uncertainty is `OutcomeUnknown`; tests use an injected owned-memory boundary, not the user's IDE. No reset was invoked during this phase. |
-| `dialogs` | `src/dialogs.cpp` and `test/dialogs_host.cpp`: enumerate same-process top-level popups on the registered IDE desktop, then read native controls or XCGUI controls on the IDE UI thread. Rust reuses the installed UI dispatcher rather than creating a second reader window. The private XMsg body adapter requires XCGUI tag `ts=69DD049C,image=3A3000`, the measured `XObj_GetType` instruction bytes, live registry identity, and bounded string metadata. | The Rust private-IDE run returned zero dialogs. No non-empty native or XCGUI popup was observed, so content extraction for visible dialogs remains unverified. The isolated native `#32770` message-loop test and C++ XCGUI fixture remain separate baseline evidence. Unsupported XCGUI layouts return a diagnostic without exposing stale text. |
+| `dialogs` | `src/dialogs.cpp` and `test/dialogs_host.cpp`: enumerate same-process top-level popups on the registered IDE desktop, then read native controls or XCGUI controls on the IDE UI thread. Rust reuses the installed UI dispatcher rather than creating a second reader window. The private XMsg body adapter requires XCGUI tag `ts=69DD049C,image=3A3000`, the measured `XObj_GetType` instruction bytes, live registry identity, and bounded string metadata. | The private IDE test read visible `#32770` and `XMsg` popups, preserved an emoji at the truncation boundary and returned an empty list after each close. Unsupported XCGUI layouts return a diagnostic without exposing stale text. |
 | `active_editor_identity` | `src/tools.cpp`'s no-name `xc_symbol` response copies current path and returns `hEle` as a numeric diagnostic identity. | The number is read-only JSON data and cannot be used to call XCGUI. |
 | `goto_function` | `src/tools.cpp` resolves type 3, gets the active editor (type 16), then calls `XEdit_SetCurPosEx` with the returned line and column; Rust returns all symbol fields, `moved`, and the fallback note. | The C++ functional fixture checks `moved=true`. Symbol lookup alone does not confirm caret movement. |
 
@@ -153,7 +153,7 @@ need a host API.
 | `xc_get_project` | `project` (documented type 8). |
 | `xc_ide_log` | `log` (documented type 2). |
 | `xc_get_output` | Reads a complete output-pane snapshot from `editor_text_full(1101)`/fallback `(1012)`, bounded to 32 Mi UTF-16 units, then applies tail-line and response limits. Clear remains unsupported because `XEdit_SetText` corrupts/writes the file. |
-| `xc_get_dialogs` | Implemented in host-win: bounded same-process dialog discovery, native control reads, documented XCGUI control reads, and a version-guarded XMsg body adapter all run on the registered IDE UI thread. The private-IDE run returned zero dialogs; no non-empty popup content was available to validate. The isolated native-dialog path also has a Rust message-loop test. |
+| `xc_get_dialogs` | Implemented in host-win: bounded same-process dialog discovery, native control reads, documented XCGUI control reads, and a version-guarded XMsg body adapter all run on the registered IDE UI thread. The `--dialogs` fixture checks the text and identity of both popup types through MCP. |
 | `xc_editor_get` | `active_editor_snapshot` reads the path and text in one UI dispatch. |
 | `xc_editor_set` | The established tool writes the file while preserving BOM/CRLF; it does not mutate an IDE editor buffer. Host-win does not take filesystem ownership. |
 | `xc_symbol` | `symbol` (types 3/4); a no-name call uses `active_editor_identity` and preserves `current_file` plus numeric `hEle`. |
@@ -209,8 +209,8 @@ metadata lines, and every observed event-11 callback returned.
   plugin events 13/14. A future implementation needs a valid payload contract,
   the intended callback ID/recipient, and evidence for installed-plugin effects;
   do not invoke either probe in the IDE.
-- `xc_get_dialogs` returned an empty list in the private IDE run. Validating
-  popup text and controls still requires visible native and XCGUI dialogs.
+- The XMsg text and window identity checks passed. Its visual appearance
+  remains unverified because `PrintWindow` returned a blank surface.
 - Tree traversal is excluded because the documented child traversal crashes.
 - Editor writes through XCGUI are excluded because `XEdit_SetText` is proven
   destructive; the safe existing operation writes project files instead.

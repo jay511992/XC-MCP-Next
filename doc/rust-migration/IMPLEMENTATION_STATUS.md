@@ -1,114 +1,99 @@
-# Rust implementation follow-through
+# Rust implementation and acceptance status
 
-## Current target
+Complete the concrete workspace backend and supported live-tool behavior,
+then verify the composed DLL in a disposable private IDE copy. The integration
+checkout is `E:/AIWork/orca/workspaces/XC-MCP-Next/rust-integration`, branch
+`jay511992/rust-integration`. C++ remains the production default.
 
-Complete the concrete `WorkspaceHost` and unfinished live-tool behavior before
-starting real IDE acceptance. The integration checkout is
-`E:/AIWork/orca/workspaces/XC-MCP-Next/rust-integration`, branch
-`jay511992/rust-integration`.
+## Adopted implementation
 
-The starting candidate is `9c6700da0a7b698f14d0009fe6c17d427213cad9`.
-Its prior acceptance record reports formatting, 107 offline workspace tests,
-warnings-denied Clippy, the 92-tool inventory validator, an x64 MSVC release
-build, and four exported plugin entrypoints. That evidence covers this starting
-candidate, not the new implementation work.
+The starting candidate `9c6700d` contains seven crates, the 92-tool catalog,
+MCP/HTTP and the plugin/UI-dispatcher composition. Its historical acceptance
+reports 107 offline tests, formatting, Clippy, inventory validation, an x64
+MSVC release build and four plugin exports. Those results do not cover the
+new combined candidate.
 
-## Active continuation
-
-New Orca run: `run_6137bddb3a8a`. Both workers started successfully with
-`codex` and model `apifuli/gpt-6.1-sol`, from the starting candidate above.
-
-| Assignment | Worktree | Task / dispatch |
+| Implementation | Integration commits | Evidence and remaining use |
 |---|---|---|
-| Workspace implementation | `E:/AIWork/orca/workspaces/XC-MCP-Next/rust-complete-workspace` | `task_35fe4b9314ed` / `ctx_be7f0683c31c` |
-| Live tools and runtime repairs | `E:/AIWork/orca/workspaces/XC-MCP-Next/rust-complete-live` | `task_f53ab25567bf` / `ctx_de600d148626` (follow-up to `task_203b0e654c62` / `ctx_82884d0cb66e`) |
+| Actual executable/plugin path discovery | `160ab3c` | `host_paths() -> Result<HostPaths, ToolError>` returns `ide_root` and `plugin_file`; focused Windows path test passed. |
+| Concrete workspace backend and compatibility repairs | `34c0722`, `b1a6d6a`, `c80373c` from `b085673`, `586311a`, `8a170c9` | Coordinator reviewed process ownership and final repairs; independent review covered non-process behavior. Producer reports default-parallel offline tests, focused regressions, fmt, Clippy and inventory passing. Plugin still needs to select `NativeWorkspaceHost` and retain its shutdown owner. |
+| Owned MCP pane notification window | `c9c2f64`, `7ea02a6` | Four focused tests use a real Win32 message-only window and injected XCGUI operations; focused warnings-denied Clippy passed. Not yet wired into transport/plugin or rendered in the real IDE. Callback lifetime is under independent review. |
 
-The shared path-discovery dependency is available: live-worker commit
-`de1fb91fedc67ac02d6cb408339d6be4b3200388` was reviewed and adopted into
-integration as `160ab3c`. Its Windows test checks actual process-image and
-containing-module paths; the worker reports that focused test passed. The
-workspace worker received the commit and is integrating its increment while
-preserving the local native-module work. No real IDE test is implied.
+Workspace has four session operations and a real backend for the other 58
+catalog operations. The unchanged live catalog now lives in
+`xcmcp_core::LIVE_TOOL_CATALOG_JSON`, shared by both tool crates without a
+workspace-to-ide-tools dependency. File operations, session serialization,
+encoding, XML, archives, preview cache compatibility and owned process cleanup
+have focused regressions. Private IDE startup/tool calls and real compiler
+behavior still require the integrated acceptance pass.
 
-Live implementation candidate `0bfb1fb` was delivered but is not adopted. The
-producer reported 117 serial offline tests and build/lint/catalog checks passing,
-but one default parallel test run aborted with `0xC0000409`. The active follow-up
-owns that diagnosis and the coherent repair batch recorded in
-`LIVE_REVIEW_0bfb1fb.md`. The review also found unfinished output/path behavior,
-mutable dialog-registry caching, changed log-counter semantics, retained stopped
-transport generations, and missing parse-write boundary coverage. Integration
-remains at `160ab3c` while these repairs and the workspace adapter are developed.
+## Live/runtime candidate still under correction
 
-Additional static inspection of the installed IDE established that it ignores
-the exit callback's return value and immediately calls `FreeLibrary`. This
-refutes the earlier assumption that the host could keep a failed-shutdown
-plugin loaded. The live-runtime owner has received the exact instructions and
-owns a plugin-residency repair plus an isolated loader regression. See
-`HOST_EXIT_EVIDENCE.md` for the build identity and normal exit call chain;
-actual init/exit thread IDs still require isolated IDE acceptance.
+The separate `rust-complete-live` worktree contains `0bfb1fb`, `1da8050` and
+`0c10344`. These are not yet adopted. They implement live status/parse state,
+protected parse reset, server control, dialogs, build, caret movement and
+current-editor identity, along with output/path and transport lifecycle repairs.
 
-The coordinator also resolved the immediate type-20/21 implementation from
-that PE: both enqueue plugin callbacks, and type 21 dereferences the null
-UTF-16 payload supplied by the existing C++ probe when its task queue is
-active. `PROBE_EVIDENCE.md` records the branch and consumer chain. The live
-owner must retain execution rejection with this specific reason; enabling a
-probe now requires a valid payload contract and evidence for the receiving
-plugin callback/ID. This is a confirmed unsafe baseline path, not a generic
-missing implementation to copy.
+The original parallel `0xC0000409` failure was traced to a test synchronization
+timeout followed by a second panic during cleanup; the repaired candidate's
+default-parallel 132-test workspace pass succeeded. `0c10344` also passed a
+real `LoadLibraryW`/`FreeLibrary` harness: clean rollback and first-call cleanup
+unloaded normally, while failed-init cleanup, off-thread exit and shutdown panic
+retained callable dispatcher code for an owner-thread retry. Production-style
+export inspection found only the four required entrypoints.
 
-Workers report through this new run; the old provider session is historical
-reference only. Worker briefs are retained at
-`E:/AIWork/orca/task-briefs/xc-mcp-rust-20261212/`.
+Coordinator review found that its public dialog validator incorrectly uses
+`XC_IsHELE` for windows and shapes. The installed SDK and static DLL instructions
+show distinct validators for windows, elements and shapes. The live owner must
+correct those checks and make its fixture model the actual categories. The
+same batch removes source syntax newer than the declared Rust 1.75 minimum and
+an unrelated two-second deadline in ordinary handler tests. The machine has
+Rust 1.96, so an actual Rust 1.75 build remains unverified.
 
-## Remaining implementation
+## Integration and lifecycle
 
-| Outcome | Owner and scope | Completion evidence |
-|---|---|---|
-| Concrete workspace backend | Workspace implementation worker: `xcmcp-workspace`, its native Windows support in a new `xcmcp-host-win/src/workspace_native` module, and focused tests | Actual filesystem, catalog, project, archive, compiler, process, preview, and private-IDE behavior behind the 62-tool registry; C++ result and failure semantics compared with regression fixtures |
-| Live tools and runtime services | Live implementation worker: existing `xcmcp-host-win` APIs, `xcmcp-ide-tools`, plugin/transport composition, and their tests | Every missing branch accounted for; supported behavior implemented with typed host calls and real runtime state; precise evidence dependency for any unsafe operation that cannot yet be implemented |
-| Adoption and integration | Coordinator: review delivered changes, compose the workspace backend, update migration state, and verify the integrated candidate | Concrete adapter selected in production Rust composition, complete tool inventory, targeted regressions, workspace tests, Clippy, MSVC build, and export check |
-| Real IDE acceptance | Coordinator after implementation acceptance | Isolated IDE load and tool behavior, measured init/exit threads, safe module residency after rejected cleanup despite the host's unconditional FreeLibrary, clean shutdown/re-init, and C++ rollback retained |
+The coordinator owns the remaining composition:
 
-At the starting candidate, the workspace registry implements four session
-operations itself and delegates the other 58 operations to
-`HostUnavailableWorkspaceHost`. The plugin already installs
-`UiThreadDispatcher`; statements in older capability documentation saying it
-still passes `None` are stale and must be corrected with the live-tool work.
+- Select `NativeWorkspaceHost::new(Arc<dyn HostContext>)` and retain its concrete
+  owner. Cancel request/UI work and stop its owned processes and helper threads
+  before releasing host references or unloading.
+- Install the MCP pane during initialization, connect bounded metadata-only
+  HTTP summaries and startup notices, and expose actual queue/UI statistics.
+  The design uses a private notification window rather than a callback on the
+  host's XCGUI main window; see [the pane design](LOG_PANE_DESIGN.md).
+- Retain each partial owner before a later fallible initialization step. If
+  cleanup fails, keep resources and the DLL resident. Successful first-call
+  owner-thread cleanup must still permit normal unload.
+- Verify the integrated candidate once: default-parallel workspace tests, fmt,
+  Clippy, exact inventory, x64 release/four exports and loaded-DLL lifecycle.
 
-The known live-tool gaps include runtime status/server services, parse state,
-dialog discovery, guarded probes, build diagnostics, no-name symbol metadata,
-caret movement, and default installation/plugin-root discovery. Read-only
-numeric handle identities in existing JSON responses are compatibility data;
-they must never become callable pointers accepted from clients.
+Static inspection proves this IDE ignores the exit result and immediately
+calls `FreeLibrary`; returning false is not an unload guard. See
+[host exit evidence](HOST_EXIT_EVIDENCE.md). Runtime init/exit thread IDs and
+successful real-host cleanup still need measurement on the private copy.
 
-## Shared boundaries
+## Unsafe baseline operations remain refused
 
-`WorkspaceHost` and `WorkspaceRequest` in `xcmcp-workspace/src/registry.rs`
-remain the registry/implementation boundary. The workspace worker owns a concrete
-`NativeWorkspaceHost::new(Arc<dyn HostContext>)`, its real operation dispatch,
-and an explicit shutdown operation for owned processes. The coordinator will
-adopt that constructor and shutdown operation in plugin composition.
+`xc_probe_cmd` execution stays disabled. Static inspection shows type 21 reads
+the C++ tool's null UTF-16 payload and types 20/21 enqueue plugin callbacks
+13/14. Implementing them requires a valid payload and intended recipient/effect
+contract, not a confirmation flag. See [probe evidence](PROBE_EVIDENCE.md).
+Documented crashing tree traversal and destructive XCGUI editor replacement
+also remain excluded; their established filesystem alternatives are retained.
 
-The workspace worker may add the new native-support module and its single
-module declaration to host-win. The live worker owns the existing host API and
-must leave that module and declaration to the workspace worker. The live worker
-does not replace the workspace constructor in plugin composition; the coordinator
-will make that change after both deliveries are ready. Existing measured host
-APIs remain usable by their current callers.
+## Work records and next acceptance
 
-The live worker produces `xcmcp_host_win::host_paths() -> Result<HostPaths,
-ToolError>` with `ide_root: PathBuf` and `plugin_file: PathBuf`. Both tool families
-consume that discovery; explicit workspace installation overrides keep their
-existing precedence. The path API is delivered early to the workspace worker
-as a focused commit, without duplicating the native implementation.
+Current continuation is Orca run `run_6137bddb3a8a`; the old provider session is
+historical reference only. Workspace repairs completed as
+`task_0df9991547f1` / `ctx_bdf806ba2a39`. The live candidate completed as
+`task_2b26d6d0b93b` / `ctx_147496f38b55`; its correction is running as
+`task_102126500702` / `ctx_29f34dcabd7c`. The concrete follow-up brief is
+`E:/AIWork/orca/task-briefs/xc-mcp-rust-20261212/repair-live-0c10344.md`.
+The independent pane review is running as `task_8fc144880e25` /
+`ctx_1df6f32456c6`, with the brief in the same directory as `review-log-pane.md`.
 
-The workspace worker owns `xcmcp-host-win/Cargo.toml`,
-`xcmcp-workspace/Cargo.toml`, and `rust/Cargo.lock` for the new native dependencies,
-including required `windows-sys` features. The live worker routes any additional
-shared dependency requirement through the coordinator rather than editing those
-files concurrently. The declared Rust version remains part of compatibility.
-
-Unknown ABI layouts, arbitrary host calls, unguarded image-relative memory
-writes, or a reported `HostUnavailable` result do not count as implemented
-behavior. Evidence gaps block only the affected operation; they do not block
-independent filesystem or runtime implementation.
+After composition is accepted, the coordinator will use a disposable IDE copy
+to check actual tool behavior and compilation, inspect the pane's rendering
+and counters, and record init/exit thread IDs and unload results. The production
+installation is not the acceptance fixture. Implementation, isolated DLL tests
+and real IDE acceptance are distinct gates; no production cutover is accepted.

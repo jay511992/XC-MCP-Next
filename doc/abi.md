@@ -132,11 +132,17 @@ jmp  rax
 
 ## 4. 关键时序约束
 
-**在 `OnInitPlug` / `OnPlugInit` 内直接调用 funSet 一定失败**（所有出参为空）。
-原因：此时 IDE 的窗格与桥接尚未就绪。
+初始化时窗格与桥接尚未就绪，普通窗格和工程查询曾返回空出参；
+历史测试在初始化后延迟 5 秒查询成功。当前 C++ 启动线程采用可取消的
+6 秒等待，再查询窗格并启动 HTTP。这个观察不能推广成“初始化时所有
+funSet 调用都失败”：`src/plugin.cpp` 在初始化入口同步调用
+`mcp_log::install()`，以 type 1 注册 `bindEvent`。
 
-实测：初始化后延迟 5 秒再调用，全部接口正常。
-推荐的正确做法是注册 `bindEvent` 回调，在 `event_type_createView`（事件号 11）里做窗格相关工作。当前 x64 `Data` 布局实测：`v[0]` 为 `hMainFrame`，`v[1]` 为返回给宿主的 `arrayPanes[0]`，不要覆盖 `v[0]`；旧 AI 示例中按 10 创建窗格会误入 UI 属性事件。
+窗格创建在 `event_type_createView`（事件号 11）内进行。当前 x64
+`Data` 布局实测：`v[0]` 为 `hMainFrame`，`v[1]` 为返回给宿主的
+`arrayPanes[0]`，不要覆盖 `v[0]`；旧 AI 示例中按 10 创建窗格会误入
+UI 属性事件。2026-12-13 的静态复查确认了此事件布局，见
+[`LOG_PANE_DESIGN.md`](rust-migration/LOG_PANE_DESIGN.md)。
 
 ## 5. XCGUI 桥接
 

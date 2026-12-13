@@ -804,6 +804,9 @@ impl PrivateIde {
             .ok_or_else(|| {
                 operation("Cannot identify or close private IDE window on its desktop")
             })?;
+        if let Some(call) = call {
+            call.check()?;
+        }
         self.desktop.post_close(window, pid)?;
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
@@ -814,10 +817,14 @@ impl PrivateIde {
                 return self.child.terminate();
             }
         }
-        let dialogs = match call {
-            Some(call) => self.invoke(call, "xc_get_dialogs", &json!({}), Duration::from_secs(1)),
-            None => self.invoke_unchecked("xc_get_dialogs", &json!({}), Duration::from_secs(1)),
-        };
+        // A failed read-only diagnostic must not abort the user's private IDE.
+        if let Some(call) = call {
+            call.check()?;
+        }
+        let dialogs = self.invoke_unchecked("xc_get_dialogs", &json!({}), Duration::from_secs(1));
+        if let Some(call) = call {
+            call.check()?;
+        }
         Err(operation(format!(
             "Private IDE did not exit normally: {}",
             dialogs.map_or_else(|error| error.message, |value| value.to_string())
@@ -843,24 +850,24 @@ impl PrivateIde {
     }
 
     fn stop(&mut self, call: &Call<'_>) -> Result<Value, ToolError> {
-        let close_error = self.close(call).err();
-        self.child.terminate().map_err(|error| {
-            outcome_unknown(format!(
-                "Private IDE close failed and its owned process could not be reaped: {}",
-                error.message
-            ))
-        })?;
-        let status = if close_error.is_some() {
-            "terminated"
-        } else {
-            "stopped"
-        };
-        self.persist(status)?;
-        self.cleanup()?;
-        if let Some(error) = close_error {
+        if let Err(error) = self.close(call) {
+            // Leave a full idle interval to resolve a dialog or retry the stop.
+            self.touched = Instant::now();
             return Err(error);
         }
+        self.persist("stopped")?;
+        self.cleanup()?;
         self.state("stopped")
+    }
+
+    fn finish_build(&mut self, call: &Call<'_>) -> Result<(), ToolError> {
+        // Build instances have no session through which a caller could retry.
+        let close = self.close(call);
+        if close.is_err() {
+            self.child.terminate()?;
+        }
+        self.cleanup()?;
+        close
     }
 
     fn terminate_for_cleanup(&mut self, status: &str) -> Result<(), ToolError> {
@@ -1412,7 +1419,7 @@ fn build(call: &Call<'_>) -> Result<Value, ToolError> {
     );
     if let Err(error) = compile {
         if is_context_stop(&error) {
-            let close = ide.stop(call);
+            let close = ide.finish_build(call);
             let cleaned = ide.cleaned;
             if cleaned {
                 call.owner.unregister_process(process_owner_id);
@@ -1430,7 +1437,7 @@ fn build(call: &Call<'_>) -> Result<Value, ToolError> {
         }
         failure = Some(error);
     }
-    let close = ide.stop(call);
+    let close = ide.finish_build(call);
     if ide.cleaned {
         call.owner.unregister_process(process_owner_id);
     } else {
@@ -3158,9 +3165,140 @@ fn inspect_pe(path: &Path) -> Result<Value, ToolError> {
     }))
 }
 
+#[cfg(all(windows, test))]
+#[path = "../../tests/support/mod.rs"]
+mod support;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn private_stop_child_fixture() {
+        let Some(release) = std::env::var_os("XCMCP_STOP_FIXTURE_RELEASE") else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !Path::new(&release).exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_private_stop_retains_live_process_session_and_retry() {
+        use crate::NativeWorkspaceHost;
+        use std::sync::{Arc, Mutex};
+        use xcmcp_core::{Cancellation, ToolContext};
+        use xcmcp_host_win::workspace_native::{OwnedChild, PrivateDesktop};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let base = root.join("xcmcp-native-stop-fixture");
+        let session = root.join("session");
+        fs::create_dir(&base).unwrap();
+        fs::create_dir(&session).unwrap();
+        let release = root.join("release");
+        let desktop = PrivateDesktop::create().unwrap();
+        let child = OwnedChild::spawn(
+            &std::env::current_exe().unwrap(),
+            &[
+                "--exact".into(),
+                "native::process::tests::private_stop_child_fixture".into(),
+            ],
+            root,
+            desktop.name(),
+            &[(
+                "XCMCP_STOP_FIXTURE_RELEASE".into(),
+                release.clone().into_os_string(),
+            )],
+            false,
+            false,
+        )
+        .unwrap();
+        let owner = NativeWorkspaceHost::new(Arc::new(support::TestHost {
+            project: String::new(),
+        }));
+        let process_owner_id = owner.register_process(child.process_tree()).unwrap();
+        let mut ide = PrivateIde {
+            registry: base.join("registry"),
+            base: base.clone(),
+            state_directory: Some(session.clone()),
+            project: root.join("sample.xcproj"),
+            desktop,
+            child,
+            identity: Value::Null,
+            touched: Instant::now(),
+            idle_timeout: Duration::from_secs(60),
+            process_owner_id,
+            junctions: vec![],
+            cleaned: false,
+        };
+        ide.persist("running").unwrap();
+        let record = session.join("instance.json");
+        let original = fs::read(&record).unwrap();
+        let key = private_instance_key(&canonical_path(&session).unwrap());
+        let instance = Arc::new(Mutex::new(ide));
+        owner
+            .register_private(key.clone(), instance.clone())
+            .unwrap();
+        let arguments = json!({"instance": session});
+        let cancellation = Cancellation::default();
+        let call = Call {
+            arguments: arguments.as_object().unwrap(),
+            ide: root,
+            project: None,
+            dry_run: false,
+            context: &ToolContext {
+                cancellation: &cancellation,
+                deadline: None,
+            },
+            owner: &owner,
+        };
+
+        // An empty desktop can fail enumeration or yield no matching window.
+        let failure = ide_stop(&call).unwrap_err();
+        assert!(
+            matches!(
+                failure.message.as_str(),
+                "Windows could not enumerate the private desktop"
+                    | "Cannot identify or close private IDE window on its desktop"
+            ),
+            "{failure:?}"
+        );
+        assert!(Arc::ptr_eq(
+            &owner.private_instance(&key).unwrap().unwrap(),
+            &instance
+        ));
+        assert!(owner
+            .owned
+            .lock()
+            .unwrap()
+            .jobs
+            .contains_key(&process_owner_id));
+        assert_eq!(fs::read(&record).unwrap(), original);
+        assert!(base.is_dir());
+        {
+            let mut ide = instance.lock().unwrap();
+            assert!(!ide.child.pump(0, false).unwrap());
+            fs::write(release, b"exit").unwrap();
+            assert!(ide.child.pump(5000, false).unwrap());
+            assert_eq!(ide.child.exit_code(), 0);
+        }
+        assert_eq!(ide_stop(&call).unwrap()["status"], "stopped");
+        assert!(owner.private_instance(&key).unwrap().is_none());
+        assert!(!owner
+            .owned
+            .lock()
+            .unwrap()
+            .jobs
+            .contains_key(&process_owner_id));
+        let state: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        assert_eq!(state["status"], "stopped");
+        assert!(!base.exists());
+        owner.shutdown().unwrap();
+    }
 
     #[test]
     fn compiler_output_matches_native_diagnostic_fields() {

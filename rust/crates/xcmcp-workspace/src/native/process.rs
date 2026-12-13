@@ -3019,10 +3019,9 @@ fn preview_capture(call: &Call<'_>) -> Result<Value, ToolError> {
         for entry in entries {
             call.check()?;
             if let Some(entry) = entry.as_str() {
-                fingerprint.extend_from_slice(&read_bytes(
-                    &project.file.parent().unwrap().join(entry),
-                    MAX_FILE_BYTES,
-                )?);
+                let entrypoint =
+                    read_bytes(&project.file.parent().unwrap().join(entry), MAX_FILE_BYTES)?;
+                fingerprint.extend_from_slice(sha256(&entrypoint).as_bytes());
             }
         }
     }

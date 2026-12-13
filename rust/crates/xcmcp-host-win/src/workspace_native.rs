@@ -469,8 +469,9 @@ fn read_http_response(
 ) -> Result<Vec<u8>, ToolError> {
     const MAX_HEADER_BYTES: usize = 64 * 1024;
     const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-    let mut response = Vec::new();
-    let mut header_end = None;
+    let mut headers = Vec::new();
+    let mut body = Vec::new();
+    let mut headers_complete = false;
     let mut content_length = None;
     let mut chunked = false;
     let mut buffer = [0; 16 * 1024];
@@ -489,27 +490,37 @@ fn read_http_response(
                 if Instant::now() >= deadline {
                     return Err(private_http_timeout());
                 }
-                if response.len().saturating_add(read) > MAX_RESPONSE_BYTES + MAX_HEADER_BYTES {
-                    return Err(unavailable("Private IDE response exceeds 16 MiB"));
-                }
-                response.extend_from_slice(&buffer[..read]);
-                if header_end.is_none() {
-                    if response.len() > MAX_HEADER_BYTES {
-                        return Err(unavailable("Private IDE response headers exceed 64 KiB"));
-                    }
-                    if let Some(end) = find_bytes(&response, b"\r\n\r\n") {
-                        let (status, length, is_chunked) = parse_http_headers(&response[..end])?;
+                if headers_complete {
+                    append_http_body(&mut body, &buffer[..read], MAX_RESPONSE_BYTES)?;
+                } else {
+                    let mut prefix = Vec::with_capacity(headers.len() + read);
+                    prefix.extend_from_slice(&headers);
+                    prefix.extend_from_slice(&buffer[..read]);
+                    if let Some(end) = find_bytes(&prefix, b"\r\n\r\n") {
+                        if end > MAX_HEADER_BYTES {
+                            return Err(unavailable("Private IDE response headers exceed 64 KiB"));
+                        }
+                        let (status, length, is_chunked) = parse_http_headers(&prefix[..end])?;
                         if status != 200 {
                             return Err(unavailable(&format!("Private IDE HTTP status {status}")));
                         }
+                        if length.is_some_and(|length| length > MAX_RESPONSE_BYTES) {
+                            return Err(unavailable("Private IDE response exceeds 16 MiB"));
+                        }
                         content_length = length;
                         chunked = is_chunked;
-                        header_end = Some(end + 4);
+                        headers_complete = true;
+                        append_http_body(&mut body, &prefix[end + 4..], MAX_RESPONSE_BYTES)?;
+                    } else {
+                        if prefix.len() > MAX_HEADER_BYTES {
+                            return Err(unavailable("Private IDE response headers exceed 64 KiB"));
+                        }
+                        headers = prefix;
                     }
                 }
-                if let (Some(end), Some(length)) = (header_end, content_length) {
-                    if response.len().saturating_sub(end) >= length {
-                        response.truncate(end + length);
+                if let Some(length) = content_length {
+                    if body.len() >= length {
+                        body.truncate(length);
                         break;
                     }
                 }
@@ -522,8 +533,9 @@ fn read_http_response(
             Err(_) => return Err(unavailable("Private IDE HTTP response read failed")),
         }
     }
-    let end = header_end.ok_or_else(|| unavailable("Private IDE HTTP status could not be read"))?;
-    let body = response[end..].to_vec();
+    if !headers_complete {
+        return Err(unavailable("Private IDE HTTP status could not be read"));
+    }
     if let Some(length) = content_length {
         if body.len() < length {
             return Err(unavailable("Private IDE HTTP response ended early"));
@@ -539,6 +551,14 @@ fn read_http_response(
     } else {
         Err(unavailable("Private IDE response exceeds 16 MiB"))
     }
+}
+
+fn append_http_body(body: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<(), ToolError> {
+    if body.len().saturating_add(bytes.len()) > limit {
+        return Err(unavailable("Private IDE response exceeds 16 MiB"));
+    }
+    body.extend_from_slice(bytes);
+    Ok(())
 }
 
 fn parse_http_headers(headers: &[u8]) -> Result<(u16, Option<usize>, bool), ToolError> {
@@ -694,6 +714,48 @@ mod private_http_tests {
         assert!(request.join().unwrap().is_err());
         assert!(stopped.elapsed() < Duration::from_millis(250));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn content_length_enforces_the_body_limit_separately_from_headers() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let valid_server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            receive_request(&mut socket);
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                )
+                .unwrap();
+        });
+        let response = private_http_request(port, "/health", "fixture", None, 1000).unwrap();
+        assert_eq!(response, b"hello");
+        valid_server.join().unwrap();
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let excessive_server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            receive_request(&mut socket);
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 16777217\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let mut byte = [0u8; 1];
+            closed_tx
+                .send(socket.read(&mut byte).unwrap_or(1) == 0)
+                .unwrap();
+        });
+        let response = private_http_request(port, "/health", "fixture", None, 1000);
+        assert!(response.is_err());
+        assert!(closed_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        excessive_server.join().unwrap();
     }
 }
 

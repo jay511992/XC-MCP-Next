@@ -79,12 +79,12 @@ impl XmlNode {
 }
 
 pub(super) fn parse_xml(bytes: &[u8], fragment: bool) -> Result<XmlNode, ToolError> {
-    let mut input = super::decode_text(bytes)?.text;
+    let mut input = normalize_line_endings(&super::decode_text(bytes)?.text);
     if let Some(declaration) = input.strip_prefix("<?xml") {
         let end = declaration
             .find("?>")
             .ok_or_else(|| invalid("Invalid XML declaration"))?;
-        input.drain(..end + 5);
+        input.drain(..end + 7);
     }
     if fragment {
         input = format!("<xcmcp_fragment>{input}</xcmcp_fragment>");
@@ -122,12 +122,20 @@ pub(super) fn parse_xml(bytes: &[u8], fragment: bool) -> Result<XmlNode, ToolErr
                 if let Some(node) = stack.last_mut() {
                     node.text
                         .push_str(&text.unescape().map_err(|_| invalid("Invalid XML text"))?);
+                } else {
+                    let literal = std::str::from_utf8(text.as_ref())
+                        .map_err(|_| invalid("Invalid XML text"))?;
+                    if !literal.chars().all(is_xml_whitespace) {
+                        return Err(invalid("Character data outside XML root"));
+                    }
                 }
             }
             Event::CData(text) => {
                 if let Some(node) = stack.last_mut() {
                     node.text
                         .push_str(&text.decode().map_err(|_| invalid("Invalid XML CDATA"))?);
+                } else {
+                    return Err(invalid("CDATA outside XML root"));
                 }
             }
             Event::DocType(_) => return Err(invalid("XML DTD is prohibited")),
@@ -140,6 +148,27 @@ pub(super) fn parse_xml(bytes: &[u8], fragment: bool) -> Result<XmlNode, ToolErr
         return Err(invalid("Malformed XML (expected exactly one root)"));
     }
     Ok(roots.pop().expect("one root"))
+}
+
+fn normalize_line_endings(input: &str) -> String {
+    let mut normalized = String::with_capacity(input.len());
+    let mut characters = input.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '\r' => {
+                if characters.peek() == Some(&'\n') {
+                    characters.next();
+                }
+                normalized.push('\n');
+            }
+            _ => normalized.push(character),
+        }
+    }
+    normalized
+}
+
+fn is_xml_whitespace(character: char) -> bool {
+    matches!(character, ' ' | '\t' | '\n' | '\r')
 }
 
 fn read_element(
@@ -204,4 +233,29 @@ pub(super) fn escape_xml(input: &str) -> String {
 
 fn invalid(message: &str) -> ToolError {
     ToolError::new(ErrorKind::InvalidInput, message, RetrySafety::NotRetryable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xml_normalizes_literal_text_cdata_and_attribute_line_endings_before_entities() {
+        let parsed = parse_xml(
+            b"<project value=\"a\r\nb\rc&#13;d\tq\">one\r\ntwo\rthree&#13;end<![CDATA[x\r\ny\rz]]></project>",
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(parsed.attr("value"), "a b c\rd q");
+        assert_eq!(parsed.text, "one\ntwo\nthree\rendx\ny\nz");
+    }
+
+    #[test]
+    fn xml_rejects_non_whitespace_character_data_outside_the_document_root() {
+        assert!(parse_xml(b"before<project/>after", false).is_err());
+        assert!(parse_xml(b"<project/>\n \t", false).is_ok());
+        assert!(parse_xml(b"<project/>&#32;", false).is_err());
+        assert!(parse_xml(b"<project/><other/>", false).is_err());
+    }
 }

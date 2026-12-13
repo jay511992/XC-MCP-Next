@@ -327,9 +327,7 @@ impl WorkspaceHost for NativeWorkspaceHost {
             .map(|value| canonical_path(Path::new(value)))
             .transpose()?;
         if let Some(project) = &project {
-            if !(request.dry_run && process::uses_process_dry_run_plan(request.tool)) {
-                let _ = Project::load(project, context)?;
-            }
+            let _ = Project::load(project, context)?;
         }
         let call = Call {
             arguments,
@@ -635,6 +633,24 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], replace: bool) -> Result<(
         .ok_or_else(|| operation("Target has no filename"))?
         .to_string_lossy();
     LocalFileSystem::default().write_atomic(parent, &name, bytes, replace)
+}
+
+pub(super) fn write_atomic_without_parent_creation(
+    path: &Path,
+    bytes: &[u8],
+    replace: bool,
+) -> Result<(), ToolError> {
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(operation("File exceeds size limit"));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| operation("Target has no parent directory"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| operation("Target has no filename"))?
+        .to_string_lossy();
+    LocalFileSystem::default().write_atomic_without_parent_creation(parent, &name, bytes, replace)
 }
 
 pub(super) fn copy_tree(

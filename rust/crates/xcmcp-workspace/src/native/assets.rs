@@ -63,7 +63,7 @@ fn archive(tool: &str, call: &Call<'_>) -> Result<Value, ToolError> {
         }
         if !call.dry_run {
             call.check()?;
-            super::write_atomic(&output, &member, false)?;
+            super::write_atomic_without_parent_creation(&output, &member, false)?;
             call.check()?;
         }
         result["destination"] = Value::String(path_text(&output));

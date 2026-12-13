@@ -77,21 +77,53 @@ pub fn host_paths() -> Result<HostPaths, ToolError> {
     }
 }
 
-/// Keep the module containing this adapter loaded after an exit callback could
-/// not safely finish cleanup. The host may ignore the callback result and call
-/// `FreeLibrary` immediately, so only this failure path takes an extra module
-/// reference. A successful shutdown must not call this function.
-pub fn retain_plugin_module_after_failed_shutdown() -> Result<(), ToolError> {
+/// Own one extra loader reference to the module containing this adapter.
+///
+/// The plugin acquires this lease before it creates a dispatcher or any other
+/// runtime resource. If shutdown fails, retaining the lease keeps callbacks
+/// and owned worker code resident while the host ignores the exit result and
+/// calls `FreeLibrary`. Drop it only while the caller still owns a reference.
+pub struct ModuleLease {
+    #[cfg(windows)]
+    module: NonNull<core::ffi::c_void>,
+}
+
+// The lease is only an owned loader count. It does not expose or call through
+// the module pointer, so moving it between lifecycle-owner threads is safe.
+unsafe impl Send for ModuleLease {}
+
+impl Drop for ModuleLease {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            // SAFETY: `module` is the owned reference returned by
+            // GetModuleHandleExW and is released exactly once here.
+            unsafe { abi::release_module(self.module.as_ptr()) };
+        }
+    }
+}
+
+/// Acquire the loader reference that protects this plugin while its resources
+/// are being created and torn down.
+pub fn acquire_plugin_module_lease() -> Result<ModuleLease, ToolError> {
     #[cfg(windows)]
     {
-        abi::retain_plugin_module_after_failed_shutdown()
+        abi::acquire_plugin_module_lease()
     }
     #[cfg(not(windows))]
     {
         Err(host_unavailable(
-            "Windows plugin module retention is unavailable on this platform",
+            "Windows plugin module leases are unavailable on this platform",
         ))
     }
+}
+
+/// Inject one module-lease acquisition failure in the isolated loaded-DLL
+/// harness. This symbol is absent from normal product builds.
+#[cfg(xcmcp_loader_harness)]
+pub fn fail_next_module_lease_acquisition_for_loader_harness() {
+    #[cfg(windows)]
+    abi::fail_next_module_lease_acquisition_for_loader_harness();
 }
 
 /// Measured x64 host payload: two 32-bit fields followed by 31 pointer slots.
@@ -1210,14 +1242,21 @@ mod abi {
     #[inline(never)]
     fn host_module_anchor() {}
 
-    static FAILED_SHUTDOWN_MODULE_PINNED: std::sync::atomic::AtomicBool =
+    #[cfg(xcmcp_loader_harness)]
+    static FAIL_NEXT_MODULE_LEASE_ACQUISITION: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
-    pub(super) fn retain_plugin_module_after_failed_shutdown() -> Result<(), ToolError> {
-        use std::sync::atomic::Ordering;
+    #[cfg(xcmcp_loader_harness)]
+    pub(super) fn fail_next_module_lease_acquisition_for_loader_harness() {
+        FAIL_NEXT_MODULE_LEASE_ACQUISITION.store(true, std::sync::atomic::Ordering::Release);
+    }
 
-        if FAILED_SHUTDOWN_MODULE_PINNED.load(Ordering::Acquire) {
-            return Ok(());
+    pub(super) fn acquire_plugin_module_lease() -> Result<ModuleLease, ToolError> {
+        #[cfg(xcmcp_loader_harness)]
+        if FAIL_NEXT_MODULE_LEASE_ACQUISITION.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return Err(host_unavailable(
+                "loader harness injected module-lease acquisition failure",
+            ));
         }
         const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
         let anchor = host_module_anchor as *const () as *const u16;
@@ -1227,21 +1266,19 @@ mod abi {
         let found = unsafe {
             GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, anchor, &mut module)
         };
-        if found == 0 || module.is_null() {
+        if found == 0 {
             return Err(host_unavailable(
-                "Windows could not retain the plugin module after failed shutdown",
+                "Windows could not acquire the plugin module lease",
             ));
         }
-        if FAILED_SHUTDOWN_MODULE_PINNED
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            // Another failing exit callback won the race and retained the
-            // single deliberate pin; balance this duplicate loader reference.
-            // SAFETY: `module` is the owned reference acquired above.
-            let _ = unsafe { FreeLibrary(module) };
-        }
-        Ok(())
+        NonNull::new(module)
+            .map(|module| ModuleLease { module })
+            .ok_or_else(|| host_unavailable("Windows returned an empty plugin module lease"))
+    }
+
+    pub(super) unsafe fn release_module(module: *mut c_void) {
+        // SAFETY: The caller owns exactly one loader reference for `module`.
+        let _ = unsafe { FreeLibrary(module) };
     }
 
     #[cfg(target_pointer_width = "64")]

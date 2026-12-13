@@ -15,7 +15,7 @@ use std::thread::{self, JoinHandle, ThreadId};
 use std::time::Duration;
 use xcmcp_core::{ErrorKind, RetrySafety, ToolContext, ToolError, ToolRegistry};
 use xcmcp_host_win::{
-    HostContext, HostContextHandle, HostHandles, McpLogPane, UiDispatcherShutdown,
+    HostContext, HostContextHandle, HostHandles, McpLogPane, ModuleLease, UiDispatcherShutdown,
     UiThreadDispatcher,
 };
 use xcmcp_ide_tools::{
@@ -375,6 +375,7 @@ impl StartupControl {
 
 struct RuntimeResources {
     owner_thread: ThreadId,
+    module_lease: Option<ModuleLease>,
     startup: Arc<StartupControl>,
     startup_worker: Option<JoinHandle<()>>,
     ui_shutdown: Option<Box<dyn UiShutdown>>,
@@ -402,6 +403,7 @@ impl RuntimeResources {
     ) -> Self {
         Self {
             owner_thread,
+            module_lease: None,
             startup: Arc::new(StartupControl::new()),
             startup_worker: None,
             ui_shutdown: Some(ui_shutdown),
@@ -417,12 +419,13 @@ impl RuntimeResources {
         }
     }
 
-    fn partial(owner_thread: ThreadId, ui_shutdown: Box<dyn UiShutdown>) -> Self {
+    fn partial(module_lease: ModuleLease) -> Self {
         Self {
-            owner_thread,
+            owner_thread: thread::current().id(),
+            module_lease: Some(module_lease),
             startup: Arc::new(StartupControl::new()),
             startup_worker: None,
-            ui_shutdown: Some(ui_shutdown),
+            ui_shutdown: None,
             transport: None,
             workspace: None,
             pane: None,
@@ -559,7 +562,9 @@ impl RuntimeResources {
 struct LifecycleState {
     phase: Phase,
     owner_thread: Option<ThreadId>,
-    shutdown_in_progress: bool,
+    // A refused exit can occur even while the init guard or the owner thread
+    // holds resources outside this mutex. Remember it for the whole generation.
+    host_may_have_unloaded: bool,
     resources: Option<RuntimeResources>,
     last_error: Option<String>,
 }
@@ -569,23 +574,39 @@ impl Default for LifecycleState {
         Self {
             phase: Phase::Fresh,
             owner_thread: None,
-            shutdown_in_progress: false,
+            host_may_have_unloaded: false,
             resources: None,
             last_error: None,
         }
     }
 }
 
+impl LifecycleState {
+    fn refuse_exit(&mut self, message: String) -> bool {
+        self.host_may_have_unloaded = true;
+        self.last_error = Some(message);
+        false
+    }
+
+    fn finish_cleanup(&mut self, resources: &mut RuntimeResources, phase: Phase) {
+        if self.host_may_have_unloaded {
+            // The loader may already have called FreeLibrary. A retry cannot
+            // release the last reference from inside the executing DLL.
+            std::mem::forget(resources.module_lease.take());
+        }
+        self.phase = phase;
+        self.owner_thread = None;
+    }
+}
+
 struct LifecycleManager {
     state: Mutex<LifecycleState>,
-    changed: Condvar,
 }
 
 impl LifecycleManager {
     fn new() -> Self {
         Self {
             state: Mutex::new(LifecycleState::default()),
-            changed: Condvar::new(),
         }
     }
 
@@ -595,6 +616,7 @@ impl LifecycleManager {
         match state.phase {
             Phase::Fresh | Phase::Closed => {
                 state.phase = Phase::Initializing;
+                state.host_may_have_unloaded = false;
                 state.owner_thread = Some(thread::current().id());
                 state.last_error = None;
                 Ok(true)
@@ -611,7 +633,6 @@ impl LifecycleManager {
         }
         state.resources = Some(resources);
         state.phase = Phase::Active;
-        self.changed.notify_all();
         None
     }
 
@@ -621,7 +642,6 @@ impl LifecycleManager {
             state.phase = Phase::Fresh;
             state.owner_thread = None;
             state.last_error = Some(message);
-            self.changed.notify_all();
         }
     }
 
@@ -631,13 +651,11 @@ impl LifecycleManager {
         let mut state = lock(&self.state);
         match cleanup {
             Ok(()) => {
-                if state.phase == Phase::Initializing {
-                    state.phase = Phase::Fresh;
-                    state.owner_thread = None;
-                }
+                state.finish_cleanup(&mut resources, Phase::Fresh);
                 state.last_error = Some(message);
             }
             Err(cleanup_error) => {
+                state.host_may_have_unloaded = true;
                 state.phase = Phase::Closing;
                 state.owner_thread = Some(resources.owner_thread);
                 state.resources = Some(resources);
@@ -646,7 +664,6 @@ impl LifecycleManager {
                 ));
             }
         }
-        self.changed.notify_all();
     }
 
     fn active_host_context(&self) -> Option<Arc<dyn HostContext>> {
@@ -668,22 +685,6 @@ impl LifecycleManager {
             .last_error
             .clone()
             .or_else(|| state.resources.as_ref()?.last_startup_error())
-    }
-
-    fn record_retention_failure(&self, message: String) {
-        let mut state = lock(&self.state);
-        let previous = state
-            .last_error
-            .take()
-            .unwrap_or_else(|| "plugin cleanup did not complete".into());
-        state.last_error = Some(format!(
-            "{previous}; failed-shutdown module retention also failed: {message}"
-        ));
-    }
-
-    fn has_retained_resources(&self) -> bool {
-        let state = lock(&self.state);
-        state.phase == Phase::Closing && state.resources.is_some()
     }
 
     #[cfg(xcmcp_loader_harness)]
@@ -725,69 +726,44 @@ impl LifecycleManager {
 
     fn shutdown(&self) -> bool {
         let mut state = lock(&self.state);
-        loop {
-            match state.phase {
-                Phase::Fresh => {
-                    state.phase = Phase::Closed;
-                    return true;
-                }
-                Phase::Closed => return true,
-                Phase::Initializing => return false,
-                Phase::Active | Phase::Closing => {}
+        match state.phase {
+            Phase::Fresh | Phase::Closed => {
+                state.phase = Phase::Closed;
+                return true;
             }
-            if state.owner_thread != Some(thread::current().id()) {
-                if let Some(resources) = state.resources.as_ref() {
-                    // The ABI's exit thread is not proven. Stop listeners and
-                    // startup now, but retain all owners and the module until
-                    // the required owner-thread teardown can be retried.
-                    resources.request_stop();
-                }
-                state.last_error = Some(
-                    "plugin shutdown must run on the UI thread that installed the dispatcher; the host ABI does not establish exit-callback thread affinity".to_string(),
-                );
-                return false;
+            Phase::Initializing => {
+                return state.refuse_exit("plugin initialization is still in progress".into());
             }
-            if state.shutdown_in_progress {
-                state = self
-                    .changed
-                    .wait(state)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                continue;
+            Phase::Active | Phase::Closing => {}
+        }
+        if state.owner_thread != Some(thread::current().id()) {
+            if let Some(resources) = state.resources.as_ref() {
+                resources.request_stop();
             }
-            state.phase = Phase::Closing;
-            state.shutdown_in_progress = true;
-            state.last_error = None;
-            let Some(mut resources) = state.resources.take() else {
-                state.shutdown_in_progress = false;
-                state.last_error =
-                    Some("plugin runtime resources are unavailable during shutdown".into());
-                self.changed.notify_all();
-                return false;
-            };
-            drop(state);
+            return state.refuse_exit(
+                "plugin shutdown must run on the UI thread that installed the dispatcher".into(),
+            );
+        }
+        // A nested exit on the owner thread must not wait for itself.
+        let Some(mut resources) = state.resources.take() else {
+            return state.refuse_exit("plugin shutdown is already in progress".into());
+        };
+        state.phase = Phase::Closing;
+        state.last_error = None;
+        drop(state);
 
-            let result = catch_unwind(AssertUnwindSafe(|| resources.shutdown()))
-                .unwrap_or_else(|_| Err("plugin runtime shutdown panicked".into()));
-            let mut state = lock(&self.state);
-            state.shutdown_in_progress = false;
-            match result {
-                Ok(()) => {
-                    state.resources = None;
-                    state.phase = Phase::Closed;
-                    state.owner_thread = None;
-                    state.last_error = None;
-                    self.changed.notify_all();
-                    drop(state);
-                    drop(resources);
-                    return true;
-                }
-                Err(error) => {
-                    state.resources = Some(resources);
-                    state.phase = Phase::Closing;
-                    state.last_error = Some(error);
-                    self.changed.notify_all();
-                    return false;
-                }
+        let result = catch_unwind(AssertUnwindSafe(|| resources.shutdown()))
+            .unwrap_or_else(|_| Err("plugin runtime shutdown panicked".into()));
+        let mut state = lock(&self.state);
+        match result {
+            Ok(()) => {
+                state.finish_cleanup(&mut resources, Phase::Closed);
+                state.last_error = None;
+                true
+            }
+            Err(error) => {
+                state.resources = Some(resources);
+                state.refuse_exit(error)
             }
         }
     }
@@ -809,11 +785,6 @@ fn compose_tool_registry(
     PluginToolRegistry::new(live, workspace).map(Arc::new)
 }
 
-struct BuildFailure {
-    message: String,
-    resources: Option<Box<RuntimeResources>>,
-}
-
 struct RuntimeBuildGuard {
     manager: &'static LifecycleManager,
     resources: Option<RuntimeResources>,
@@ -833,13 +804,6 @@ impl RuntimeBuildGuard {
             .expect("partial runtime resources are owned")
     }
 
-    fn into_failure(mut self, message: String) -> BuildFailure {
-        BuildFailure {
-            message,
-            resources: self.resources.take().map(Box::new),
-        }
-    }
-
     fn into_resources(mut self) -> RuntimeResources {
         self.resources
             .take()
@@ -852,14 +816,15 @@ impl Drop for RuntimeBuildGuard {
         if let Some(resources) = self.resources.take() {
             self.manager.abort_init(
                 resources,
-                "plugin initialization unwound after dispatcher installation".into(),
+                "plugin initialization unwound while building runtime resources".into(),
             );
         }
     }
 }
 
 #[cfg(xcmcp_loader_harness)]
-static LOADER_TEST_INIT_FAULT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LOADER_TEST_BUILD_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 #[cfg(xcmcp_loader_harness)]
 static LOADER_TEST_SHUTDOWN_FAULT: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
@@ -874,44 +839,18 @@ extern "system" fn loader_test_callback() {
 }
 
 fn build_production_runtime(
+    resources: &mut RuntimeResources,
     fun_set: *mut std::ffi::c_void,
     main_frame: *mut std::ffi::c_void,
     version: i32,
-) -> Result<RuntimeResources, BuildFailure> {
+) -> Result<(), String> {
     // SAFETY: These are the opaque values supplied by the host init ABI and are
     // consumed only by the audited xcmcp-host-win adapter.
-    let handles =
-        unsafe { HostHandles::from_init(fun_set, main_frame, version) }.map_err(|error| {
-            BuildFailure {
-                message: format_tool_error(error),
-                resources: None,
-            }
-        })?;
+    let handles = unsafe { HostHandles::from_init(fun_set, main_frame, version) }
+        .map_err(format_tool_error)?;
     let (dispatcher, ui_shutdown) =
-        UiThreadDispatcher::install(&handles).map_err(|error| BuildFailure {
-            message: format_tool_error(error),
-            resources: None,
-        })?;
-    let ui_shutdown: Box<dyn UiShutdown> = Box::new(WindowsUiShutdown(ui_shutdown));
-    let mut guard = RuntimeBuildGuard::new(
-        runtime(),
-        RuntimeResources::partial(thread::current().id(), ui_shutdown),
-    );
-
-    #[cfg(xcmcp_loader_harness)]
-    match LOADER_TEST_INIT_FAULT.swap(0, std::sync::atomic::Ordering::AcqRel) {
-        1 => return Err(guard.into_failure("loader harness injected init failure".into())),
-        2 => panic!("loader harness injected init panic after dispatcher creation"),
-        3 => {
-            LOADER_TEST_SHUTDOWN_FAULT.store(2, std::sync::atomic::Ordering::Release);
-            return Err(guard.into_failure("loader harness injected init failure".into()));
-        }
-        4 => {
-            LOADER_TEST_SHUTDOWN_FAULT.store(1, std::sync::atomic::Ordering::Release);
-            return Err(guard.into_failure("loader harness injected init failure".into()));
-        }
-        _ => {}
-    }
+        UiThreadDispatcher::install(&handles).map_err(format_tool_error)?;
+    resources.ui_shutdown = Some(Box::new(WindowsUiShutdown(ui_shutdown)));
 
     // Store the partial owner before creating any class, HWND or event binding.
     // The acceptance build exercises the measured IDE only.
@@ -919,41 +858,29 @@ fn build_production_runtime(
     {
         let pane = match McpLogPane::prepare(&handles) {
             Ok(pane) => Arc::new(pane),
-            Err(error) => return Err(guard.into_failure(format_tool_error(error))),
+            Err(error) => return Err(format_tool_error(error)),
         };
-        guard.resources_mut().pane = Some(Arc::clone(&pane));
+        resources.pane = Some(Arc::clone(&pane));
         if let Err(error) = pane.install(&handles) {
-            return Err(guard.into_failure(format_tool_error(error)));
+            return Err(format_tool_error(error));
         }
     }
     let handle = Arc::new(HostContextHandle::new(handles, Some(dispatcher)));
     let host = HostOwner::from_handle(Arc::clone(&handle));
-    guard.resources_mut().host = Some(host);
-    if let Err(error) = handle.enable_dialog_reader() {
-        return Err(guard.into_failure(format_tool_error(error)));
-    }
-    let host_context = Arc::clone(
-        &guard
-            .resources_mut()
-            .host
-            .as_ref()
-            .expect("host owner is installed")
-            .context,
-    );
+    let host_context = Arc::clone(&host.context);
+    resources.host = Some(host);
+    handle.enable_dialog_reader().map_err(format_tool_error)?;
 
     let workspace_owner = Arc::new(NativeWorkspaceHost::new(Arc::clone(&host_context)));
     let workspace_host: Arc<dyn WorkspaceHost> = workspace_owner.clone();
-    guard.resources_mut().workspace = Some(Arc::clone(&workspace_owner));
+    resources.workspace = Some(Arc::clone(&workspace_owner));
     let transport = Arc::new(HttpTransport::new());
     let live_runtime: Arc<dyn LiveRuntime> = Arc::new(HttpLiveRuntime {
         transport: Arc::downgrade(&transport),
-        pane: guard.resources_mut().pane.clone(),
+        pane: resources.pane.clone(),
     });
-    let tools = match compose_tool_registry(Arc::clone(&host_context), workspace_host, live_runtime)
-    {
-        Ok(tools) => tools,
-        Err(error) => return Err(guard.into_failure(format_tool_error(error))),
-    };
+    let tools = compose_tool_registry(Arc::clone(&host_context), workspace_host, live_runtime)
+        .map_err(format_tool_error)?;
     let mcp = Arc::new(Mcp::new(Arc::clone(&tools)));
     let request_mcp = Arc::clone(&mcp);
     let handler = request_handler(move |body, context| request_mcp.handle(body, context));
@@ -968,21 +895,16 @@ fn build_production_runtime(
         })
     });
     let mut listener = Transport::new(TransportConfig::new(metadata_provider), handler);
-    if let Some(pane) = guard.resources_mut().pane.clone() {
+    if let Some(pane) = resources.pane.clone() {
         listener = listener.with_exchange_logger(move |request, response| {
             pane.record_exchange(request, response);
         });
     }
-    if let Err(error) = transport.install(listener) {
-        return Err(guard.into_failure(error));
-    }
-    guard.resources_mut().tools = Some(tools);
-    guard.resources_mut().mcp = Some(mcp);
-    guard.resources_mut().transport = Some(transport);
-    if let Err(error) = guard.resources_mut().start_worker(Duration::from_secs(6)) {
-        return Err(guard.into_failure(error));
-    }
-    Ok(guard.into_resources())
+    transport.install(listener)?;
+    resources.tools = Some(tools);
+    resources.mcp = Some(mcp);
+    resources.transport = Some(transport);
+    resources.start_worker(Duration::from_secs(6))
 }
 
 #[cfg(xcmcp_loader_harness)]
@@ -992,38 +914,29 @@ unsafe extern "system" fn loader_test_fun_set(_data: *mut xcmcp_host_win::Data) 
 
 #[cfg(xcmcp_loader_harness)]
 fn build_loader_harness_runtime(
+    resources: &mut RuntimeResources,
     main_hwnd: *mut std::ffi::c_void,
-) -> Result<RuntimeResources, BuildFailure> {
+    init_fault: u32,
+) -> Result<(), String> {
+    LOADER_TEST_BUILD_CALLS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     // The harness supplies a real same-process HWND, but does not need the
     // user's XCGUI DLL or IDE. The production dispatcher and lifecycle own it.
     let handles = unsafe {
         HostHandles::from_init(loader_test_fun_set as *mut std::ffi::c_void, main_hwnd, 0)
     }
-    .map_err(|error| BuildFailure {
-        message: format_tool_error(error),
-        resources: None,
-    })?;
-    let (dispatcher, ui_shutdown) = UiThreadDispatcher::install_for_loader_harness(main_hwnd)
-        .map_err(|error| BuildFailure {
-            message: format_tool_error(error),
-            resources: None,
-        })?;
-    let mut guard = RuntimeBuildGuard::new(
-        runtime(),
-        RuntimeResources::partial(
-            thread::current().id(),
-            Box::new(WindowsUiShutdown(ui_shutdown)),
-        ),
-    );
+    .map_err(format_tool_error)?;
+    let (dispatcher, ui_shutdown) =
+        UiThreadDispatcher::install_for_loader_harness(main_hwnd).map_err(format_tool_error)?;
+    resources.ui_shutdown = Some(Box::new(WindowsUiShutdown(ui_shutdown)));
     let host = Arc::new(HostContextHandle::new(handles, Some(dispatcher)));
-    guard.resources_mut().host = Some(HostOwner::from_handle(host));
+    resources.host = Some(HostOwner::from_handle(host));
 
-    match LOADER_TEST_INIT_FAULT.swap(0, std::sync::atomic::Ordering::AcqRel) {
+    match init_fault {
         1 => panic!("loader harness injected init panic after dispatcher creation"),
-        2 => return Err(guard.into_failure("loader harness injected init failure".into())),
+        2 => return Err("loader harness injected init failure".into()),
         3 => {
             LOADER_TEST_SHUTDOWN_FAULT.store(2, std::sync::atomic::Ordering::Release);
-            return Err(guard.into_failure("loader harness injected init failure".into()));
+            return Err("loader harness injected init failure".into());
         }
         4 => {
             LOADER_TEST_SHUTDOWN_FAULT.store(1, std::sync::atomic::Ordering::Release);
@@ -1032,37 +945,42 @@ fn build_loader_harness_runtime(
         _ => {}
     }
 
-    Ok(guard.into_resources())
+    Ok(())
 }
 
-fn initialize_with(build_runtime: impl FnOnce() -> Result<RuntimeResources, BuildFailure>) -> bool {
+fn initialize_with(
+    build_runtime: impl FnOnce(&mut RuntimeResources) -> Result<(), String>,
+) -> bool {
     match runtime().begin_init() {
         Ok(false) => return true,
         Err(()) => return false,
         Ok(true) => {}
     }
-    let built = catch_unwind(AssertUnwindSafe(build_runtime));
-    match built {
-        Err(_) => {
-            runtime().fail_init("plugin initialization panicked".into());
-            false
-        }
-        Ok(Ok(resources)) => match runtime().complete_init(resources) {
-            None => true,
-            Some(resources) => {
-                runtime().abort_init(resources, "plugin initialization state changed".into());
-                false
+    // The IDE can immediately release its reference after a failed exit.
+    // No runtime builder may install callbacks until we own a reference.
+    catch_unwind(AssertUnwindSafe(|| {
+        let lease = match xcmcp_host_win::acquire_plugin_module_lease() {
+            Ok(lease) => lease,
+            Err(error) => {
+                runtime().fail_init(format_tool_error(error));
+                return false;
             }
-        },
-        Ok(Err(failure)) => {
-            if let Some(resources) = failure.resources {
-                runtime().abort_init(*resources, failure.message);
-            } else {
-                runtime().fail_init(failure.message);
-            }
-            false
+        };
+        let mut guard = RuntimeBuildGuard::new(runtime(), RuntimeResources::partial(lease));
+        if let Err(message) = build_runtime(guard.resources_mut()) {
+            runtime().abort_init(guard.into_resources(), message);
+            return false;
         }
-    }
+        if let Some(resources) = runtime().complete_init(guard.into_resources()) {
+            runtime().abort_init(resources, "plugin initialization state changed".into());
+            return false;
+        }
+        true
+    }))
+    .unwrap_or_else(|_| {
+        runtime().fail_init("plugin initialization panicked".into());
+        false
+    })
 }
 
 fn init(
@@ -1071,23 +989,11 @@ fn init(
     version: i32,
     _reserved: i32,
 ) -> bool {
-    initialize_with(|| build_production_runtime(fun_set, main_frame, version))
+    initialize_with(|resources| build_production_runtime(resources, fun_set, main_frame, version))
 }
 
 fn shutdown() -> bool {
     runtime().shutdown()
-}
-
-fn finish_exit(
-    shutdown: impl FnOnce() -> bool,
-    retain_module: impl FnOnce() -> Result<(), String>,
-) -> Result<bool, String> {
-    if shutdown() {
-        Ok(true)
-    } else {
-        retain_module()?;
-        Ok(false)
-    }
 }
 
 /// Returns the composed live host context while the plugin is active.
@@ -1101,27 +1007,13 @@ pub fn startup_error() -> Option<String> {
     runtime().startup_error()
 }
 
-fn retain_failed_init_if_needed(result: i32) -> i32 {
-    if result == 0 && runtime().has_retained_resources() {
-        match catch_unwind(AssertUnwindSafe(
-            xcmcp_host_win::retain_plugin_module_after_failed_shutdown,
-        )) {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => runtime().record_retention_failure(error.message),
-            Err(_) => runtime()
-                .record_retention_failure("failed-initialization module retention panicked".into()),
-        }
-    }
-    result
-}
-
 fn abi_init(
     fun_set: *mut std::ffi::c_void,
     main_frame: *mut std::ffi::c_void,
     version: i32,
     reserved: i32,
 ) -> i32 {
-    let result = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         #[cfg(feature = "ide-acceptance")]
         xcmcp_host_win::trace_lifecycle("init.enter");
         let ok = init(fun_set, main_frame, version, reserved);
@@ -1133,19 +1025,27 @@ fn abi_init(
         }
         i32::from(ok)
     }))
-    .unwrap_or(0);
-    retain_failed_init_if_needed(result)
+    .unwrap_or(0)
 }
 
 #[cfg(xcmcp_loader_harness)]
 #[no_mangle]
 pub extern "system" fn xcmcp_loader_test_init(main_hwnd: *mut std::ffi::c_void, fault: u32) -> i32 {
-    LOADER_TEST_INIT_FAULT.store(fault, std::sync::atomic::Ordering::Release);
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        i32::from(initialize_with(|| build_loader_harness_runtime(main_hwnd)))
+    catch_unwind(AssertUnwindSafe(|| {
+        if fault == 5 {
+            xcmcp_host_win::fail_next_module_lease_acquisition_for_loader_harness();
+        }
+        i32::from(initialize_with(|resources| {
+            build_loader_harness_runtime(resources, main_hwnd, fault)
+        }))
     }))
-    .unwrap_or(0);
-    retain_failed_init_if_needed(result)
+    .unwrap_or(0)
+}
+
+#[cfg(xcmcp_loader_harness)]
+#[no_mangle]
+pub extern "system" fn xcmcp_loader_test_build_calls() -> usize {
+    LOADER_TEST_BUILD_CALLS.load(std::sync::atomic::Ordering::Acquire)
 }
 
 #[cfg(xcmcp_loader_harness)]
@@ -1175,29 +1075,12 @@ pub extern "system" fn xcmcp_loader_test_callback_calls() -> usize {
 fn abi_exit() -> i32 {
     #[cfg(feature = "ide-acceptance")]
     let _ = catch_unwind(|| xcmcp_host_win::trace_lifecycle("exit.enter"));
-    let result = finish_exit(
-        || catch_unwind(AssertUnwindSafe(shutdown)).unwrap_or(false),
-        || {
-            catch_unwind(AssertUnwindSafe(
-                xcmcp_host_win::retain_plugin_module_after_failed_shutdown,
-            ))
-            .map_err(|_| "failed-shutdown module retention panicked".to_string())?
-            .map_err(|error| error.message)
-        },
-    );
-    match result {
-        Ok(closed) => {
-            #[cfg(feature = "ide-acceptance")]
-            let _ = catch_unwind(|| {
-                xcmcp_host_win::trace_lifecycle(if closed { "exit.ok" } else { "exit.retained" })
-            });
-            i32::from(closed)
-        }
-        Err(error) => {
-            runtime().record_retention_failure(error);
-            0
-        }
-    }
+    let closed = catch_unwind(AssertUnwindSafe(shutdown)).unwrap_or(false);
+    #[cfg(feature = "ide-acceptance")]
+    let _ = catch_unwind(|| {
+        xcmcp_host_win::trace_lifecycle(if closed { "exit.ok" } else { "exit.retained" })
+    });
+    i32::from(closed)
 }
 
 /// IDE entrypoint; aliases are intentionally idempotent and share lifecycle.
@@ -1803,6 +1686,50 @@ mod tests {
             .position(|event| *event == "ui_destroyed")
             .is_some_and(|destroyed| destroyed < host_invalidated));
         assert!(transport.worker_joined.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn exit_during_init_keeps_the_lease_for_this_generation_only() {
+        let manager = LifecycleManager::new();
+        assert!(manager.begin_init().unwrap());
+        assert!(!manager.shutdown());
+        let resources = test_runtime(
+            Arc::new(FakeTransport::new(None)),
+            Duration::from_secs(60),
+            None,
+        );
+        manager.abort_init(resources, "failed init".into());
+        assert!(lock(&manager.state).host_may_have_unloaded);
+        assert!(manager.begin_init().unwrap());
+        assert!(!lock(&manager.state).host_may_have_unloaded);
+    }
+
+    #[test]
+    fn nested_exit_during_cleanup_is_refused_without_waiting_for_the_owner() {
+        struct NestedExit(Arc<LifecycleManager>);
+        impl UiShutdown for NestedExit {
+            fn quiesce(&self) -> Result<(), String> {
+                assert!(!self.0.shutdown());
+                Ok(())
+            }
+
+            fn destroy(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let manager = Arc::new(LifecycleManager::new());
+        assert!(manager.begin_init().unwrap());
+        let mut resources = test_runtime(
+            Arc::new(FakeTransport::new(None)),
+            Duration::from_secs(60),
+            None,
+        );
+        resources.ui_shutdown = Some(Box::new(NestedExit(Arc::clone(&manager))));
+        assert!(manager.complete_init(resources).is_none());
+        assert!(manager.shutdown());
+        let state = lock(&manager.state);
+        assert!(state.host_may_have_unloaded);
+        assert_eq!(state.phase, Phase::Closed);
     }
 
     #[test]

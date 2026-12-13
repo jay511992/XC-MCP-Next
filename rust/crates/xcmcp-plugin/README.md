@@ -5,7 +5,9 @@ registries, MCP, and the loopback HTTP transport. `tools/list` is assembled
 from the live catalog first and the workspace catalog second; calls route only
 to the registry that published each name.
 
-Initialization installs `UiThreadDispatcher` on the IDE init-callback thread.
+Initialization acquires an owned DLL reference before installing
+`UiThreadDispatcher` on the IDE init-callback thread. If acquisition fails,
+initialization returns failure without creating any runtime resources.
 The six-second startup worker delay is cancellable; transport startup then
 reads current `HostMetadata` through the UI dispatcher. A failed metadata read
 does not publish health metadata or start a fallback listener.
@@ -65,17 +67,23 @@ A failed stage leaves the remaining owners available for an owner-thread retry.
 
 Static inspection of the local IDE build (`ts=69DB26DC,image=597000`) found
 that its loader ignores a failed exit result and immediately calls
-`FreeLibrary`. The plugin therefore takes one extra module reference only on a
-failed shutdown or failed initialization cleanup that still owns runtime
-resources, keeping its callbacks and workers resident after a loader releases
-its reference. The `FreeLibrary` evidence is specific to the inspected C++ IDE
-exit path; it does not establish how that build handles failed initialization.
-The isolated loader check below confirms the production `OnPlugExit` entrypoint
-can retry cleanup on the owner thread; the inspected IDE has no proven
-second-call path. Without that retry, resources remain resident. A module
-reference acquired after failure stays pinned until process exit, even if a
-retry later succeeds, because the callback cannot safely unload its own module
-while it is returning. Clean first-call owner-thread cleanup takes no pin.
+`FreeLibrary`. This observation applies to its exit path. The isolated loader
+also tests immediate release after failed initialization.
+
+The init guard and then the active runtime own the `ModuleLease`. Clean init
+rollback or a successful first exit releases it while the host still holds its
+original reference. If rollback fails or an exit is refused or fails, the
+plugin keeps the lease for the rest of the process. The host may already have
+released its reference, so dropping the lease inside a retry could unload the
+DLL before `OnPlugExit` returns. An owner-thread retry can still destroy the
+dispatcher and release the other resources. Off-thread exit leaves the runtime
+in its current phase. Failed cleanup retains its resources in `Closing`.
+
+The inspected IDE has no proven retry path. Its normal static caller runs
+cleanup after `XRunXCGUI` returns. The private IDE fixture observed init,
+event-11 callbacks, normal exit and unload on the main window's UI thread. This
+establishes only the tested normal path, not retry behavior after failure.
+The C++ backend remains the production default.
 
 ## Isolated loader check
 
@@ -83,12 +91,15 @@ On x64 Windows, run
 `pwsh -File rust\crates\xcmcp-plugin\tests\loader_harness.ps1` from the workspace
 root. It builds a private test DLL, loads it in an isolated process, and calls
 the real `LoadLibraryW` / `FreeLibrary` APIs. The harness creates and destroys
-its own hidden HWND; it does not load or modify the installed IDE plugin. Clean
-init rollback and successful owner-thread exit unload normally. For failed-init
-cleanup, off-thread exit, and shutdown panic, the harness releases the loader's
+its own hidden HWND. An injected lease acquisition failure checks that the
+runtime builder was never called, no dispatcher is live and `FreeLibrary`
+unloads the DLL. Clean init rollback and successful first owner-thread exit
+also unload normally. For failed rollback, off-thread exit, and shutdown
+panic, the harness releases the loader's
 reference first, dispatches an in-DLL callback through the live dispatcher
-window, then retries through `OnPlugExit` on the owner thread. Test-only exports
-exist only in this separate build and are absent from production.
+window, then retries through `OnPlugExit` on the owner thread. It checks that
+the DLL remains loaded after retry and the dispatcher is gone. Only this
+separate build includes the fault injection and test exports.
 
 ## Private IDE evidence
 

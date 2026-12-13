@@ -167,12 +167,22 @@ pub fn create_junction(link: &std::path::Path, target: &std::path::Path) -> Resu
 
     let destination = std::fs::canonicalize(target)
         .map_err(|_| unavailable("Private IDE junction target cannot be resolved"))?;
-    let destination_text = destination.to_string_lossy();
-    if destination_text.starts_with("\\\\") {
+    // canonicalize returns a verbatim path even for a local drive. NT mount
+    // points need a single \??\ prefix, not \??\\\?\C:\... .
+    use std::path::{Component, Prefix};
+    let local = matches!(destination.components().next(), Some(Component::Prefix(prefix))
+        if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)));
+    if !local {
         return Err(unavailable("UNC junction targets are unsupported"));
     }
+    let destination_text = destination
+        .to_str()
+        .ok_or_else(|| unavailable("Invalid IDE path"))?;
+    let destination_text = destination_text
+        .strip_prefix(r"\\?\")
+        .unwrap_or(destination_text);
     let link_wide = nul_terminated_os(link.as_os_str());
-    let destination_wide = nul_terminated_os(destination.as_os_str());
+    let destination_wide = nul_terminated_os(OsStr::new(destination_text));
     // SAFETY: The path is an owned private-session path and must not already exist.
     if unsafe { CreateDirectoryW(link_wide.as_ptr(), std::ptr::null()) } == 0 {
         return Err(unavailable(
@@ -201,6 +211,14 @@ pub fn create_junction(link: &std::path::Path, target: &std::path::Path) -> Resu
     let substitute_wide = substitute.encode_utf16().collect::<Vec<_>>();
     let mut bytes = Vec::new();
     let name_bytes = (substitute_wide.len() + 1 + destination_wide.len()) * 2;
+    if name_bytes + 16 > 16 * 1024 {
+        // SAFETY: This is the handle opened for the new directory above.
+        unsafe { CloseHandle(handle) };
+        return Err(remove_created_directory_after_failure(
+            link,
+            unavailable("Private IDE junction target is too long"),
+        ));
+    }
     let data_length = 8 + name_bytes;
     bytes.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
     bytes.extend_from_slice(&(data_length as u16).to_le_bytes());

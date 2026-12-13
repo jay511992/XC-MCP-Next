@@ -411,7 +411,10 @@ impl PrivateIde {
         while Instant::now() < deadline {
             call.check()?;
             if self.child.pump(100, false)? {
-                return Err(operation("Private IDE exited during startup"));
+                return Err(operation(format!(
+                    "Private IDE exited during startup (0x{:08X})",
+                    self.child.exit_code()
+                )));
             }
             if self.registry.is_dir() {
                 let entries = fs::read_dir(&self.registry)
@@ -976,10 +979,9 @@ fn stage_private_installation(
             let entry = entry.map_err(|_| operation("IDE data entry cannot be read"))?;
             let metadata = fs::symlink_metadata(entry.path())
                 .map_err(|_| operation("IDE data entry cannot be read"))?;
-            if metadata.file_type().is_symlink() {
-                continue;
-            }
-            if metadata.is_dir()
+            // A private host installation already uses junctions for its
+            // shared assets. Follow only these known directory names.
+            if entry.path().is_dir()
                 && shared.iter().any(|name| {
                     entry
                         .file_name()
@@ -3172,6 +3174,62 @@ mod support;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn nested_private_ide_stages_shared_junctions_and_cleans_only_its_links() {
+        use crate::NativeWorkspaceHost;
+        use std::sync::Arc;
+        use xcmcp_core::{Cancellation, ToolContext};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let source = root.join("安装目录");
+        let outer = root.join("xcmcp-native-outer");
+        let child = root.join("xcmcp-native-child");
+        let project = root.join("sample.xcproj");
+        let plugin = root.join("plug_xcmcp.dll");
+        let resource = Path::new("data/XC-Module/共享.txt");
+        fs::create_dir_all(source.join("data/config")).unwrap();
+        fs::create_dir(source.join("data/XC-Module")).unwrap();
+        fs::write(source.join(resource), b"shared").unwrap();
+        fs::write(source.join("data/config/config.config"), "<config/>").unwrap();
+        fs::write(source.join("炫彩IDE.exe"), b"fixture").unwrap();
+        fs::write(&plugin, b"fixture").unwrap();
+
+        let owner = NativeWorkspaceHost::new(Arc::new(support::TestHost {
+            project: String::new(),
+        }));
+        let mut call = Call {
+            arguments: &serde_json::Map::new(),
+            ide: &source,
+            project: Some(&project),
+            dry_run: false,
+            context: &ToolContext {
+                cancellation: &Cancellation::default(),
+                deadline: None,
+            },
+            owner: &owner,
+        };
+        let mut outer_links = Vec::new();
+        stage_private_installation(&call, &outer, &project, &plugin, &mut outer_links).unwrap();
+        call.ide = &outer;
+        let mut child_links = Vec::new();
+        stage_private_installation(&call, &child, &project, &plugin, &mut child_links).unwrap();
+        assert_eq!(child_links, [child.join("data/XC-Module")]);
+        assert_eq!(
+            fs::canonicalize(child.join(resource)).unwrap(),
+            fs::canonicalize(source.join(resource)).unwrap()
+        );
+        assert_eq!(fs::read(child.join(resource)).unwrap(), b"shared");
+        cleanup_private(&child, &child_links).unwrap();
+        assert!(!child.exists());
+        assert_eq!(fs::read(outer.join(resource)).unwrap(), b"shared");
+        cleanup_private(&outer, &outer_links).unwrap();
+        assert!(!outer.exists());
+        assert_eq!(fs::read(source.join(resource)).unwrap(), b"shared");
+        owner.shutdown().unwrap();
+    }
 
     #[cfg(windows)]
     #[test]

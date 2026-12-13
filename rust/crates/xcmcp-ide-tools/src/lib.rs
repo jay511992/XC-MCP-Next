@@ -160,7 +160,7 @@ impl LiveTools {
             "xc_reset_parse_count" => self.reset_parse_count(context),
             "xc_get_dialogs" => self.dialogs(arguments, context),
             "xc_probe_cmd" => Err(host_unavailable(
-                "xc_probe_cmd is disabled: types 20/21 enqueue plugin callbacks 13/14; type 21 dereferences the C++ tool's null UTF-16 payload when the IDE queue is active, and type 20 also forwards a null payload. These calls can crash the IDE or trigger installed plugin handlers; no replacement payload or target callback behavior is validated",
+                "xc_probe_cmd execution is disabled; allow_unsafe and confirm do not enable it. Static inspection confirms types 20/21 enqueue plugin callbacks 13/14; type 21 dereferences the C++ tool's null UTF-16 payload when the IDE queue is active, and type 20 also forwards null. Other command IDs lack a validated safe call contract",
             )),
             "xc_server" => self.server_action(arguments, context),
             "xc_get_project" => {
@@ -1897,22 +1897,10 @@ fn preflight_probe(arguments: &Map<String, Value>) -> Option<Value> {
             "cmd_id 必须在 1..21 之间（对应 funSet 的 type 编号）",
         ));
     }
-    let safe = matches!(id, 20 | 21);
-    let allow = arguments.get("allow_unsafe").is_some_and(cpp_bool);
-    if !safe && !allow {
-        return Some(
-            json!({"ok":false,"cmd_id":id,"error":"该 cmd_id 未经验证，可能使 IDE 崩溃","hint":"确认风险后同时传 allow_unsafe=true 与 confirm=I-UNDERSTAND-THE-RISK","verified_ids":"20, 21"}),
-        );
-    }
-    let confirm = arguments
-        .get("confirm")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if !safe && confirm != "I-UNDERSTAND-THE-RISK" {
-        return Some(
-            json!({"ok":false,"cmd_id":id,"error":"allow_unsafe 已给但缺少二次确认","hint":"请同时传 confirm=I-UNDERSTAND-THE-RISK"}),
-        );
-    }
+    // Keep the legacy fields in the published schema and accept them as input,
+    // but never let a confirmation flag enable this disabled operation.
+    let _legacy_allow_unsafe = arguments.get("allow_unsafe");
+    let _legacy_confirmation = arguments.get("confirm");
     None
 }
 
@@ -3211,27 +3199,46 @@ mod tests {
     }
     #[test]
     fn probe_preflight_blocks_unverified_calls_before_host_dispatch() {
-        let arguments = serde_json::from_value(json!({"cmd_id":4})).unwrap();
-        let error = preflight_probe(&arguments).unwrap();
-        assert_eq!(error["ok"], false);
-        assert_eq!(error["cmd_id"], 4);
-        assert_eq!(error["verified_ids"], "20, 21");
-        let confirmed = serde_json::from_value(
+        for arguments in [
+            json!({"cmd_id":4}),
             json!({"cmd_id":4,"allow_unsafe":true,"confirm":"I-UNDERSTAND-THE-RISK"}),
-        )
-        .unwrap();
-        assert!(preflight_probe(&confirmed).is_none());
+            json!({"cmd_id":20}),
+            json!({"cmd_id":21,"allow_unsafe":"true"}),
+        ] {
+            let arguments = serde_json::from_value(arguments).unwrap();
+            assert!(preflight_probe(&arguments).is_none());
+        }
 
-        let string_boolean = serde_json::from_value(json!({
-            "cmd_id": 4,
-            "allow_unsafe": "true",
-            "confirm": "I-UNDERSTAND-THE-RISK"
-        }))
-        .unwrap();
+        let invalid = serde_json::from_value(json!({"cmd_id":22})).unwrap();
         assert_eq!(
-            preflight_probe(&string_boolean).unwrap()["verified_ids"],
-            "20, 21"
+            preflight_probe(&invalid).unwrap()["error"],
+            "cmd_id 必须在 1..21 之间（对应 funSet 的 type 编号）"
         );
+    }
+
+    #[test]
+    fn probe_confirmation_fields_never_enable_the_disabled_route() {
+        let tools = LiveTools::new();
+        let cancellation = xcmcp_core::Cancellation::default();
+        let context = ToolContext {
+            cancellation: &cancellation,
+            deadline: None,
+        };
+        let error = tools
+            .call_json(
+                "xc_probe_cmd",
+                r#"{"cmd_id":20,"arg0":123,"allow_unsafe":true,"confirm":"I-UNDERSTAND-THE-RISK"}"#,
+                &context,
+            )
+            .unwrap_err();
+
+        assert_eq!(error.kind, ErrorKind::HostUnavailable);
+        assert!(error.message.contains("execution is disabled"));
+        assert!(error
+            .message
+            .contains("allow_unsafe and confirm do not enable it"));
+        assert!(error.message.contains("callbacks 13/14"));
+        assert!(error.message.contains("null UTF-16 payload"));
     }
 
     #[test]

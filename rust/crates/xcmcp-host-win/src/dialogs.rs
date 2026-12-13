@@ -252,6 +252,7 @@ pub(crate) mod win32 {
     struct XcgApi {
         module: usize,
         from_hwnd: usize,
+        is_handle: usize,
         type_of: usize,
         base: usize,
         extended: usize,
@@ -277,6 +278,7 @@ pub(crate) mod win32 {
             let mut api = Self {
                 module: module as usize,
                 from_hwnd: export(module, "XC_hWindowFromHWnd")?,
+                is_handle: export(module, "XC_IsHELE")?,
                 type_of: export(module, "XObj_GetType")?,
                 base: export(module, "XObj_GetTypeBase")?,
                 extended: export(module, "XObj_GetTypeEx")?,
@@ -298,6 +300,7 @@ pub(crate) mod win32 {
 
         fn base_available(self) -> bool {
             self.from_hwnd != 0
+                && self.is_handle != 0
                 && self.type_of != 0
                 && self.base != 0
                 && self.extended != 0
@@ -310,8 +313,13 @@ pub(crate) mod win32 {
                 && self.shape_text != 0
         }
 
-        fn object_index(self, object: usize, registry: &XcgRegistry) -> Option<usize> {
-            registry.object_index(object)
+        fn is_valid_handle(self, object: usize) -> bool {
+            type Fn = unsafe extern "system" fn(*mut c_void) -> Bool;
+            // SAFETY: `XC_IsHELE` is the public XCGUI handle validator. Values
+            // passed here are returned by the same loaded library's window or
+            // child-enumeration APIs, not accepted from an untrusted caller.
+            (unsafe { std::mem::transmute::<usize, Fn>(self.is_handle)(object as *mut c_void) })
+                != FALSE
         }
 
         unsafe fn window_object_from_hwnd(self, window: Hwnd) -> usize {
@@ -323,19 +331,19 @@ pub(crate) mod win32 {
 
         unsafe fn type_of(self, object: usize) -> i32 {
             type Fn = unsafe extern "system" fn(*mut c_void) -> i32;
-            // SAFETY: `object_index` checks XCGUI's live handle range first.
+            // SAFETY: Callers first validate the handle with XC_IsHELE.
             unsafe { std::mem::transmute::<usize, Fn>(self.type_of)(object as *mut c_void) }
         }
 
         unsafe fn base_of(self, object: usize) -> i32 {
             type Fn = unsafe extern "system" fn(*mut c_void) -> i32;
-            // SAFETY: `object_index` checks XCGUI's live handle range first.
+            // SAFETY: Callers first validate the handle with XC_IsHELE.
             unsafe { std::mem::transmute::<usize, Fn>(self.base)(object as *mut c_void) }
         }
 
         unsafe fn extended_of(self, object: usize) -> i32 {
             type Fn = unsafe extern "system" fn(*mut c_void) -> i32;
-            // SAFETY: `object_index` checks XCGUI's live handle range first.
+            // SAFETY: Callers first validate the handle with XC_IsHELE.
             unsafe { std::mem::transmute::<usize, Fn>(self.extended)(object as *mut c_void) }
         }
 
@@ -371,7 +379,7 @@ pub(crate) mod win32 {
 
         unsafe fn is_shown(self, object: usize) -> bool {
             type Fn = unsafe extern "system" fn(*mut c_void) -> Bool;
-            // SAFETY: `object_index` checks XCGUI's live handle range first.
+            // SAFETY: Callers first validate the handle with XC_IsHELE.
             unsafe { std::mem::transmute::<usize, Fn>(self.shown)(object as *mut c_void) != FALSE }
         }
 
@@ -821,6 +829,16 @@ pub(crate) mod win32 {
                 ..Inspection::default()
             };
         };
+        inspect_xcg_with(window, limit, deadline, api, xcg_message_adapter(api))
+    }
+
+    fn inspect_xcg_with(
+        window: &Window,
+        limit: usize,
+        deadline: Instant,
+        api: XcgApi,
+        message_adapter: Option<XcgMessageAdapter>,
+    ) -> Inspection {
         if !api.base_available() {
             return Inspection {
                 matched: true,
@@ -828,27 +846,20 @@ pub(crate) mod win32 {
                 ..Inspection::default()
             };
         }
-        let Some(registry) = XcgRegistry::load(api) else {
-            return Inspection {
-                matched: true,
-                error: Some("child_read_failed".into()),
-                ..Inspection::default()
-            };
-        };
-        // SAFETY: `XC_hWindowFromHWnd` is the measured HWND-to-XCGUI-handle
+        // SAFETY: `XC_hWindowFromHWnd` is the measured HWND-to-XCGUI-window
         // conversion; the HWND was validated as a same-process popup.
         let root = unsafe { api.window_object_from_hwnd(window.hwnd as Hwnd) };
         if root == 0 {
             return Inspection::default();
         }
-        if api.object_index(root, &registry).is_none() {
+        if !api.is_valid_handle(root) {
             return Inspection {
                 matched: true,
                 error: Some("child_read_failed".into()),
                 ..Inspection::default()
             };
         }
-        // SAFETY: `root` is within the exact XCGUI handle registry bounds.
+        // SAFETY: `root` was returned by XCGUI's public HWND conversion API.
         let root_type = unsafe { api.type_of(root) };
         // SAFETY: The popup owner query is a documented Win32 operation.
         let owner = unsafe { GetWindow(window.hwnd as Hwnd, GW_OWNER) };
@@ -888,7 +899,7 @@ pub(crate) mod win32 {
         for index in (0..count).rev() {
             // SAFETY: `index` is below the checked child count.
             let node = unsafe { api.window_child(root, index) };
-            if node == 0 || api.object_index(node, &registry).is_none() {
+            if node == 0 || !api.is_valid_handle(node) {
                 out.error = Some("child_read_failed".into());
                 return out;
             }
@@ -909,7 +920,7 @@ pub(crate) mod win32 {
                 out.error = Some("node_limit".into());
                 return out;
             }
-            // SAFETY: Each child handle was checked against the XCGUI registry.
+            // SAFETY: Each child handle passed XCGUI's public XC_IsHELE check.
             if !unsafe { api.is_shown(node) } {
                 continue;
             }
@@ -981,7 +992,7 @@ pub(crate) mod win32 {
                 }
                 for index in (0..children).rev() {
                     let child = unsafe { api.element_child(node, index) };
-                    if child == 0 || api.object_index(child, &registry).is_none() {
+                    if child == 0 || !api.is_valid_handle(child) {
                         out.error = Some("child_read_failed".into());
                         return out;
                     }
@@ -994,9 +1005,10 @@ pub(crate) mod win32 {
             return out;
         }
         if out.text.is_empty() {
-            let message_adapter = xcg_message_adapter(api);
-            let body =
-                message_adapter.and_then(|adapter| adapter.read(api, registry, window, root));
+            let body = message_adapter.and_then(|adapter| {
+                let registry = XcgRegistry::load(api)?;
+                adapter.read(api, registry, window, root)
+            });
             if let Some(body) = body {
                 let (body, truncated) = trim_string(&body, limit);
                 out.text = body;
@@ -1362,28 +1374,146 @@ pub(crate) mod win32 {
             assert!(XcgRegistry::from_values(13, 12, 0x4000).is_none());
         }
 
-        #[test]
-        fn public_registry_checks_do_not_depend_on_private_message_layout() {
-            let registry = XcgRegistry::from_values(1, 8, 0x1000).unwrap();
-            let api = XcgApi {
-                module: 0,
-                from_hwnd: 0,
-                type_of: 0,
-                base: 0,
-                extended: 0,
-                window_count: 0,
-                window_child: 0,
-                element_count: 0,
-                element_child: 0,
-                shown: 0,
-                title: 0,
-                shape_text: 0,
-                read_only: 0,
-                edit_text: 0,
-            };
+        static FAKE_PUBLIC_TEXT_AVAILABLE: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(true);
 
-            assert_eq!(api.object_index(3, &registry), Some(3));
+        unsafe extern "system" fn fake_window_from_hwnd(_: Hwnd) -> *mut c_void {
+            1usize as *mut c_void
+        }
+
+        unsafe extern "system" fn fake_is_handle(handle: *mut c_void) -> Bool {
+            i32::from(matches!(handle as usize, 1..=3))
+        }
+
+        unsafe extern "system" fn fake_type(handle: *mut c_void) -> i32 {
+            match handle as usize {
+                1 => 2,
+                2 => {
+                    if FAKE_PUBLIC_TEXT_AVAILABLE.load(std::sync::atomic::Ordering::Acquire) {
+                        62
+                    } else {
+                        0
+                    }
+                }
+                3 => 22,
+                _ => -1,
+            }
+        }
+
+        unsafe extern "system" fn fake_base(_: *mut c_void) -> i32 {
+            0
+        }
+
+        unsafe extern "system" fn fake_extended(_: *mut c_void) -> i32 {
+            0
+        }
+
+        unsafe extern "system" fn fake_window_child(_: *mut c_void, index: i32) -> *mut c_void {
+            match index {
+                0 => 2usize as *mut c_void,
+                1 => 3usize as *mut c_void,
+                _ => std::ptr::null_mut(),
+            }
+        }
+
+        unsafe extern "system" fn fake_child_count(_: *mut c_void) -> i32 {
+            2
+        }
+
+        unsafe extern "system" fn fake_element_count(_: *mut c_void) -> i32 {
+            0
+        }
+
+        unsafe extern "system" fn fake_element_child(_: *mut c_void, _: i32) -> *mut c_void {
+            std::ptr::null_mut()
+        }
+
+        unsafe extern "system" fn fake_shown(_: *mut c_void) -> Bool {
+            TRUE
+        }
+
+        unsafe extern "system" fn fake_title(_: *mut c_void) -> *const u16 {
+            static TITLE: [u16; 12] = [80, 117, 98, 108, 105, 99, 32, 112, 114, 111, 109, 0];
+            TITLE.as_ptr()
+        }
+
+        unsafe extern "system" fn fake_shape_text(_: *mut c_void) -> *const u16 {
+            static BODY: [u16; 17] = [
+                80, 117, 98, 108, 105, 99, 32, 98, 111, 100, 121, 32, 116, 101, 120, 116, 0,
+            ];
+            if FAKE_PUBLIC_TEXT_AVAILABLE.load(std::sync::atomic::Ordering::Acquire) {
+                BODY.as_ptr()
+            } else {
+                std::ptr::null()
+            }
+        }
+
+        unsafe extern "system" fn fake_read_only(_: *mut c_void) -> Bool {
+            TRUE
+        }
+
+        unsafe extern "system" fn fake_edit_text(_: *mut c_void) -> *const u16 {
+            std::ptr::null()
+        }
+
+        fn fake_xcg_api() -> XcgApi {
+            XcgApi {
+                module: 0,
+                from_hwnd: fake_window_from_hwnd as *const () as usize,
+                is_handle: fake_is_handle as *const () as usize,
+                type_of: fake_type as *const () as usize,
+                base: fake_base as *const () as usize,
+                extended: fake_extended as *const () as usize,
+                window_count: fake_child_count as *const () as usize,
+                window_child: fake_window_child as *const () as usize,
+                element_count: fake_element_count as *const () as usize,
+                element_child: fake_element_child as *const () as usize,
+                shown: fake_shown as *const () as usize,
+                title: fake_title as *const () as usize,
+                shape_text: fake_shape_text as *const () as usize,
+                read_only: fake_read_only as *const () as usize,
+                edit_text: fake_edit_text as *const () as usize,
+            }
+        }
+
+        #[test]
+        fn public_controls_are_read_when_private_xmsg_layout_is_unavailable() {
+            let window = Window {
+                hwnd: 1,
+                thread: unsafe { GetCurrentThreadId() },
+                class_name: wide_null("XCGUI fixture"),
+            };
+            let api = fake_xcg_api();
             assert!(XcgMessageAdapter::load(api).is_none());
+
+            FAKE_PUBLIC_TEXT_AVAILABLE.store(true, std::sync::atomic::Ordering::Release);
+            let public_text = inspect_xcg_with(
+                &window,
+                128,
+                Instant::now() + std::time::Duration::from_secs(1),
+                api,
+                None,
+            );
+            assert!(
+                public_text.error.is_none(),
+                "unexpected public inspection error: {:?}",
+                public_text.error
+            );
+            assert_eq!(public_text.title, "Public prom");
+            assert_eq!(public_text.text, "Public body text");
+
+            FAKE_PUBLIC_TEXT_AVAILABLE.store(false, std::sync::atomic::Ordering::Release);
+            let private_body = inspect_xcg_with(
+                &window,
+                128,
+                Instant::now() + std::time::Duration::from_secs(1),
+                api,
+                None,
+            );
+            assert_eq!(
+                private_body.error.as_deref(),
+                Some("xcgui_layout_unverified")
+            );
         }
 
         #[test]

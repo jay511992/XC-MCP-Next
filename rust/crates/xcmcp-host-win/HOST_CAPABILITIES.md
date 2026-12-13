@@ -52,17 +52,17 @@ The measured IDE ABI identifies `OnExitPlug`/`OnPlugExit`, but neither
 `doc/abi.md` nor the checked-in exit-entry source establishes that the host
 invokes them on the UI thread. Static inspection of the local IDE build
 (`ts=69DB26DC,image=597000`) found its loader ignores an exit callback result
-and calls `FreeLibrary` immediately. The Rust plugin takes one additional
-module reference when exit cleanup fails or failed initialization still owns
-resources, keeping dispatcher and worker code resident after a loader releases
-its reference. The isolated loaded-DLL harness confirms the production
-`OnPlugExit` entrypoint can retry cleanup on the owner thread; the inspected IDE
-has no proven second-call path. Without that retry, resources remain in
-`Closing`. The failure-only module reference stays pinned until process exit,
-even after a retry succeeds, because code cannot safely unload its module while
-the cleanup callback is still returning. A clean first-call owner-thread exit
-does not take the pin. The static `FreeLibrary` evidence describes the inspected
-C++ IDE exit path, not its handling of failed initialization.
+and calls `FreeLibrary` immediately. The Rust plugin acquires a `ModuleLease`
+before runtime construction. Failure to acquire it stops initialization before
+dispatcher creation. Clean initialization rollback or a successful first exit
+releases this extra reference while the host still owns the DLL. A refused or
+failed exit or unsuccessful rollback keeps the lease until process exit. Even
+if cleanup succeeds on retry, releasing the last reference inside the callback
+could unload the code that is still returning.
+
+The isolated loaded-DLL harness exercises immediate loader release after both
+failed initialization and exit. It confirms that `OnPlugExit` can retry cleanup
+on the owner thread. The inspected IDE has no proven second-call path.
 The normal direct caller path is after `XRunXCGUI` returns, but runtime init and
 exit thread IDs have not been measured. Do not enable production replacement
 until controlled IDE acceptance records those IDs and confirms successful

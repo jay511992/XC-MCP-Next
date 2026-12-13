@@ -21,7 +21,7 @@ public static class XcmcpLoaderHarness
     private delegate int DispatcherAlive();
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate ulong CallbackCalls();
+    private delegate ulong Counter();
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Point
@@ -115,6 +115,7 @@ public static class XcmcpLoaderHarness
 
         try
         {
+            RunPreAcquisitionFailure(sourceDll, casesDirectory, mainWindow);
             RunCleanInitCase(sourceDll, casesDirectory, mainWindow, "init_panic", 1);
             RunCleanInitCase(sourceDll, casesDirectory, mainWindow, "init_failure", 2);
             RunFailedInitCase(sourceDll, casesDirectory, mainWindow, "init_failure_teardown_failure", 3);
@@ -129,6 +130,25 @@ public static class XcmcpLoaderHarness
         }
     }
 
+    private static void RunPreAcquisitionFailure(
+        string sourceDll,
+        string casesDirectory,
+        IntPtr mainWindow)
+    {
+        const string name = "plug_xcmcp_pre_acquisition_failure.dll";
+        IntPtr module = LoadCase(sourceDll, casesDirectory, name);
+        Require(Resolve<Init>(module, "xcmcp_loader_test_init")(mainWindow, 5) == 0,
+            "pre-acquisition failure should return initialization failure.");
+        Require(Resolve<Counter>(module, "xcmcp_loader_test_build_calls")() == 0,
+            "runtime builder ran without an owned module reference.");
+        Require(Resolve<DispatcherAlive>(module, "xcmcp_loader_test_dispatcher_alive")() == 0,
+            "pre-acquisition failure left a live dispatcher.");
+        Require(FreeLibrary(module) != 0, "pre-acquisition failure FreeLibrary failed.");
+        Require(GetModuleHandleW(name) == IntPtr.Zero,
+            "pre-acquisition failure left the module loaded after clean rollback.");
+        Console.WriteLine("pre-acquisition failure: lease acquisition failed before dispatcher creation and FreeLibrary unloaded the DLL safely.");
+    }
+
     private static void RunCleanInitCase(
         string sourceDll,
         string casesDirectory,
@@ -140,6 +160,8 @@ public static class XcmcpLoaderHarness
         IntPtr module = LoadCase(sourceDll, casesDirectory, name);
         int initialized = Resolve<Init>(module, "xcmcp_loader_test_init")(mainWindow, fault);
         Require(initialized == 0, caseName + " should return initialization failure.");
+        Require(Resolve<Counter>(module, "xcmcp_loader_test_build_calls")() == 1,
+            caseName + " did not reach the runtime builder.");
         Require(FreeLibrary(module) != 0, caseName + " FreeLibrary failed.");
         Require(GetModuleHandleW(name) == IntPtr.Zero, caseName + " left the module loaded after clean rollback.");
         Console.WriteLine(caseName + ": dispatcher was created, cleanup completed, and FreeLibrary unloaded the DLL.");
@@ -161,9 +183,8 @@ public static class XcmcpLoaderHarness
         AssertOwnedDispatcherWorks(module, "failed init " + caseName);
         Require(Resolve<Exit>(module, "OnPlugExit")() == 1,
             caseName + " could not retry cleanup with its retained resources.");
-        Require(Resolve<DispatcherAlive>(module, "xcmcp_loader_test_dispatcher_alive")() == 0,
-            caseName + " left its dispatcher window alive after successful retry.");
-        Console.WriteLine(caseName + ": dispatcher cleanup failed after creation; the DLL pin and owned callback survived FreeLibrary, then owner-thread retry cleaned up.");
+        AssertRetryCompleted(module, name);
+        Console.WriteLine(caseName + ": the DLL lease and owned callback survived FreeLibrary, then owner-thread retry cleaned up.");
     }
 
     private static void RunSuccessfulExit(string sourceDll, string casesDirectory, IntPtr mainWindow)
@@ -172,6 +193,8 @@ public static class XcmcpLoaderHarness
         IntPtr module = LoadCase(sourceDll, casesDirectory, name);
         Require(Resolve<Init>(module, "xcmcp_loader_test_init")(mainWindow, 0) == 1,
             "successful-exit initialization failed.");
+        Require(Resolve<Counter>(module, "xcmcp_loader_test_build_calls")() == 1,
+            "successful initialization should run the builder exactly once.");
         Require(Resolve<Exit>(module, "OnPlugExit")() == 1,
             "owner-thread exit should finish dispatcher cleanup successfully.");
         Require(FreeLibrary(module) != 0, "successful-exit FreeLibrary failed.");
@@ -197,8 +220,7 @@ public static class XcmcpLoaderHarness
         AssertOwnedDispatcherWorks(module, "off-thread exit");
         Require(exit() == 1,
             "owner-thread retry failed after off-thread exit.");
-        Require(Resolve<DispatcherAlive>(module, "xcmcp_loader_test_dispatcher_alive")() == 0,
-            "owner-thread retry did not destroy the retained dispatcher window.");
+        AssertRetryCompleted(module, name);
         Console.WriteLine("off-thread exit: loader FreeLibrary released its reference; the retained DLL and owned dispatcher callback remained callable until owner-thread retry.");
     }
 
@@ -217,16 +239,23 @@ public static class XcmcpLoaderHarness
         AssertOwnedDispatcherWorks(module, "shutdown panic");
         Require(Resolve<Exit>(module, "OnPlugExit")() == 1,
             "shutdown-panic resources were not retained for owner-thread retry.");
-        Require(Resolve<DispatcherAlive>(module, "xcmcp_loader_test_dispatcher_alive")() == 0,
-            "shutdown-panic retry did not destroy the retained dispatcher window.");
+        AssertRetryCompleted(module, name);
         Console.WriteLine("shutdown panic: RuntimeResources remained owned after manager removal, the DLL's window callback and owned dispatcher stayed callable after FreeLibrary, and owner-thread retry completed cleanup.");
+    }
+
+    private static void AssertRetryCompleted(IntPtr module, string name)
+    {
+        Require(GetModuleHandleW(name) == module,
+            name + " released its last reference inside the retry callback.");
+        Require(Resolve<DispatcherAlive>(module, "xcmcp_loader_test_dispatcher_alive")() == 0,
+            name + " retained its dispatcher after owner-thread cleanup.");
     }
 
     private static void AssertOwnedDispatcherWorks(IntPtr module, string scenario)
     {
         Require(Resolve<DispatcherAlive>(module, "xcmcp_loader_test_dispatcher_alive")() == 1,
             scenario + " lost its owned dispatcher window/WndProc callback.");
-        CallbackCalls getCalls = Resolve<CallbackCalls>(module, "xcmcp_loader_test_callback_calls");
+        Counter getCalls = Resolve<Counter>(module, "xcmcp_loader_test_callback_calls");
         ulong callsBefore = getCalls();
         DispatchOwnedCallback callback =
             Resolve<DispatchOwnedCallback>(module, "xcmcp_loader_test_dispatch_owned_callback");

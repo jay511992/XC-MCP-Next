@@ -53,8 +53,9 @@ pub trait WorkspaceHost: Send + Sync {
     ) -> Result<Value, ToolError>;
 }
 
-/// Safe default while the IDE/process adapter is not composed into the plugin.
-/// This deliberately reports unavailable rather than simulating success.
+/// Explicit fail-closed adapter for callers that do not provide a host.
+/// The production plugin composes `NativeWorkspaceHost`; this remains useful
+/// for offline consumers and tests that must not claim host-backed success.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HostUnavailableWorkspaceHost;
 

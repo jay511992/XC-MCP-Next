@@ -50,7 +50,7 @@ BOOL __stdcall XEdit_SetCurPosEx(HELE hEle, int iRow, int iCol);
 int  __stdcall XEdit_GetLengthRow(HELE hEle, int iRow);
 BOOL __stdcall XEdit_InsertText(HELE hEle, int iRow, int iCol, const wchar_t* pText);
 BOOL __stdcall XEdit_AddText(HELE hEle, const wchar_t* pText);
-BOOL __stdcall XEdit_AddTextUser(HELE hEle, const wchar_t* pText);
+void __stdcall XEdit_AddTextUser(HELE hEle, const wchar_t* pText);
 BOOL __stdcall XEdit_SelectAll(HELE hEle);
 BOOL __stdcall XEdit_Undo(HELE hEle);
 BOOL __stdcall XEdit_Redo(HELE hEle);

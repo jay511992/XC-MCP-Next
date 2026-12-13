@@ -31,6 +31,7 @@ struct Queue {
     stats: LogPaneStats,
     closing: bool,
     posted: bool,
+    show_pending: bool,
 }
 
 impl Queue {
@@ -60,7 +61,9 @@ impl Queue {
 
 /// Explicit lifecycle owner of the native MCP pane notification window.
 ///
-/// Call `shutdown` on the initialization thread before unloading the DLL.
+/// Retain the owner returned by `prepare` before calling `install`, including
+/// when installation fails. Call `shutdown` on the initialization thread
+/// before unloading the DLL.
 /// A failed shutdown leaves ownership intact and requires module residency.
 pub struct McpLogPane {
     #[cfg(windows)]
@@ -68,13 +71,28 @@ pub struct McpLogPane {
 }
 
 impl McpLogPane {
-    /// Register event 11 during initialization, before the host creates panes.
-    /// Unsupported private callback-retirement layouts are refused before any
-    /// callback is registered or any window is created.
-    pub fn install(host: &HostHandles) -> Result<Self, ToolError> {
+    /// Validate the host and resolve APIs without creating Windows resources
+    /// or registering a callback. Store this owner in the plugin's lifecycle
+    /// guard before calling `install`.
+    pub fn prepare(host: &HostHandles) -> Result<Self, ToolError> {
         #[cfg(windows)]
         {
-            native::install(host).map(|inner| Self { inner })
+            native::prepare(host).map(|inner| Self { inner })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = host;
+            Err(host_unavailable("The MCP output pane requires Windows"))
+        }
+    }
+
+    /// Create the notification window and register event 11 during init,
+    /// before the host creates panes. On error, this owner still owns any
+    /// partial class/window/callback state: call `shutdown` before dropping it.
+    pub fn install(&self, host: &HostHandles) -> Result<(), ToolError> {
+        #[cfg(windows)]
+        {
+            native::install(&self.inner, host)
         }
         #[cfg(not(windows))]
         {
@@ -178,14 +196,13 @@ mod native {
     struct View {
         pane: usize,
         edit: usize,
-        show: bool,
     }
 
     trait PaneApi: Send + Sync {
         fn create(&self, main: usize) -> Result<View, ToolError>;
         fn valid(&self, view: View) -> bool;
         fn show(&self, view: View);
-        fn append(&self, view: View, text: &str) -> bool;
+        fn append(&self, view: View, text: &str);
         fn trim(&self, view: View) -> (i32, bool);
     }
 
@@ -196,6 +213,7 @@ mod native {
         module: usize,
         class_registered: AtomicBool,
         window_owns_arc: AtomicBool,
+        binding_attempted: AtomicBool,
         callbacks: AtomicUsize,
         view: Mutex<Option<View>>,
         api: Box<dyn PaneApi>,
@@ -204,7 +222,11 @@ mod native {
 
     impl Inner {
         pub(super) fn schedule(&self, queue: &mut Queue) {
-            if queue.closing || queue.posted || !queue.stats.pane || queue.pending.is_empty() {
+            if queue.closing
+                || queue.posted
+                || !queue.stats.pane
+                || (queue.pending.is_empty() && !queue.show_pending)
+            {
                 return;
             }
             let window = self.window.load(Ordering::Acquire);
@@ -244,27 +266,25 @@ mod native {
                 queue.stats.pane = false;
                 queue.stats.visible = false;
                 queue.stats.rows = 0;
+                queue.show_pending = false;
                 return;
             }
-            let lines = lock(&self.queue).take_batch();
-            if current.show {
+            let mut queue = lock(&self.queue);
+            let lines = queue.take_batch();
+            let show = std::mem::take(&mut queue.show_pending);
+            drop(queue);
+            if show {
                 self.api.show(*current);
-                current.show = false;
             }
-            let mut appended = 0;
             for line in &lines {
-                if self.api.append(*current, line) {
-                    appended += 1;
-                }
+                self.api.append(*current, line);
             }
             let (rows, visible) = self.api.trim(*current);
             drop(view);
             let mut queue = lock(&self.queue);
-            queue.stats.lines = queue.stats.lines.saturating_add(appended);
-            queue.stats.dropped = queue
-                .stats
-                .dropped
-                .saturating_add(lines.len() as u64 - appended);
+            // XEdit_AddTextUser returns void. Like the C++ pane, count the
+            // synchronous UI append calls that returned, not a fabricated BOOL.
+            queue.stats.lines = queue.stats.lines.saturating_add(lines.len() as u64);
             queue.stats.rows = rows;
             queue.stats.visible = visible;
             self.schedule(&mut queue);
@@ -288,6 +308,7 @@ mod native {
             drop(view);
             let mut queue = lock(&self.queue);
             queue.stats.pane = true;
+            queue.show_pending = true;
             // Post, rather than flush inline: the host still has to adopt v[1].
             self.schedule(&mut queue);
             Ok(created.pane)
@@ -337,13 +358,40 @@ mod native {
         0
     }
 
-    pub(super) fn install(host: &HostHandles) -> Result<Arc<Inner>, ToolError> {
+    fn check_host_thread(host: &HostHandles) -> Result<(), ToolError> {
         let main = host.main_window()?;
         // SAFETY: main_window has validated this same-process HWND. This
         // owner needs the window's UI thread, not merely the init caller.
         if unsafe { GetWindowThreadProcessId(main, std::ptr::null_mut()) } != current_thread() {
             return Err(host_unavailable(
                 "MCP pane installation requires the IDE UI thread",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare(host: &HostHandles) -> Result<Arc<Inner>, ToolError> {
+        check_host_thread(host)?;
+        let image = checked_host_image()?;
+        if callback_list_contains(image, on_host_event as *const () as usize)? {
+            return Err(host_unavailable(
+                "The MCP create-view callback is already registered",
+            ));
+        }
+        prepare_owner(
+            Box::new(XcguiApi::load()?),
+            Box::new(move || {
+                callback_list_contains(image, on_host_event as *const () as usize)
+                    .map(|present| !present)
+            }),
+        )
+    }
+
+    pub(super) fn install(inner: &Arc<Inner>, host: &HostHandles) -> Result<(), ToolError> {
+        check_host_thread(host)?;
+        if current_thread() != inner.owner || lock(&inner.queue).closing {
+            return Err(host_unavailable(
+                "MCP pane installation requires its active owner",
             ));
         }
         let _host_call = host
@@ -353,32 +401,45 @@ mod native {
         if !host.active.load(Ordering::Acquire) {
             return Err(host_unavailable("IDE host is shutting down"));
         }
-        let image = checked_host_image()?;
-        let _ = callback_list_contains(image, on_host_event as *const () as usize)?;
-        let api = Box::new(XcguiApi::load()?);
+        if inner.binding_attempted.load(Ordering::Acquire) {
+            return Err(host_unavailable(
+                "MCP pane registration was already attempted; shut down this owner first",
+            ));
+        }
+        if !(inner.callback_retired)()? {
+            return Err(host_unavailable(
+                "The MCP create-view callback is already registered",
+            ));
+        }
         let mut current = lock(active());
         if current.upgrade().is_some() {
             return Err(host_unavailable("The MCP output pane is already installed"));
         }
-        let inner = create_owner(
-            api,
-            Box::new(move || {
-                callback_list_contains(image, on_host_event as *const () as usize)
-                    .map(|present| !present)
-            }),
-        )?;
-        *current = Arc::downgrade(&inner);
+        create_window(inner, -3isize as *mut c_void)?;
+        *current = Arc::downgrade(inner);
         drop(current);
-        let mut event = Data::zeroed(SET_BIND_EVENT, 0);
-        event.v[0] = on_host_event as *const () as *mut c_void;
-        // SAFETY: This is the measured init-time event registration. It has no
-        // success return contract. Publish ownership before this synchronous
-        // call; no fallible operation follows callback registration.
-        unsafe { boundary::invoke(host.fun_set, &mut event) };
-        Ok(inner)
+        bind_callback(inner, |event| {
+            // SAFETY: The caller holds the checked host's call lock. This is
+            // the measured synchronous init-time registration, with no reliable
+            // return value. The lifecycle owner already retains partial state.
+            unsafe { boundary::invoke(host.fun_set, event) };
+        })
     }
 
-    fn create_owner(
+    fn bind_callback(inner: &Inner, bind: impl FnOnce(&mut Data)) -> Result<(), ToolError> {
+        let mut event = Data::zeroed(SET_BIND_EVENT, 0);
+        event.v[0] = on_host_event as *const () as *mut c_void;
+        inner.binding_attempted.store(true, Ordering::Release);
+        bind(&mut event);
+        if (inner.callback_retired)()? {
+            return Err(host_unavailable(
+                "IDE did not register the MCP create-view callback",
+            ));
+        }
+        Ok(())
+    }
+
+    fn prepare_owner(
         api: Box<dyn PaneApi>,
         retired: Box<dyn Fn() -> Result<bool, ToolError> + Send + Sync>,
     ) -> Result<Arc<Inner>, ToolError> {
@@ -387,6 +448,23 @@ mod native {
         if unsafe { GetModuleHandleExW(6, window_proc as *const () as _, &mut module) } == 0 {
             return Err(host_unavailable("MCP pane module is unavailable"));
         }
+        Ok(Arc::new(Inner {
+            queue: Mutex::new(Queue::default()),
+            owner: current_thread(),
+            window: AtomicUsize::new(0),
+            module: module as usize,
+            class_registered: AtomicBool::new(false),
+            window_owns_arc: AtomicBool::new(false),
+            binding_attempted: AtomicBool::new(false),
+            callbacks: AtomicUsize::new(0),
+            view: Mutex::new(None),
+            api,
+            callback_retired: retired,
+        }))
+    }
+
+    fn create_window(inner: &Arc<Inner>, parent: *mut c_void) -> Result<(), ToolError> {
+        let module = inner.module as *mut c_void;
         let name = wide(CLASS_NAME);
         let class = WindowClass {
             style: 0,
@@ -400,25 +478,20 @@ mod native {
             menu: std::ptr::null(),
             name: name.as_ptr(),
         };
-        // SAFETY: Class strings and procedure are valid for registration.
-        if unsafe { RegisterClassW(&class) } == 0 {
-            return Err(host_unavailable(
-                "MCP pane notification class could not be registered",
-            ));
+        if !inner.class_registered.load(Ordering::Acquire) {
+            // SAFETY: Class strings and procedure are valid for registration.
+            if unsafe { RegisterClassW(&class) } == 0 {
+                return Err(host_unavailable(
+                    "MCP pane notification class could not be registered",
+                ));
+            }
+            inner.class_registered.store(true, Ordering::Release);
         }
-        let inner = Arc::new(Inner {
-            queue: Mutex::new(Queue::default()),
-            owner: current_thread(),
-            window: AtomicUsize::new(0),
-            module: module as usize,
-            class_registered: AtomicBool::new(true),
-            window_owns_arc: AtomicBool::new(true),
-            callbacks: AtomicUsize::new(0),
-            view: Mutex::new(None),
-            api,
-            callback_retired: retired,
-        });
-        let raw = Arc::into_raw(Arc::clone(&inner));
+        if inner.window.load(Ordering::Acquire) != 0 {
+            return Ok(());
+        }
+        let raw = Arc::into_raw(Arc::clone(inner));
+        inner.window_owns_arc.store(true, Ordering::Release);
         // SAFETY: Windows retains this Arc through GWLP_USERDATA until
         // WM_NCDESTROY. A message-only window does not change desktop focus.
         let window = unsafe {
@@ -431,7 +504,7 @@ mod native {
                 0,
                 0,
                 0,
-                -3isize as *mut c_void,
+                parent,
                 std::ptr::null_mut(),
                 module,
                 raw.cast_mut().cast(),
@@ -441,14 +514,14 @@ mod native {
             if inner.window_owns_arc.swap(false, Ordering::AcqRel) {
                 unsafe { drop(Arc::from_raw(raw)) };
             }
-            // SAFETY: No window or host event references the class on failure.
-            unsafe { UnregisterClassW(name.as_ptr(), module) };
+            // Keep the registered class in the already-published lifecycle
+            // owner. Its shutdown can report/retry a failed UnregisterClassW.
             return Err(host_unavailable(
                 "MCP pane notification window could not be created",
             ));
         }
         inner.window.store(window as usize, Ordering::Release);
-        Ok(inner)
+        Ok(())
     }
 
     pub(super) fn shutdown(inner: &Arc<Inner>) -> Result<(), ToolError> {
@@ -459,13 +532,18 @@ mod native {
         }
         if !inner.class_registered.load(Ordering::Acquire)
             && inner.window.load(Ordering::Acquire) == 0
+            && !inner.binding_attempted.load(Ordering::Acquire)
         {
+            let mut queue = lock(&inner.queue);
+            queue.closing = true;
+            queue.pending.clear();
+            queue.show_pending = false;
             return Ok(());
         }
         if inner.callbacks.load(Ordering::Acquire) != 0 {
             return Err(host_unavailable("MCP pane callback has not unwound"));
         }
-        if !(inner.callback_retired)()? {
+        if inner.binding_attempted.load(Ordering::Acquire) && !(inner.callback_retired)()? {
             return Err(host_unavailable(
                 "IDE has not retired the MCP create-view callback",
             ));
@@ -475,6 +553,7 @@ mod native {
             queue.closing = true;
             queue.pending.clear();
             queue.posted = false;
+            queue.show_pending = false;
             queue.stats.pane = false;
             queue.stats.visible = false;
             queue.stats.rows = 0;
@@ -634,7 +713,7 @@ mod native {
         destroy: unsafe extern "system" fn(usize),
         show: unsafe extern "system" fn(usize, i32),
         visible: unsafe extern "system" fn(usize) -> i32,
-        append: unsafe extern "system" fn(usize, *const u16) -> i32,
+        append: unsafe extern "system" fn(usize, *const u16),
         rows: unsafe extern "system" fn(usize) -> i32,
         delete_row: unsafe extern "system" fn(usize, i32) -> i32,
         move_end: unsafe extern "system" fn(usize),
@@ -697,7 +776,7 @@ mod native {
                 visible: export!("XPane_IsShowPane", unsafe extern "system" fn(usize) -> i32),
                 append: export!(
                     "XEdit_AddTextUser",
-                    unsafe extern "system" fn(usize, *const u16) -> i32
+                    unsafe extern "system" fn(usize, *const u16)
                 ),
                 rows: export!("XEdit_GetRowCount", unsafe extern "system" fn(usize) -> i32),
                 delete_row: export!(
@@ -734,11 +813,7 @@ mod native {
                 (self.set_id)(pane, PANE_ID);
                 (self.set_id)(edit, PANE_ID + 1);
             }
-            Ok(View {
-                pane,
-                edit,
-                show: true,
-            })
+            Ok(View { pane, edit })
         }
 
         fn valid(&self, view: View) -> bool {
@@ -754,9 +829,9 @@ mod native {
             unsafe { (self.show)(view.pane, 0) };
         }
 
-        fn append(&self, view: View, text: &str) -> bool {
+        fn append(&self, view: View, text: &str) {
             let text = wide(&format!("{text}\r\n"));
-            unsafe { (self.append)(view.edit, text.as_ptr()) != 0 }
+            unsafe { (self.append)(view.edit, text.as_ptr()) };
         }
 
         fn trim(&self, view: View) -> (i32, bool) {
@@ -851,7 +926,6 @@ mod native {
                 Ok(View {
                     pane: 100,
                     edit: 101,
-                    show: true,
                 })
             }
 
@@ -865,7 +939,7 @@ mod native {
                 self.visible.store(true, Ordering::Release);
             }
 
-            fn append(&self, _view: View, text: &str) -> bool {
+            fn append(&self, _view: View, text: &str) {
                 let owner = lock(&self.owner).upgrade().unwrap();
                 assert_eq!(current_thread(), owner.owner);
                 assert!(owner.create_view(99).is_err());
@@ -876,7 +950,6 @@ mod native {
                 }
                 lock(&self.lines).push(text.to_owned());
                 self.rows.fetch_add(1, Ordering::AcqRel);
-                true
             }
 
             fn trim(&self, _view: View) -> (i32, bool) {
@@ -932,16 +1005,31 @@ mod native {
             true
         }
 
+        fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+            static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+            lock(TEST_LOCK.get_or_init(|| Mutex::new(())))
+        }
+
+        fn test_owner(
+            ui: Box<dyn PaneApi>,
+            retired: Box<dyn Fn() -> Result<bool, ToolError> + Send + Sync>,
+        ) -> Arc<Inner> {
+            let owner = prepare_owner(ui, retired).unwrap();
+            create_window(&owner, -3isize as *mut c_void).unwrap();
+            owner
+        }
+
         #[test]
         fn real_notification_window_preserves_event_slots_and_unwinds_before_shutdown() {
+            let _test_guard = test_lock();
             let ui = Arc::new(FakeUi::default());
             let retired = Arc::new(AtomicBool::new(false));
             let retirement = retired.clone();
-            let inner = create_owner(
+            let inner = test_owner(
                 Box::new(ui.clone()),
                 Box::new(move || Ok(retirement.load(Ordering::Acquire))),
-            )
-            .unwrap();
+            );
+            inner.binding_attempted.store(true, Ordering::Release);
             *lock(&ui.owner) = Arc::downgrade(&inner);
             *lock(active()) = Arc::downgrade(&inner);
             let log = Arc::new(McpLogPane {
@@ -1000,8 +1088,86 @@ mod native {
             assert!(!log.stats().pane);
 
             // A new owner can reuse the class after successful unregistration.
-            let next = create_owner(Box::new(ui), Box::new(|| Ok(true))).unwrap();
+            let next = test_owner(Box::new(ui), Box::new(|| Ok(true)));
             shutdown(&next).unwrap();
+        }
+
+        #[test]
+        fn event11_posts_show_for_an_empty_queue_and_failed_bind_is_detected() {
+            let _test_guard = test_lock();
+            let ui = Arc::new(FakeUi::default());
+            let inner = test_owner(Box::new(ui.clone()), Box::new(|| Ok(true)));
+            *lock(&ui.owner) = Arc::downgrade(&inner);
+            *lock(active()) = Arc::downgrade(&inner);
+            let log = McpLogPane {
+                inner: inner.clone(),
+            };
+
+            let mut event = Data::zeroed(EVENT_CREATE_VIEW, 0);
+            event.v[0] = 99usize as _;
+            unsafe { on_host_event(&mut event) };
+            assert_eq!(event.v[1] as usize, 100);
+            assert_eq!(log.stats().pending, 0);
+            assert!(pump_one(&inner));
+            assert!(ui.visible.load(Ordering::Acquire));
+            assert!(log.stats().visible);
+            assert!(shutdown(&inner).is_ok());
+        }
+
+        #[test]
+        fn successful_bind_is_confirmed_from_its_postcondition() {
+            let _test_guard = test_lock();
+            let registered = Arc::new(AtomicBool::new(false));
+            let state = registered.clone();
+            let inner = prepare_owner(
+                Box::new(Arc::new(FakeUi::default())),
+                Box::new(move || Ok(!state.load(Ordering::Acquire))),
+            )
+            .unwrap();
+            let result = bind_callback(&inner, |_| registered.store(true, Ordering::Release));
+            assert!(result.is_ok(), "registration is accepted when present");
+            assert!(shutdown(&inner).is_err(), "a live callback blocks teardown");
+            registered.store(false, Ordering::Release);
+            shutdown(&inner).unwrap();
+        }
+
+        #[test]
+        fn failed_window_creation_and_class_retirement_remain_retryable() {
+            let _test_guard = test_lock();
+            let inner = prepare_owner(Box::new(Arc::new(FakeUi::default())), Box::new(|| Ok(true)))
+                .unwrap();
+
+            assert!(create_window(&inner, 1usize as *mut c_void).is_err());
+            assert_eq!(inner.window.load(Ordering::Acquire), 0);
+            assert!(inner.class_registered.load(Ordering::Acquire));
+
+            let name = wide(CLASS_NAME);
+            let external = unsafe {
+                CreateWindowExW(
+                    0,
+                    name.as_ptr(),
+                    [0u16].as_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    -3isize as *mut c_void,
+                    std::ptr::null_mut(),
+                    inner.module as *mut c_void,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert!(!external.is_null());
+            assert!(
+                shutdown(&inner).is_err(),
+                "an extant class window blocks unregister"
+            );
+            assert!(inner.class_registered.load(Ordering::Acquire));
+
+            assert_ne!(unsafe { DestroyWindow(external) }, 0);
+            shutdown(&inner).unwrap();
+            assert!(!inner.class_registered.load(Ordering::Acquire));
         }
 
         #[test]

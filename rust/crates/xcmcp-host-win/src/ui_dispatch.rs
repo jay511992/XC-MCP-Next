@@ -76,17 +76,13 @@ pub struct UiDispatcherShutdown {
 }
 
 impl UiDispatcherShutdown {
-    /// Rejects new work, cancels queued callers, and synchronously destroys the
-    /// message-only window on its owner thread. It returns `HostUnavailable`
-    /// without changing dispatcher state when called from any other thread;
-    /// marshal the call to the owner thread and keep the DLL loaded until it
-    /// returns `Ok(())`. If called reentrantly from inside a callback, it closes
-    /// the queue and returns an error; retry only after that callback and its
-    /// WndProc have unwound.
-    pub fn shutdown(&self) -> Result<(), ToolError> {
+    /// Rejects new work and cancels queued callers on the owner thread. Call
+    /// this before stopping services that might still submit UI work; call
+    /// `destroy` only after those services and callbacks have quiesced.
+    pub fn quiesce(&self) -> Result<(), ToolError> {
         #[cfg(windows)]
         {
-            shutdown_inner(&self.inner)
+            quiesce_inner(&self.inner)
         }
         #[cfg(not(windows))]
         {
@@ -94,6 +90,30 @@ impl UiDispatcherShutdown {
                 "Windows IDE UI dispatcher is unavailable on this platform",
             ))
         }
+    }
+
+    /// Destroys the message-only window synchronously on its owner thread,
+    /// after `quiesce` has succeeded and all active callbacks have unwound.
+    /// It rejects off-thread callers without changing state. Keep the DLL
+    /// loaded until this returns `Ok(())`.
+    pub fn destroy(&self) -> Result<(), ToolError> {
+        #[cfg(windows)]
+        {
+            destroy_inner(&self.inner)
+        }
+        #[cfg(not(windows))]
+        {
+            Err(host_unavailable(
+                "Windows IDE UI dispatcher is unavailable on this platform",
+            ))
+        }
+    }
+
+    /// Quiesces and synchronously destroys the dispatcher. Runtime owners with
+    /// dependent services should use the two phases separately.
+    pub fn shutdown(&self) -> Result<(), ToolError> {
+        self.quiesce()?;
+        self.destroy()
     }
 
     /// Reports whether the loader harness's owned dispatcher window is still
@@ -476,13 +496,18 @@ fn install_on_hwnd(
 }
 
 #[cfg(windows)]
-fn shutdown_inner(inner: &Arc<DispatcherInner>) -> Result<(), ToolError> {
+fn ensure_owner_thread(inner: &DispatcherInner) -> Result<(), ToolError> {
     if current_thread_id() != inner.ui_thread_id {
         return Err(host_unavailable(
             "IDE UI dispatcher shutdown must run on its owning UI thread",
         ));
     }
+    Ok(())
+}
 
+#[cfg(windows)]
+fn quiesce_inner(inner: &Arc<DispatcherInner>) -> Result<(), ToolError> {
+    ensure_owner_thread(inner)?;
     {
         let mut state = inner
             .state
@@ -499,6 +524,29 @@ fn shutdown_inner(inner: &Arc<DispatcherInner>) -> Result<(), ToolError> {
         if state.running != 0 {
             return Err(host_unavailable(
                 "UI dispatcher shutdown must finish after the active callback unwinds",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(windows)]
+fn destroy_inner(inner: &Arc<DispatcherInner>) -> Result<(), ToolError> {
+    ensure_owner_thread(inner)?;
+    {
+        let state = inner
+            .state
+            .lock()
+            .map_err(|_| host_unavailable("IDE UI dispatcher state is unavailable"))?;
+        if !state.shutting_down {
+            return Err(host_unavailable(
+                "IDE UI dispatcher must be quiesced before its window is destroyed",
+            ));
+        }
+        if state.running != 0 {
+            return Err(host_unavailable(
+                "IDE UI dispatcher window cannot be destroyed while a callback is active",
             ));
         }
     }

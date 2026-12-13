@@ -24,7 +24,7 @@ use xcmcp_mcp::Mcp;
 use xcmcp_transport::{
     request_handler, HostMetadata as TransportHostMetadata, Transport, TransportConfig,
 };
-use xcmcp_workspace::{HostUnavailableWorkspaceHost, WorkspaceHost, WorkspaceTools};
+use xcmcp_workspace::{NativeWorkspaceHost, WorkspaceHost, WorkspaceTools};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
@@ -128,7 +128,8 @@ fn catalog_error(message: &str) -> ToolError {
 }
 
 trait UiShutdown: Send + Sync {
-    fn shutdown(&self) -> Result<(), String>;
+    fn quiesce(&self) -> Result<(), String>;
+    fn destroy(&self) -> Result<(), String>;
 
     #[cfg(all(xcmcp_loader_harness, windows))]
     fn loader_harness_window_alive(&self) -> bool {
@@ -136,17 +137,26 @@ trait UiShutdown: Send + Sync {
     }
 }
 
+#[cfg(test)]
+trait WorkspaceShutdown: Send + Sync {
+    fn shutdown(&self) -> Result<(), String>;
+}
+
 struct WindowsUiShutdown(UiDispatcherShutdown);
 
 impl UiShutdown for WindowsUiShutdown {
-    fn shutdown(&self) -> Result<(), String> {
+    fn quiesce(&self) -> Result<(), String> {
         #[cfg(xcmcp_loader_harness)]
         match LOADER_TEST_SHUTDOWN_FAULT.swap(0, std::sync::atomic::Ordering::AcqRel) {
             1 => panic!("loader harness injected dispatcher shutdown panic"),
             2 => return Err("loader harness injected dispatcher shutdown failure".into()),
             _ => {}
         }
-        self.0.shutdown().map_err(format_tool_error)
+        self.0.quiesce().map_err(format_tool_error)
+    }
+
+    fn destroy(&self) -> Result<(), String> {
+        self.0.destroy().map_err(format_tool_error)
     }
 
     #[cfg(all(xcmcp_loader_harness, windows))]
@@ -363,11 +373,14 @@ struct RuntimeResources {
     startup_worker: Option<JoinHandle<()>>,
     ui_shutdown: Option<Box<dyn UiShutdown>>,
     transport: Option<Arc<dyn RuntimeTransport>>,
+    workspace: Option<Arc<NativeWorkspaceHost>>,
     mcp: Option<Arc<Mcp<PluginToolRegistry>>>,
     tools: Option<Arc<PluginToolRegistry>>,
     host: Option<HostOwner>,
     #[cfg(test)]
     startup_worker_exit: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    test_workspace_shutdown: Option<Arc<dyn WorkspaceShutdown>>,
 }
 
 impl RuntimeResources {
@@ -386,11 +399,13 @@ impl RuntimeResources {
             startup_worker: None,
             ui_shutdown: Some(ui_shutdown),
             transport: Some(transport),
+            workspace: None,
             mcp: Some(mcp),
             tools: Some(tools),
             host: Some(host),
             #[cfg(test)]
             startup_worker_exit: None,
+            test_workspace_shutdown: None,
         }
     }
 
@@ -401,11 +416,14 @@ impl RuntimeResources {
             startup_worker: None,
             ui_shutdown: Some(ui_shutdown),
             transport: None,
+            workspace: None,
             mcp: None,
             tools: None,
             host: None,
             #[cfg(test)]
             startup_worker_exit: None,
+            #[cfg(test)]
+            test_workspace_shutdown: None,
         }
     }
 
@@ -439,27 +457,65 @@ impl RuntimeResources {
         Ok(())
     }
 
+    fn request_stop(&self) {
+        self.startup.cancel();
+        if let Some(transport) = self.transport.as_ref() {
+            transport.request_stop();
+        }
+    }
+
     fn shutdown(&mut self) -> Result<(), String> {
         if thread::current().id() != self.owner_thread {
             return Err("plugin shutdown is not running on the dispatcher owner thread".into());
         }
-        self.startup.cancel();
-        if let Some(ui_shutdown) = self.ui_shutdown.as_ref() {
-            ui_shutdown.shutdown()?;
-        }
-        self.ui_shutdown.take();
 
-        // Reject/cancel UI work first. The gate then closes the race with a
-        // startup worker crossing the six-second boundary during unload.
-        let _start_guard = lock(&self.startup.start_gate);
-        if let Some(transport) = self.transport.as_ref() {
-            transport.request_stop();
-            transport.stop();
+        // Stop accepting new requests, then reject/cancel their queued UI work
+        // before joining callers that may be waiting for the dispatcher.
+        self.request_stop();
+        if let Some(ui_shutdown) = self.ui_shutdown.as_ref() {
+            ui_shutdown.quiesce()?;
         }
-        drop(_start_guard);
+
+        // The first request_stop is deliberately lock-free: transport startup
+        // can be holding start_gate while waiting for a UI-dispatched metadata
+        // request. Once UI work is quiesced, reacquire the gate to close the
+        // race where startup passed its cancellation check just before stop.
+        {
+            let _start_guard = lock(&self.startup.start_gate);
+            if let Some(transport) = self.transport.as_ref() {
+                transport.request_stop();
+            }
+        }
+
         if let Some(worker) = self.startup_worker.take() {
             let _ = worker.join();
         }
+        if let Some(transport) = self.transport.as_ref() {
+            transport.stop();
+        }
+
+        // The transport join above is the barrier that prevents new workspace
+        // calls. Keep the workspace owner and host context alive until its
+        // private processes and reaper have finished cleanup. On error, retain
+        // every owner so the loader-residency path can retry safely.
+        if let Some(workspace) = self.workspace.as_ref() {
+            workspace.shutdown().map_err(format_tool_error)?;
+        }
+        self.workspace.take();
+        #[cfg(test)]
+        if let Some(workspace) = self.test_workspace_shutdown.as_ref() {
+            workspace.shutdown()?;
+        }
+        #[cfg(test)]
+        self.test_workspace_shutdown.take();
+
+        // The dispatcher is destroyed only after transport callers and private
+        // workspace work are gone; a failure above leaves it quiesced and owned
+        // so this owner-thread shutdown can be retried safely.
+        if let Some(ui_shutdown) = self.ui_shutdown.as_ref() {
+            ui_shutdown.destroy()?;
+        }
+        self.ui_shutdown.take();
 
         // Transport owns the MCP request closure. Release request-facing and
         // host objects only after transport and startup workers are joined.
@@ -658,6 +714,12 @@ impl LifecycleManager {
                 Phase::Active | Phase::Closing => {}
             }
             if state.owner_thread != Some(thread::current().id()) {
+                if let Some(resources) = state.resources.as_ref() {
+                    // The ABI's exit thread is not proven. Stop listeners and
+                    // startup now, but retain all owners and the module until
+                    // the required owner-thread teardown can be retried.
+                    resources.request_stop();
+                }
                 state.last_error = Some(
                     "plugin shutdown must run on the UI thread that installed the dispatcher; the host ABI does not establish exit-callback thread affinity".to_string(),
                 );
@@ -844,10 +906,9 @@ fn build_production_runtime(
             .context,
     );
 
-    // No concrete IDE/process WorkspaceHost is part of this integration. The
-    // default preserves session-only calls and fails closed for host operations;
-    // compose_tool_registry is the seam for the separately owned adapter.
-    let workspace_host: Arc<dyn WorkspaceHost> = Arc::new(HostUnavailableWorkspaceHost);
+    let workspace_owner = Arc::new(NativeWorkspaceHost::new(Arc::clone(&host_context)));
+    let workspace_host: Arc<dyn WorkspaceHost> = workspace_owner.clone();
+    guard.resources_mut().workspace = Some(Arc::clone(&workspace_owner));
     let transport = Arc::new(HttpTransport::new());
     let live_runtime: Arc<dyn LiveRuntime> = Arc::new(HttpLiveRuntime {
         transport: Arc::downgrade(&transport),
@@ -1196,9 +1257,9 @@ mod tests {
     }
 
     impl UiShutdown for FakeUiShutdown {
-        fn shutdown(&self) -> Result<(), String> {
+        fn quiesce(&self) -> Result<(), String> {
             if let Some(events) = &self.events {
-                lock(events).push("ui_shutdown");
+                lock(events).push("ui_quiesced");
             }
             if self
                 .failures_remaining
@@ -1208,6 +1269,34 @@ mod tests {
                 .is_ok()
             {
                 return Err("dispatcher shutdown is still inside its active callback".into());
+            }
+            Ok(())
+        }
+
+        fn destroy(&self) -> Result<(), String> {
+            if let Some(events) = &self.events {
+                lock(events).push("ui_destroyed");
+            }
+            Ok(())
+        }
+    }
+
+    struct FakeWorkspaceShutdown {
+        events: Arc<Mutex<Vec<&'static str>>>,
+        failures_remaining: AtomicUsize,
+    }
+
+    impl WorkspaceShutdown for FakeWorkspaceShutdown {
+        fn shutdown(&self) -> Result<(), String> {
+            lock(&self.events).push("workspace_shutdown");
+            if self
+                .failures_remaining
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return Err("workspace shutdown is still cleaning up owned processes".into());
             }
             Ok(())
         }
@@ -1328,8 +1417,45 @@ mod tests {
         }
     }
 
-    fn test_runtime(
-        transport: Arc<FakeTransport>,
+    struct StartupBlockedTransport {
+        start_entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        stop_requested: Arc<(Mutex<bool>, Condvar)>,
+        start_timed_out: AtomicBool,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl RuntimeTransport for StartupBlockedTransport {
+        fn start(&self) -> Result<(), String> {
+            if let Some(entered) = lock(&self.start_entered).take() {
+                let _ = entered.send(());
+            }
+            let (stopped, changed) = &*self.stop_requested;
+            let stopped = lock(stopped);
+            let (stopped, timeout) = changed
+                .wait_timeout_while(stopped, Duration::from_secs(3), |stopped| !*stopped)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if timeout.timed_out() && !*stopped {
+                self.start_timed_out.store(true, Ordering::SeqCst);
+                return Err("startup stop request did not arrive".into());
+            }
+            lock(&self.events).push("transport_start_released");
+            Ok(())
+        }
+
+        fn request_stop(&self) {
+            lock(&self.events).push("transport_request_stop");
+            let (stopped, changed) = &*self.stop_requested;
+            *lock(stopped) = true;
+            changed.notify_all();
+        }
+
+        fn stop(&self) {
+            lock(&self.events).push("transport_stopped");
+        }
+    }
+
+    fn test_runtime<T: RuntimeTransport + 'static>(
+        transport: Arc<T>,
         delay: Duration,
         events: Option<Arc<Mutex<Vec<&'static str>>>>,
     ) -> RuntimeResources {
@@ -1350,6 +1476,44 @@ mod tests {
         );
         runtime.start_worker(delay).unwrap();
         runtime
+    }
+
+    #[test]
+    fn owner_shutdown_requests_stop_before_quiescing_when_startup_holds_gate() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let transport = Arc::new(StartupBlockedTransport {
+            start_entered: Mutex::new(Some(entered_tx)),
+            stop_requested: Arc::new((Mutex::new(false), Condvar::new())),
+            start_timed_out: AtomicBool::new(false),
+            events: Arc::clone(&events),
+        });
+        let mut runtime = test_runtime(
+            Arc::clone(&transport),
+            Duration::ZERO,
+            Some(Arc::clone(&events)),
+        );
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("transport startup entered its blocking phase");
+        runtime
+            .shutdown()
+            .expect("owner shutdown should interrupt startup before UI quiescence");
+
+        assert!(!transport.start_timed_out.load(Ordering::SeqCst));
+        let events = lock(&events);
+        let stop_index = events
+            .iter()
+            .position(|event| *event == "transport_request_stop")
+            .expect("shutdown requested transport stop");
+        let quiesce_index = events
+            .iter()
+            .position(|event| *event == "ui_quiesced")
+            .expect("shutdown quiesced UI work");
+        assert!(stop_index < quiesce_index, "events: {events:?}");
+        assert!(events.contains(&"transport_start_released"));
+        assert!(events.contains(&"transport_stopped"));
     }
 
     #[test]
@@ -1469,11 +1633,15 @@ mod tests {
     fn shutdown_joins_transport_before_dropping_host_references() {
         let events = Arc::new(Mutex::new(Vec::new()));
         let transport = Arc::new(FakeTransport::new(Some(Arc::clone(&events))));
-        let runtime = test_runtime(
+        let mut runtime = test_runtime(
             Arc::clone(&transport),
             Duration::ZERO,
             Some(Arc::clone(&events)),
         );
+        runtime.test_workspace_shutdown = Some(Arc::new(FakeWorkspaceShutdown {
+            events: Arc::clone(&events),
+            failures_remaining: AtomicUsize::new(0),
+        }));
         let manager = LifecycleManager::new();
         manager.begin_init().unwrap();
         assert!(manager.complete_init(runtime).is_none());
@@ -1492,12 +1660,92 @@ mod tests {
             .iter()
             .position(|event| *event == "transport_stopped")
             .unwrap();
+        let workspace_shutdown = events
+            .iter()
+            .position(|event| *event == "workspace_shutdown")
+            .unwrap();
         let host_invalidated = events
             .iter()
             .position(|event| *event == "host_invalidated")
             .unwrap();
         assert!(worker_joined < transport_stopped);
-        assert!(transport_stopped < host_invalidated);
+        assert!(
+            events
+                .iter()
+                .position(|event| *event == "transport_request_stop")
+                .unwrap()
+                < events
+                    .iter()
+                    .position(|event| *event == "ui_quiesced")
+                    .unwrap()
+        );
+        assert!(
+            events
+                .iter()
+                .position(|event| *event == "ui_quiesced")
+                .unwrap()
+                < worker_joined
+        );
+        assert!(transport_stopped < workspace_shutdown);
+        let ui_destroyed = events
+            .iter()
+            .position(|event| *event == "ui_destroyed")
+            .unwrap();
+        assert!(workspace_shutdown < ui_destroyed);
+        assert!(ui_destroyed < host_invalidated);
+        assert!(transport.worker_joined.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn failed_workspace_shutdown_keeps_runtime_owners_until_retry() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let transport = Arc::new(FakeTransport::new(Some(Arc::clone(&events))));
+        let mut runtime = test_runtime(
+            Arc::clone(&transport),
+            Duration::ZERO,
+            Some(Arc::clone(&events)),
+        );
+        runtime.test_workspace_shutdown = Some(Arc::new(FakeWorkspaceShutdown {
+            events: Arc::clone(&events),
+            failures_remaining: AtomicUsize::new(1),
+        }));
+        let manager = LifecycleManager::new();
+        manager.begin_init().unwrap();
+        assert!(manager.complete_init(runtime).is_none());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while transport.starts.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(transport.starts.load(Ordering::SeqCst), 1);
+
+        assert!(!manager.shutdown());
+        {
+            let state = lock(&manager.state);
+            assert_eq!(state.phase, Phase::Closing);
+            let resources = state.resources.as_ref().unwrap();
+            assert!(resources.test_workspace_shutdown.is_some());
+            assert!(resources.host.is_some());
+            assert!(resources.tools.is_some());
+            assert!(resources.transport.is_some());
+        }
+        assert!(!lock(&events).contains(&"host_invalidated"));
+
+        assert!(manager.shutdown());
+        assert_eq!(lock(&manager.state).phase, Phase::Closed);
+        let events = lock(&events).clone();
+        let last_workspace_shutdown = events
+            .iter()
+            .rposition(|event| *event == "workspace_shutdown")
+            .unwrap();
+        let host_invalidated = events
+            .iter()
+            .position(|event| *event == "host_invalidated")
+            .unwrap();
+        assert!(last_workspace_shutdown < host_invalidated);
+        assert!(events
+            .iter()
+            .position(|event| *event == "ui_destroyed")
+            .is_some_and(|destroyed| destroyed < host_invalidated));
         assert!(transport.worker_joined.load(Ordering::SeqCst));
     }
 
@@ -1505,16 +1753,17 @@ mod tests {
     fn shutdown_from_a_non_owner_thread_is_fail_closed() {
         let manager = Arc::new(LifecycleManager::new());
         manager.begin_init().unwrap();
-        let runtime = test_runtime(
-            Arc::new(FakeTransport::new(None)),
-            Duration::from_secs(60),
-            None,
-        );
+        let transport = Arc::new(FakeTransport::new(None));
+        let runtime = test_runtime(transport.clone(), Duration::from_secs(60), None);
         assert!(manager.complete_init(runtime).is_none());
         let other = Arc::clone(&manager);
         assert!(!thread::spawn(move || other.shutdown()).join().unwrap());
         assert_eq!(lock(&manager.state).phase, Phase::Active);
+        assert!(transport.stop_requested.load(Ordering::SeqCst));
+        assert!(!transport.worker_joined.load(Ordering::SeqCst));
         assert!(manager.shutdown());
+        assert_eq!(transport.starts.load(Ordering::SeqCst), 0);
+        assert!(!transport.worker_joined.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -1553,25 +1802,31 @@ mod tests {
             assert!(resources.transport.is_some());
             assert!(resources.host.is_some());
         }
-        assert!(!transport.stop_requested.load(Ordering::SeqCst));
+        assert!(transport.stop_requested.load(Ordering::SeqCst));
+        assert!(!lock(&events).contains(&"transport_stopped"));
 
         assert!(manager.shutdown());
         assert!(transport.stop_requested.load(Ordering::SeqCst));
         assert_eq!(lock(&manager.state).phase, Phase::Closed);
         let events = lock(&events).clone();
-        let last_shutdown = events
+        let last_quiesce = events
             .iter()
-            .rposition(|event| *event == "ui_shutdown")
+            .rposition(|event| *event == "ui_quiesced")
+            .unwrap();
+        let dispatcher_destroyed = events
+            .iter()
+            .position(|event| *event == "ui_destroyed")
             .unwrap();
         let host_invalidated = events
             .iter()
             .position(|event| *event == "host_invalidated")
             .unwrap();
-        assert!(last_shutdown < host_invalidated);
+        assert!(last_quiesce < dispatcher_destroyed);
+        assert!(dispatcher_destroyed < host_invalidated);
     }
 
     #[test]
-    fn workspace_default_keeps_session_tools_and_fails_operations_closed() {
+    fn explicit_unavailable_workspace_host_keeps_session_tools_and_fails_operations_closed() {
         let workspace = WorkspaceTools::default();
         let cancellation = Cancellation::default();
         let context = test_context(&cancellation);

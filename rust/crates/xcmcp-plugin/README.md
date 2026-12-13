@@ -22,26 +22,29 @@ The final lifecycle shutdown joins every remaining generation.
 pending, line, and drop counters stay false/zero because Rust does not create
 the visible IDE MCP log pane. This candidate does not register a `funSet`
 event-11 handler. The inspected IDE build clears its C++ plugin event list
-before exit callbacks, but that loader evidence does not describe this Rust
-candidate or prove safe teardown of a future XCGUI window callback.
+before exit callbacks, but that loader evidence does not prove safe teardown of
+a future XCGUI window callback.
 
 ## Workspace adapter integration
 
-This branch still uses `HostUnavailableWorkspaceHost` until the separate
-workspace adapter and shutdown integration are delivered to the coordinator.
-Session-only workspace tools remain available; unsupported project, compiler,
-process, and preview operations return `HostUnavailable`, not simulated
-success. The adapter must be composed with the existing host/runtime services
-without changing the live catalog owner routing.
+The plugin constructs `NativeWorkspaceHost` with the live `HostContext` and
+retains its concrete owner through shutdown. The workspace registry still owns
+catalog routing and per-session state. Call `NativeWorkspaceHost::shutdown()`
+before destroying the UI dispatcher or releasing the host context.
 
 ## Unload thread requirement
 
 The host ABI does not establish which thread calls `OnExitPlug`/`OnPlugExit`.
 Cleanup is accepted only on the same thread that installed the dispatcher. A
-callback on another thread returns failure before changing dispatcher state;
-a reentrant shutdown keeps its window and returns failure until the active
-callback and WndProc unwind. Transport workers and host references are released
-only after dispatcher shutdown succeeds and workers are joined.
+callback on another thread requests startup/listener stop, retains all runtime
+owners, and returns failure before destroying dispatcher state. The owner
+thread must retry. A reentrant quiesce cancels queued UI work but keeps the
+window and owners until the active callback and WndProc unwind.
+
+Normal owner-thread shutdown requests startup/listener stop, quiesces queued UI
+work, joins transport callers, shuts down owned workspace processes and helper
+threads, destroys the UI dispatcher, then releases host references. A failed
+stage leaves the remaining owners available for an owner-thread retry.
 
 Static inspection of the local IDE build (`ts=69DB26DC,image=597000`) found
 that its loader ignores a failed exit result and immediately calls
@@ -52,7 +55,7 @@ its reference. The `FreeLibrary` evidence is specific to the inspected C++ IDE
 exit path; it does not establish how that build handles failed initialization.
 The isolated loader check below confirms the production `OnPlugExit` entrypoint
 can retry cleanup on the owner thread; the inspected IDE has no proven
-second-call path. Without that retry, resources remain in `Closing`. A module
+second-call path. Without that retry, resources remain resident in `Closing`. A module
 reference acquired after failure stays pinned until process exit, even if a
 retry later succeeds, because the callback cannot safely unload its own module
 while it is returning. Clean first-call owner-thread cleanup takes no pin. The
@@ -74,3 +77,7 @@ cleanup, off-thread exit, and shutdown panic, the harness releases the loader's
 reference first, dispatches an in-DLL callback through the live dispatcher
 window, then retries through `OnPlugExit` on the owner thread. Test-only exports
 exist only in this separate build and are absent from production.
+
+The harness establishes isolated DLL retention and retry mechanics, not real
+IDE init/exit thread IDs, host callback quiescence, XCGUI rendering, or compiler
+behavior. Those remain private-copy acceptance checks.

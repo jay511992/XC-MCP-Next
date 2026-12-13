@@ -142,7 +142,13 @@ fn initialize_result() -> Value {
     json!({
         "protocolVersion": PROTOCOL_VERSION,
         "capabilities": {"tools": {"listChanged": false}},
-        "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}
+        "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+        "instructions": concat!(
+            "xc_* 操作当前 IDE；xcide_* 操作磁盘工程或私有后台 IDE。",
+            "工作区工具默认使用 workspace_session=default；首次选择前沿用当前 IDE 工程，随后保留选择。",
+            "多客户端请使用不同 workspace_session，每次调用携带同一名称，或显式传 workspace_project。",
+            "具名会话需先选择工程；关闭 IDE 后会话重置。编译验收使用 xcide_build diagnostics=true。"
+        )
     })
 }
 
@@ -223,6 +229,10 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":"init","method":"initialize"}"#,
         );
         assert_eq!(init["id"], "init");
+        let instructions = init["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("workspace_session=default"));
+        assert!(instructions.contains("workspace_project"));
+        assert!(instructions.contains("xcide_build diagnostics=true"));
         assert_eq!(init["result"]["protocolVersion"], PROTOCOL_VERSION);
         assert_eq!(
             init["result"]["capabilities"]["tools"]["listChanged"],

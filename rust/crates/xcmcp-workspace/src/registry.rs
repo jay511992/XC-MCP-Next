@@ -83,6 +83,10 @@ pub struct WorkspaceTools {
 }
 
 impl WorkspaceTools {
+    pub fn tool_count(&self) -> usize {
+        catalog().len()
+    }
+
     pub fn new(host: Arc<dyn WorkspaceHost>) -> Self {
         Self {
             sessions: Arc::new(MemorySessionStore::default()),

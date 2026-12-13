@@ -1,9 +1,9 @@
 # Rust implementation and acceptance status
 
-**C++ remains the production default.** The Rust candidate includes the
-`ModuleLease` change (`2ea7ed1`) and the `complete_init` race fix (`baea244`).
-The private IDE runs used disposable copies of IDE 3.3.9 x64 and the
-`ide-acceptance` feature. The default release excludes the test controls.
+**C++ remains the production default.** The Rust release candidate passed
+all 18 functional scenarios and seven single-DLL tests on disposable copies
+of IDE 3.3.9 x64. The packaged DLL uses the default release features. Separate
+instrumented runs covered the optional output pane, dialogs and exit behavior.
 
 ## Current implementation
 
@@ -13,17 +13,51 @@ schemas, checked against the C++ catalogs:
 
 - **30 live IDE tools.** The plugin supplies the UI dispatcher, typed Windows
   host and transport controls. Both tool crates read the live catalog from
-  `xcmcp_core::LIVE_TOOL_CATALOG_JSON`. `xc_probe_cmd` retains its schema but
-  refuses execution.
+  `xcmcp_core::LIVE_TOOL_CATALOG_JSON`. `xc_probe_cmd` supports the
+  [read-only pane query](PROBE_EVIDENCE.md#read-only-pane-query-in-rust).
 - **62 workspace tools.** The session layer handles four operations. The
   plugin selects `NativeWorkspaceHost` for the other 58 and retains it to stop
   owned processes and helper threads before releasing the host.
 
+## Packaged release on a private desktop
+
+On 2026-12-13, the default Rust release completed **198 calls across 18
+scenarios** with zero failed, errored or skipped scenarios. Each of the 30
+live and 62 workspace tools had at least one successful non-dry-run call.
+The run covered saving edits, real compiler output, a nested IDE, Chinese
+input and a click in the counter program, project selection and session
+isolation. The process audit passed. The plugin logged `OnPlugInit`, its
+loopback endpoint and `OnPlugExit` for PID 15552.
+
+- Repeating the module list returned the same data. Cache hits rose from 0
+  to 32 while misses stayed at 32.
+- The three supported pane queries returned `rc=1` and nonzero handles.
+  Command 1 was rejected. Commands 20 and 21 were never dispatched.
+- The idle private IDE reported `before=0`, `after=0` and `wrote=true` for
+  the reset. A separate status read confirmed zero. A nonzero reset was tested
+  only against owned memory, outside the IDE.
+
+The same DLL passed the seven single-DLL checks and the AMD64 binary audit.
+The local ZIP `out/xc-mcp-next-single-dll-rust-win-x64.zip` contains the DLL,
+installation instructions, build and audit reports, and `verification/` with
+`report.json`, the catalog, all 198 call records and the interaction captures.
+The seven-test report is `out/rust-single-dll-verification.json`.
+
+To reproduce from the repository root with Rust 1.75.0, cached locked
+packages, the IDE toolchain and Python fixture dependencies, run the following.
+Use the new evidence directory printed by the functional driver in the last command.
+
+```powershell
+pwsh -File dll/build.ps1 -Backend Rust -IdeRoot I:/xcide
+python -X utf8 -B test/test_single_dll_functional.py --backend Rust
+python -X utf8 -B dll/verify.py --backend Rust --functional-report out/functional/<run>/report.json
+```
+
 ## What the private IDE run verified
 
-The [private IDE harness](../../test/rust-migration/private_ide.py) exercised
-selected live and workspace calls. The 92-tool count covers registration and
-schemas.
+The separate [private IDE harness](../../test/rust-migration/private_ide.py)
+used `ide-acceptance` to measure UI and lifecycle behavior. The packaged
+release excludes these test controls and the opt-in `log-pane` feature.
 
 - **Tools:** The workspace tools built a project in a nested private IDE and
   ran the program. A second build with an undefined function returned a
@@ -92,7 +126,7 @@ These results apply to the indicated revisions, not to the combined DLL.
 
 ## Remaining limits
 
-`xc_probe_cmd` stays disabled. Static inspection shows type 21 reads the C++
+`xc_probe_cmd` accepts only type 6 for pane IDs 1001, 1012 and 1101. Static inspection shows type 21 reads the C++
 tool's null UTF-16 payload and types 20/21 enqueue plugin callbacks 13/14.
 Enabling these operations requires a valid payload and recipient/effect
 contract, not a confirmation flag. The documented crashing tree traversal and

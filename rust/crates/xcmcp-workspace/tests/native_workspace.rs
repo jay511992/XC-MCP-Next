@@ -497,6 +497,60 @@ fn native_project_new_and_example_copy_commit_history_and_undo() {
     host.shutdown().unwrap();
 }
 
+#[cfg(windows)]
+#[test]
+fn mounted_catalogs_keep_relative_ids_and_exclude_nested_junctions_and_scratch_copies() {
+    use xcmcp_host_win::workspace_native::{create_junction, remove_junction};
+    let temporary = tempdir().unwrap();
+    let root = temporary.path();
+    let install = root.join("private");
+    let modules = root.join("installed/modules");
+    let templates = root.join("installed/templates");
+    let sample = templates.join("项目模板/炫语言/示例");
+    std::fs::create_dir_all(install.join("data")).unwrap();
+    std::fs::write(install.join("炫彩IDE.exe"), b"fixture").unwrap();
+    std::fs::create_dir_all(&sample).unwrap();
+    fixture_project(&sample, "Demo");
+    let header = "//@模块名称 示例模块\n//@模块信息结束\n";
+    for dir in [
+        modules.join("official"),
+        modules.join(".scratch/copy"),
+        root.join("other"),
+    ] {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("module_sample.h"), header).unwrap();
+    }
+    let nested = modules.join("linked");
+    let module_mount = install.join("data/XC-Module");
+    let template_mount = install.join("data/template");
+    create_junction(&nested, &root.join("other")).unwrap();
+    create_junction(&module_mount, &modules).unwrap();
+    create_junction(&template_mount, &templates).unwrap();
+    let tools = registry(&fixture_project(root, "Host"), &install);
+    let args = json!({"workspace_ide": install});
+    let list = call(&tools, "xcide_module_list", args.clone());
+    assert_eq!(list["count"], 1, "{list}");
+    assert_eq!(
+        list["modules"][0]["relative_path"],
+        "data/XC-Module/official/module_sample.h"
+    );
+    let templates = call(&tools, "xcide_project_template_list", args);
+    assert_eq!(templates["templates"][0]["id"], "示例/Demo", "{templates}");
+    let query = json!({"workspace_ide": install, "module_file": "module_sample.h"});
+    let plan = call(&tools, "xcide_module_dependencies", query.clone());
+    assert_eq!(plan["ok"], true, "{plan}");
+    std::fs::write(modules.join("module_sample.h"), header).unwrap();
+    let duplicate = call(&tools, "xcide_module_dependencies", query);
+    assert_eq!(duplicate["ok"], false, "{duplicate}");
+    assert_eq!(
+        duplicate["error"],
+        "Identifier must exist uniquely: module_sample.h"
+    );
+    for link in [nested, module_mount, template_mount] {
+        remove_junction(&link).unwrap();
+    }
+}
+
 #[test]
 fn default_session_uses_the_active_project_for_module_and_relative_editor_calls() {
     let temporary = tempdir().unwrap();

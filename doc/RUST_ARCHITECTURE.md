@@ -87,13 +87,13 @@ The instance ID identifies one IDE process (PID plus process creation FILETIME),
 
 ## Windows, MSVC and XCGUI
 
-Target `x86_64-pc-windows-msvc` only: the observed IDE/plugin ABI and `lib/XCGUI.lib` are x64. Build using the IDE/MSVC toolset and Windows SDK paths currently selected by `dll/build.ps1`; keep `I:\xcide` a build-script default/configuration, not a Rust source constant. Link `lib/XCGUI.lib` plus the Windows system libraries only where the relevant crate uses them. The C++ build currently uses `/std:c++17 /EHa /utf-8 /MT` and links XCGUI, Win32, Winsock, BCrypt, XmlLite, Shlwapi, OLE, GDI, WIC, WinHTTP and Advapi32. Rust should own its own runtime and avoid cross-runtime allocation; resolve CRT/static-link details in the eventual mixed-link prototype before selecting a release profile. XCGUI remains an import dependency from the IDE installation, not vendored code. Keep OS calls behind `xcmcp-host-win`; no non-Windows fallback is part of the product contract.
-
-The build entrypoint remains `dll/build.ps1` until an approved migration updates it. Rust outputs must be x64 and named `plug_xcmcp.dll`; package/install paths and binary audits must not select a C++ DLL by accident. Do not make a Rust build claim of successful XCGUI linking until built against the actual local IDE toolchain and library.
+Target `x86_64-pc-windows-msvc` only. Both builds use `dll/build.ps1` and produce `plug_xcmcp.dll`. The C++ build uses the IDE's MSVC and Windows SDK paths, `/std:c++17 /EHa /utf-8 /MT` and `lib/XCGUI.lib`. The Rust build uses the locked Cargo workspace with Rust 1.75.0 and requires the x64 Visual C++ runtime (`VCRUNTIME140.dll`). `xcmcp-host-win` resolves XCGUI exports from the module already loaded by the IDE. Private IDE tests exercise that binding at runtime. Keep OS calls behind this adapter and keep ownership of allocations within their originating runtime. The IDE installation supplies XCGUI. Keep `I:\xcide` as a configurable build default.
 
 ## Dual stack and cutover
 
-There is one implementation owner for each exported symbol and one listener per IDE process. `XC_MCP_BACKEND=cpp|rust` (default `cpp`) is the agreed future build/runtime selector; it chooses implementation at build/composition time, not two simultaneously initialized DLLs. Until Rust passes ABI, health, MCP, lifecycle and functional parity gates, production remains C++ and Rust must not be packaged as the plugin. Keep the C++ implementation intact during parity work; do not change its behavior to make a Rust comparison pass. Remove the temporary selector only after Rust is the sole tested implementation and the rollback window has closed. The selector is a migration contract; adding it to current C++ behavior is outside this task.
+`XC_MCP_BACKEND=cpp|rust` selects the backend for building, auditing, testing and packaging. Explicit `-Backend` (PowerShell) or `--backend` (Python) arguments take precedence. The default is `cpp`. Each build has one implementation of the four exports and starts one listener per IDE process. The selector has no effect on an installed DLL.
+
+Rust builds go to `out/rust-dll/` and local candidate packages to `out/rust-single-dll/` and `out/xc-mcp-next-single-dll-rust-win-x64.zip`. The binary audit verifies the selected backend and the package requires matching build and functional evidence. Production remains C++ until cutover is accepted. Preserve C++ behavior during comparison and retain the selector through the rollback window.
 
 ## Required adoption gates aligned to migration slices
 

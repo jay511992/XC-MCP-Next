@@ -3322,15 +3322,10 @@ mod tests {
             owner: &owner,
         };
 
-        // An empty desktop can fail enumeration or yield no matching window.
         let failure = ide_stop(&call).unwrap_err();
-        assert!(
-            matches!(
-                failure.message.as_str(),
-                "Windows could not enumerate the private desktop"
-                    | "Cannot identify or close private IDE window on its desktop"
-            ),
-            "{failure:?}"
+        assert_eq!(
+            failure.message,
+            "Cannot identify or close private IDE window on its desktop"
         );
         assert!(Arc::ptr_eq(
             &owner.private_instance(&key).unwrap().unwrap(),

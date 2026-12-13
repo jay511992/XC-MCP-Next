@@ -1,8 +1,8 @@
 # XC-MCP-Next
 
-炫彩 IDE 的原生 C++ MCP 插件，让 MCP 客户端读取当前编辑状态、维护炫语言工程、查询模块与界面资料，并在后台编译、运行和验证程序。一个 `plug_xcmcp.dll` 提供 **92 个工具**：30 个 `xc_*` 实时 IDE 工具，以及 62 个 `xcide_*` 工作区工具。
+炫彩 IDE 的原生 MCP 插件，让 MCP 客户端读取当前编辑状态、维护炫语言工程、查询模块与界面资料，并在后台编译、运行和验证程序。一个 `plug_xcmcp.dll` 提供 **92 个工具**：30 个 `xc_*` 实时 IDE 工具，以及 62 个 `xcide_*` 工作区工具。
 
-**1.4.0 的全部 92 个工具均在 C++ DLL 内实现，不包含、释放或调用 Python。** 工程和资源处理在 DLL 内执行；编译由 DLL 直接启动隔离 IDE 及其配套编译器；运行交互、调试输出和 PNG 截图通过 Win32/WIC 实现。使用发行 DLL 只需安装插件并配置 HTTP 连接。
+**1.4.0 默认使用 C++，也可以[构建 Rust 候选版](#从源码构建与打包)。** 两个后端都在单个 DLL 内运行，不包含、释放或调用 Python。 工程和资源处理在 DLL 内执行；编译由 DLL 直接启动隔离 IDE 及其配套编译器；运行交互、调试输出和 PNG 截图通过 Win32/WIC 实现。使用发行 DLL 只需安装插件并配置 HTTP 连接。
 
 仓库另外保留可选的 Python `xcbuild` 命令行和 `bridge` 兼容脚本。它们是独立入口，需要使用者自行运行；原生 DLL 的构建和运行不依赖这些脚本。
 
@@ -11,7 +11,7 @@
 | 能力 | 具体功能 |
 | --- | --- |
 | 实时 IDE 操作 | 查询活动工程、解析状态、编辑缓冲、函数和符号；打开、新建、导入文件；保存并发送编译菜单命令 |
-| 输出与弹窗诊断 | 读取或清空输出窗格；读取当前 IDE 的 Win32/XCGUI 提示框正文，返回截断、读取失败与超时信息 |
+| 输出与弹窗诊断 | 读取输出窗格；读取当前 IDE 的 Win32/XCGUI 提示框正文，返回截断、读取失败与超时信息 |
 | 工程维护 | 从官方模板创建工程；切换现有配置和 x86/x64 平台；维护源码登记、断点、监视表达式和书签；检查磁盘工程 |
 | 文本读写 | 读取和更新磁盘源码，保留支持的编码、BOM 和换行；支持 UTF-8、UTF-16 LE/BE、GB18030 |
 | 模块管理 | 查询已安装模块、依赖和反向依赖；增删工程引用；通过实时工具生成模块头文件和源文件 |
@@ -46,9 +46,9 @@
 
 1. 保存工程并关闭要更新的 IDE。
 2. 将发行包中的 `plug_xcmcp.dll` 复制到 `<IDE>/data/plug/plug_xcmcp.dll`；旧版本备份放在插件目录外。
-3. 重启 IDE，在输出窗格找到 MCP 地址，单实例通常为 `http://127.0.0.1:18766/mcp`。
+3. 重启 IDE，在 C++ 版的输出窗格或 Rust 版 DLL 同目录的 `xc_mcp_next.log` 查找 MCP 地址，单实例通常为 `http://127.0.0.1:18766/mcp`。
 4. 在客户端添加下面的 HTTP 配置，地址替换为实际输出地址。
-5. 调用 `tools/list` 和 `xc_status`，确认有 92 个工具、版本为 `1.4.0`、`workspaceBackend` 为 `native C++`。
+5. 调用 `tools/list` 和 `xc_status`，确认有 92 个工具、版本为 `1.4.0`、`workspaceBackend` 与安装版本一致（`native C++` 或 `native Rust`）。
 
 ```json
 {
@@ -97,7 +97,7 @@
 | 工程与项目树 | `xc_list_projects`、`xc_open_in_ide`、`xc_tree_probe` | 枚举工程、打开文件、查询/选择/清理项目树 |
 | 符号与函数 | `xc_symbol`、`xc_goto_function`、`xc_list_functions` | 查询符号、定位函数及枚举函数 |
 | 模块 | `xc_module_info`、`xc_module_list`、`xc_module_search`、`xc_module_add`、`xc_module_remove`、`xc_module_create` | 查询、引用管理与模块骨架生成 |
-| 开发探测 | `xc_probe_cmd` | 低层命令探测；按 schema 提供 `allow_unsafe` 与确认参数 |
+| 开发探测 | `xc_probe_cmd` | Rust 仅支持已确认的只读窗格查询，见[调用范围](doc/SINGLE_DLL.md#使用) |
 
 批量导入目录需先存在于 IDE 项目树中。文件打开、新建、导入、保存和相关菜单操作在 IDE 主线程执行。编辑器缓冲与磁盘内容可能不同，修改磁盘或进行工作区编译前应保存需要保留的编辑。
 
@@ -274,38 +274,54 @@ python -I -B xcbuild\xcbuild.py doctor --project 'D:\work\Demo\Demo.xcproj'
 
 ## 从源码构建与打包
 
-构建需要 Windows x64、PowerShell、兼容 IDE、MSVC 2022 和 Windows SDK。当前脚本使用 IDE 配套的 MSVC 14.41.34120 / SDK 10.0.19041.0，无需 Python：
+默认后端是 C++。Windows x64 上运行以下命令，会使用 IDE 配套的 MSVC 14.41.34120 / Windows SDK 10.0.19041.0 编译，并审计 AMD64 DLL 的导入项和插件导出：
 
 ```powershell
-pwsh -File dll/build.ps1 -IdeRoot I:/xcide
-pwsh -File dll/verify-native.ps1 -Dll out/native-dll/plug_xcmcp.dll
+pwsh -File dll/build.ps1 -Backend Cpp -IdeRoot I:/xcide
+pwsh -File dll/verify-native.ps1 -Backend Cpp -Dll out/native-dll/plug_xcmcp.dll
 ```
 
-`dll/build.ps1` 和 `build.bat` 均输出 `out/native-dll/plug_xcmcp.dll`，包含全部 92 个工具。DLL 独占输出目录；中间文件、构建报告和二进制审计放在同级的 `out/native-dll.build/`。构建不会自动替换已安装插件。
+可用 `XC_MCP_BACKEND=cpp` 或 `rust` 指定构建、验收和打包后端，显式命令参数优先。Rust 默认关闭 `log-pane`，启动地址记录在 DLL 同目录的 `xc_mcp_next.log`。它使用锁定的离线依赖、Rust 1.75.0 和 `x86_64-pc-windows-msvc`，执行默认 release 构建，不启用验收 feature：
+
+```powershell
+pwsh -File dll/build.ps1 -Backend Rust -IdeRoot I:/xcide
+pwsh -File dll/verify-native.ps1 -Backend Rust -Dll out/rust-dll/plug_xcmcp.dll
+```
+
+两个后端都包含 92 个工具 schema，构建会检查仅有原来的四个插件导出。Rust 是显式选择的候选构建；构建不会替换已安装插件或改变默认的 C++ 发行路径。
 
 ```text
 out/
-  native-dll/
-    plug_xcmcp.dll          # 可直接复制到 IDE 插件目录
-  native-dll.build/         # .obj、.lib、.exp 和 JSON 报告
-  single-dll/               # 打包后的 DLL、安装说明与配置
-  xc-mcp-next-single-dll-win-x64.zip
+  native-dll/                              # 默认 C++ DLL
+  native-dll.build/                        # C++ 中间文件及 JSON 报告
+  rust-dll/                                 # 显式 Rust DLL
+  rust-dll.build/                           # Rust Cargo target 及 JSON 报告
+  single-dll/                               # C++ 安装包目录
+  rust-single-dll/                          # Rust 安装包目录
+  xc-mcp-next-single-dll-win-x64.zip        # C++ 包
+  xc-mcp-next-single-dll-rust-win-x64.zip   # Rust 包
 ```
 
-`-IdeRoot` 必须是已有的安装目录；相对路径按调用脚本时的当前目录解析，带空格的路径请加引号。`-OutputDirectory` 可指定 DLL 目录，对应中间目录为同级的 `<目录名>.build/`；`-CompileOnly` 只在中间目录生成目标文件。`verify-native.ps1` 默认也将审计写入该中间目录，可用 `-ReportPath` 单独指定报告路径。
+`-IdeRoot` 必须指向已有安装目录；路径可用引号包裹。`-OutputDirectory` 可指定独立 DLL 目录，对应报告和中间产物放在同级的 `<目录名>.build/`。`-CompileOnly` 仅适用于 C++。
 
-开发验收使用 Python 测试驱动和参考 CLI 创建隔离夹具；它们不参与 DLL 的构建、发行或运行：
+开发验收使用 Python 测试驱动和隔离 IDE；它们不参与 DLL 的构建或运行：
 
 ```powershell
-python -I -B -X utf8 test/test_single_dll_functional.py --dll out/native-dll/plug_xcmcp.dll
-pwsh -File dll/package.ps1 -Dll out/native-dll/plug_xcmcp.dll -FunctionalReport out/functional/<本次运行>/report.json
+python -I -B -X utf8 test/test_single_dll_functional.py --backend Cpp --dll out/native-dll/plug_xcmcp.dll
+pwsh -File dll/package.ps1 -Backend Cpp -FunctionalReport out/functional/<本次运行>/report.json
+
+# Rust 版在私有桌面上验证，第二条命令通过后打包
+python -X utf8 -B test/test_single_dll_functional.py --backend Rust
+python -X utf8 -B dll/verify.py --backend Rust --functional-report out/functional/<Rust 实测运行>/report.json
 ```
 
-打包从同级的 `<目录名>.build/` 读取构建报告，也兼容旧版 DLL 旁的报告，可用 `-BuildReport` 显式指定。打包只接受与该 DLL 的 SHA-256 一致的构建报告及 92/92 工具通过的实测报告，生成 `out/single-dll/` 与 `out/xc-mcp-next-single-dll-win-x64.zip`。ZIP 包含 DLL、构建/二进制审计、安装说明、HTTP 配置和 `verification/` 中的调用记录及截图。
+Rust 打包使用 `-Backend Rust` 和与 Rust DLL 匹配的完整实测报告；脚本会核对报告中的 DLL 完整性、92 项目录、每项工具至少一次成功的非 dry-run 调用及构建后端。构建和打包路径彼此独立，Rust 包写入 `out/rust-single-dll/` 和 `out/xc-mcp-next-single-dll-rust-win-x64.zip`。ZIP 包含 DLL、构建/二进制审计、安装说明、HTTP 配置和 `verification/` 中的调用记录及截图。
 
 ## 验证记录
 
-**2026-11-29 源码验证**：最终构建的 DLL 通过原生二进制审计；隔离 IDE 中 **92/92 工具通过，18 个场景、190 次调用，零错误、零失败、零跳过**。同一 DLL 的 `xcbuild` 后台实机专项 4/4 通过；1,298 次桌面采样未发现前台占用或输入桌面窗口泄漏。另有 95 项离线/测试宿主回归通过，3 项可选实机用例跳过。完整哈希、证据及范围见 [本次验证记录](doc/FUNCTIONAL_VERIFICATION.md#2026-11-29-源码回归) 和 [本次 JSON 摘要](doc/verification/source-regressions-20261129.json)；复验入口见 [原生工作区验证](doc/WORKSPACE.md#定向回归) 和 [CLI 验证说明](xcbuild/README.md#验证范围)。本次只提交源码、测试和文档，不发布新的 DLL 或 ZIP。
+**2026-12-13 Rust x64 候选** 在隔离的炫彩 IDE 3.3.9 中通过 18 个场景，198 次调用覆盖 92 个工具。每个工具至少有一次成功的非预演调用。`xc_probe_cmd` 验证只读窗格查询，未执行旧版命令 20、21。`xc_reset_parse_count` 在空闲副本中完成零值写入和回读。详见 [Rust 实测范围](doc/rust-migration/IMPLEMENTATION_STATUS.md)。
+
+**2026-11-29 C++ 源码验证**：最终构建的 DLL 通过原生二进制审计；隔离 IDE 中 **92/92 工具通过，18 个场景、190 次调用，零错误、零失败、零跳过**。同一 DLL 的 `xcbuild` 后台实机专项 4/4 通过；1,298 次桌面采样未发现前台占用或输入桌面窗口泄漏。另有 95 项离线/测试宿主回归通过，3 项可选实机用例跳过。完整哈希、证据及范围见 [本次验证记录](doc/FUNCTIONAL_VERIFICATION.md#2026-11-29-源码回归) 和 [本次 JSON 摘要](doc/verification/source-regressions-20261129.json)；复验入口见 [原生工作区验证](doc/WORKSPACE.md#定向回归) 和 [CLI 验证说明](xcbuild/README.md#验证范围)。本次只提交源码、测试和文档，不发布新的 DLL 或 ZIP。
 
 下表是**截至 2026-11-28 的历史实测**，不是对后续源码的复验。
 

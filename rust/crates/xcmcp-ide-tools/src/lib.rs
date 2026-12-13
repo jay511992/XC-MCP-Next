@@ -6,11 +6,13 @@
 //! than a simulated success.
 
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 use xcmcp_core::{ErrorKind, RetrySafety, ToolContext, ToolError, ToolRegistry};
 use xcmcp_host_win::{HostContext, KeyCommand, MenuCommand, ModuleLookup};
 
@@ -24,11 +26,14 @@ const DEFAULT_OUTPUT_CHARS: usize = 60_000;
 const DEFAULT_OUTPUT_LINES: usize = 200;
 const FUNCTION_SCAN_CHECK_BYTES: usize = 16 * 1024;
 const FUNCTION_MATCH_CHECK_STEPS: usize = 16 * 1024;
+const MODULE_HEADER_CACHE_CAPACITY: usize = 4096;
+const MODULE_DIRECTORY_CACHE_CAPACITY: usize = 8192;
 
 /// Registry for the canonical 30 live tools.
 pub struct LiveTools {
     host: Option<Arc<dyn HostContext>>,
     runtime: Option<Arc<dyn LiveRuntime>>,
+    additional_tools: usize,
 }
 
 impl Clone for LiveTools {
@@ -36,6 +41,7 @@ impl Clone for LiveTools {
         Self {
             host: self.host.as_ref().map(Arc::clone),
             runtime: self.runtime.as_ref().map(Arc::clone),
+            additional_tools: self.additional_tools,
         }
     }
 }
@@ -61,6 +67,7 @@ impl LiveTools {
         Self {
             host: None,
             runtime: None,
+            additional_tools: 0,
         }
     }
 
@@ -69,6 +76,7 @@ impl LiveTools {
         Self {
             host: Some(host),
             runtime: None,
+            additional_tools: 0,
         }
     }
 
@@ -81,7 +89,14 @@ impl LiveTools {
         Self {
             host: Some(host),
             runtime: Some(runtime),
+            additional_tools: 0,
         }
+    }
+
+    /// Include tools published alongside this registry in the server status.
+    pub fn with_additional_tools(mut self, count: usize) -> Self {
+        self.additional_tools = count;
+        self
     }
 
     fn host(&self, operation: &str) -> Result<&dyn HostContext, ToolError> {
@@ -159,9 +174,7 @@ impl LiveTools {
             "xc_parse_status" => self.parse_status(context),
             "xc_reset_parse_count" => self.reset_parse_count(context),
             "xc_get_dialogs" => self.dialogs(arguments, context),
-            "xc_probe_cmd" => Err(host_unavailable(
-                "xc_probe_cmd execution is disabled; allow_unsafe and confirm do not enable it. Static inspection confirms types 20/21 enqueue plugin callbacks 13/14; type 21 dereferences the C++ tool's null UTF-16 payload when the IDE queue is active, and type 20 also forwards null. Other command IDs lack a validated safe call contract",
-            )),
+            "xc_probe_cmd" => self.probe_pane(arguments, context),
             "xc_server" => self.server_action(arguments, context),
             "xc_get_project" => {
                 let project = self.host("xc_get_project")?.project(context)?;
@@ -245,6 +258,7 @@ impl LiveTools {
             .parent()
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let (module_cache_hits, module_cache_misses) = module_scan_cache().stats();
         let mut result = json!({
             "ok": true,
             "server": "xc-mcp-next",
@@ -257,7 +271,7 @@ impl LiveTools {
             "instanceId": runtime.instance_id,
             "pid": runtime.pid,
             "httpRunning": runtime.running,
-            "toolCount": 30,
+            "toolCount": catalog().len() + self.additional_tools,
             "mcpLogPane": runtime.log.pane,
             "mcpLogVisible": runtime.log.visible,
             "mcpLogRows": runtime.log.rows,
@@ -268,8 +282,8 @@ impl LiveTools {
             "abi": "3.3.9",
             "pluginDir": plugin_dir,
             "ideImage": host.ide_image,
-            "modCacheHits": 0,
-            "modCacheMisses": 0,
+            "modCacheHits": module_cache_hits,
+            "modCacheMisses": module_cache_misses,
             "parseCountWritable": host.parse_count_writable
         });
         if let Some(reason) = host.parse_count_block_reason {
@@ -278,6 +292,43 @@ impl LiveTools {
             }
         }
         Ok(result)
+    }
+
+    fn probe_pane(
+        &self,
+        arguments: &Map<String, Value>,
+        context: &ToolContext<'_>,
+    ) -> Result<Value, ToolError> {
+        use xcmcp_host_win::{
+            PANE_FILEVIEW, PANE_OUTPUT_DEBUG, PANE_OUTPUT_DEBUG_EDIT, SET_GET_HELE,
+        };
+        match arguments["cmd_id"].as_i64() {
+            Some(20 | 21) => return Err(host_unavailable(
+                "Task execution is disabled; allow_unsafe and confirm do not enable it. Types 20/21 enqueue plugin callbacks 13/14; type 21 dereferences the C++ tool's null UTF-16 payload when the IDE queue is active, and type 20 also forwards null.",
+            )),
+            Some(id) if id == i64::from(SET_GET_HELE) => {}
+            _ => return Ok(business_error("仅支持只读窗格查询 cmd_id=6")),
+        }
+        let pane = arguments
+            .get("arg0")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok());
+        let Some(id @ (PANE_FILEVIEW | PANE_OUTPUT_DEBUG | PANE_OUTPUT_DEBUG_EDIT)) = pane else {
+            return Ok(business_error(
+                "arg0 必须是已验证的窗格 ID 1001、1012 或 1101",
+            ));
+        };
+        if arguments.get("allow_unsafe") != Some(&Value::Bool(true))
+            || arguments.get("confirm").and_then(Value::as_str) != Some("I-UNDERSTAND-THE-RISK")
+        {
+            return Ok(
+                json!({"ok": false, "cmd_id": SET_GET_HELE, "error": "只读窗格查询需要 allow_unsafe=true 和二次确认", "hint": "请同时传 confirm=I-UNDERSTAND-THE-RISK"}),
+            );
+        }
+        let (rc, dump) = self.host("xc_probe_cmd")?.pane_diagnostic(id, context)?;
+        Ok(
+            json!({"ok": true, "cmd_id": SET_GET_HELE, "arg0": id, "rc": rc, "unsafe": true, "dump": dump}),
+        )
     }
 
     fn parse_status(&self, context: &ToolContext<'_>) -> Result<Value, ToolError> {
@@ -1696,7 +1747,7 @@ impl LiveTools {
         let mut modules = Vec::new();
         for root in &roots {
             context.check()?;
-            match scan_module_dir(root, 0, &mut modules, limit, context) {
+            match scan_module_dir(root, 0, &mut modules, limit, module_scan_cache(), context) {
                 Ok(()) => {}
                 Err(error) if error.kind == ErrorKind::OperationFailed && !root.exists() => {}
                 Err(error) => return Err(error),
@@ -1715,6 +1766,168 @@ struct ModuleEntry {
     remark: String,
     deps: Vec<String>,
     path: String,
+}
+
+#[derive(Clone)]
+struct CachedModuleHeader {
+    modified: SystemTime,
+    size: u64,
+    entry: ModuleEntry,
+}
+
+#[derive(Clone)]
+struct CachedModuleDirectory {
+    modified: Option<SystemTime>,
+    subdirs: Vec<std::ffi::OsString>,
+    module_files: Vec<std::ffi::OsString>,
+}
+
+#[derive(Default)]
+struct ModuleScanCache {
+    headers: Mutex<HashMap<PathBuf, CachedModuleHeader>>,
+    directories: Mutex<HashMap<PathBuf, CachedModuleDirectory>>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl ModuleScanCache {
+    fn stats(&self) -> (u64, u64) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+        )
+    }
+
+    fn get_header(
+        &self,
+        path: &Path,
+        modified: Option<SystemTime>,
+        size: u64,
+    ) -> Option<ModuleEntry> {
+        let entry = self
+            .headers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(path)
+            .filter(|cached| Some(cached.modified) == modified && cached.size == size)
+            .map(|cached| cached.entry.clone());
+        if entry.is_some() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+        }
+        entry
+    }
+
+    fn store_header(
+        &self,
+        path: PathBuf,
+        modified: Option<SystemTime>,
+        size: u64,
+        entry: ModuleEntry,
+    ) {
+        let Some(modified) = modified else {
+            return;
+        };
+        let mut headers = self
+            .headers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if headers.len() >= MODULE_HEADER_CACHE_CAPACITY {
+            headers.clear();
+        }
+        headers.insert(
+            path,
+            CachedModuleHeader {
+                modified,
+                size,
+                entry,
+            },
+        );
+    }
+
+    fn directory_listing(
+        &self,
+        path: &Path,
+        context: &ToolContext<'_>,
+    ) -> Result<Option<CachedModuleDirectory>, ToolError> {
+        context.check()?;
+        let Ok(metadata) = fs::metadata(path) else {
+            return Ok(None);
+        };
+        if !metadata.is_dir() {
+            return Ok(None);
+        }
+        let modified = metadata.modified().ok();
+        if let Some(modified) = modified {
+            let cached = self
+                .directories
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(path)
+                .filter(|cached| cached.modified == Some(modified))
+                .cloned();
+            if cached.is_some() {
+                return Ok(cached);
+            }
+        }
+
+        context.check()?;
+        let Ok(directory) = fs::read_dir(path) else {
+            return Ok(None);
+        };
+        const SKIPPED_DIRS: &[&str] = &["obj", ".git", "doc", "lib", "x64", "x86", "vendor"];
+        let mut listing = CachedModuleDirectory {
+            modified,
+            subdirs: Vec::new(),
+            module_files: Vec::new(),
+        };
+        for entry in directory {
+            context.check()?;
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            if file_type.is_dir() {
+                let name_text = name.to_string_lossy();
+                if !SKIPPED_DIRS.iter().any(|skipped| name_text == *skipped) {
+                    listing.subdirs.push(name);
+                }
+            } else {
+                let name_text = name.to_string_lossy();
+                if name_text.len() >= 10
+                    && name_text.starts_with("module_")
+                    && matches!(
+                        Path::new(&name).extension().and_then(|ext| ext.to_str()),
+                        Some("h" | "xc")
+                    )
+                {
+                    listing.module_files.push(name);
+                }
+            }
+        }
+
+        context.check()?;
+        if modified.is_some() {
+            let mut directories = self
+                .directories
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if directories.len() >= MODULE_DIRECTORY_CACHE_CAPACITY {
+                directories.clear();
+            }
+            directories.insert(path.to_path_buf(), listing.clone());
+        }
+        Ok(Some(listing))
+    }
+}
+
+fn module_scan_cache() -> &'static ModuleScanCache {
+    static CACHE: OnceLock<ModuleScanCache> = OnceLock::new();
+    CACHE.get_or_init(ModuleScanCache::default)
 }
 
 fn is_live_tool(name: &str) -> bool {
@@ -1897,10 +2110,6 @@ fn preflight_probe(arguments: &Map<String, Value>) -> Option<Value> {
             "cmd_id 必须在 1..21 之间（对应 funSet 的 type 编号）",
         ));
     }
-    // Keep the legacy fields in the published schema and accept them as input,
-    // but never let a confirmation flag enable this disabled operation.
-    let _legacy_allow_unsafe = arguments.get("allow_unsafe");
-    let _legacy_confirmation = arguments.get("confirm");
     None
 }
 
@@ -2648,130 +2857,134 @@ fn scan_module_dir(
     depth: usize,
     output: &mut Vec<ModuleEntry>,
     limit: usize,
+    cache: &ModuleScanCache,
     context: &ToolContext<'_>,
 ) -> Result<(), ToolError> {
     context.check()?;
     if depth > 4 || output.len() >= limit {
         return Ok(());
     }
-    let Ok(directory) = fs::read_dir(root) else {
+    let Some(listing) = cache.directory_listing(root, context)? else {
         return Ok(());
     };
-    const SKIPPED_DIRS: &[&str] = &["obj", ".git", "doc", "lib", "x64", "x86", "vendor"];
-    let mut subdirs = Vec::new();
-    let mut files = Vec::new();
-    for entry in directory {
-        context.check()?;
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        if file_type.is_dir() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !SKIPPED_DIRS.iter().any(|skipped| name == *skipped) {
-                subdirs.push(path);
-            }
-        } else {
-            files.push(path);
-        }
-    }
-    for path in files {
+    for name in listing.module_files {
         context.check()?;
         if output.len() >= limit {
             break;
         }
-        let file = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        if file.len() < 10
-            || !file.starts_with("module_")
-            || !matches!(path.extension().and_then(|e| e.to_str()), Some("h" | "xc"))
-        {
+        let path = root.join(&name);
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() {
             continue;
         }
+        let modified = metadata.modified().ok();
+        let size = metadata.len();
+        if let Some(entry) = cache.get_header(&path, modified, size) {
+            output.push(entry);
+            continue;
+        }
+        let file = name.to_string_lossy().into_owned();
         let mut module = ModuleEntry {
-            file: file.clone(),
-            name: file.clone(),
+            file,
+            name: String::new(),
             version: String::new(),
             author: String::new(),
             remark: String::new(),
             deps: Vec::new(),
-            path: path.to_string_lossy().to_string(),
+            path: path.to_string_lossy().into_owned(),
         };
-        if let Ok(raw) = read_bounded(&path) {
-            if let Ok(text) = String::from_utf8(if raw.starts_with(&[0xef, 0xbb, 0xbf]) {
-                raw[3..].to_vec()
-            } else {
-                raw
-            }) {
-                let mut got_remark = false;
-                for line in text.lines().take(320) {
-                    let line = line.trim();
-                    if line.contains("//@模块信息结束") {
-                        break;
-                    }
-                    for (tag, field) in [
-                        ("//@模块名称", 0),
-                        ("//@版本", 1),
-                        ("//@作者", 2),
-                        ("//@模块备注", 3),
-                    ] {
-                        if let Some(value) = line.strip_prefix(tag) {
-                            if field == 1 && line.starts_with("//@版本信息") {
-                                continue;
-                            }
-                            let value = value.trim();
-                            match field {
-                                0 => module.name = value.into(),
-                                1 => module.version = value.into(),
-                                2 => module.author = value.into(),
-                                3 => {
-                                    module.remark = value.into();
-                                    got_remark = !value.is_empty();
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    if let Some(value) = line.strip_prefix("//@依赖") {
-                        module.deps.extend(
-                            value
-                                .split(|c: char| {
-                                    c == ',' || c == ';' || c.is_whitespace() || c == '"'
-                                })
-                                .filter(|v| !v.is_empty() && *v != "无")
-                                .map(str::to_owned),
-                        );
-                        continue;
-                    }
-                    if !got_remark
-                        && !module.name.is_empty()
-                        && line.len() > 2
-                        && !line.starts_with('/')
-                        && module.remark.is_empty()
-                        && !line.starts_with("//@")
-                    {
-                        module.remark = line.to_owned();
-                    }
+        // Keep unreadable modules in the listing, but retry them on the next scan.
+        let parsed = match read_bounded_with_check(&path, || context.check()) {
+            Ok(raw) => match std::str::from_utf8(&raw) {
+                Ok(text) => {
+                    parse_module_header(
+                        text.strip_prefix('\u{feff}').unwrap_or(text),
+                        &mut module,
+                        context,
+                    )?;
+                    true
                 }
-            }
+                Err(_) => false,
+            },
+            Err(error) if error.kind == ErrorKind::OperationFailed => false,
+            Err(error) => return Err(error),
+        };
+        if module.name.is_empty() {
+            module.name.clone_from(&module.file);
+        }
+        if parsed {
+            cache.store_header(path, modified, size, module.clone());
         }
         output.push(module);
     }
-    for subdir in subdirs {
-        context.check()?;
+    for name in listing.subdirs {
         if output.len() >= limit {
             break;
         }
-        scan_module_dir(&subdir, depth + 1, output, limit, context)?;
+        scan_module_dir(&root.join(name), depth + 1, output, limit, cache, context)?;
+    }
+    context.check()
+}
+
+fn parse_module_header(
+    text: &str,
+    module: &mut ModuleEntry,
+    context: &ToolContext<'_>,
+) -> Result<(), ToolError> {
+    let mut got_remark = false;
+    for line in text.lines().take(320) {
+        context.check()?;
+        let line = line.trim();
+        if line.contains("//@模块信息结束") {
+            break;
+        }
+        for (tag, field) in [
+            ("//@模块名称", 0),
+            ("//@版本", 1),
+            ("//@作者", 2),
+            ("//@模块备注", 3),
+        ] {
+            if let Some(value) = line.strip_prefix(tag) {
+                if field == 1 && line.starts_with("//@版本信息") {
+                    continue;
+                }
+                let value = value.trim();
+                match field {
+                    0 => module.name = value.into(),
+                    1 => module.version = value.into(),
+                    2 => module.author = value.into(),
+                    3 => {
+                        module.remark = value.into();
+                        got_remark = !value.is_empty();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(value) = line.strip_prefix("//@依赖") {
+            module.deps.extend(
+                value
+                    .split(|c: char| c == ',' || c == ';' || c.is_whitespace() || c == '"')
+                    .filter(|v| !v.is_empty() && *v != "无")
+                    .map(str::to_owned),
+            );
+            continue;
+        }
+        if !got_remark
+            && !module.name.is_empty()
+            && line.len() > 2
+            && !line.starts_with('/')
+            && module.remark.is_empty()
+            && !line.starts_with("//@")
+        {
+            module.remark = line.to_owned();
+        }
     }
     Ok(())
 }
+
 fn file_name(path: &str) -> String {
     Path::new(path)
         .file_name()
@@ -3198,7 +3411,7 @@ mod tests {
         assert!(!valid_dialog_limit(&json!("16000")));
     }
     #[test]
-    fn probe_preflight_blocks_unverified_calls_before_host_dispatch() {
+    fn probe_preflight_checks_command_range_before_typed_dispatch() {
         for arguments in [
             json!({"cmd_id":4}),
             json!({"cmd_id":4,"allow_unsafe":true,"confirm":"I-UNDERSTAND-THE-RISK"}),
@@ -3217,7 +3430,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_confirmation_fields_never_enable_the_disabled_route() {
+    fn probe_confirmation_fields_never_enable_plugin_events() {
         let tools = LiveTools::new();
         let cancellation = xcmcp_core::Cancellation::default();
         let context = ToolContext {
@@ -3247,6 +3460,52 @@ mod tests {
         assert_eq!(tail_text("a\nb\nc", 2, 100), "b\nc");
         assert_eq!(tail_text("a\nb", 0, 100), "a\nb");
         assert_eq!(tail_text("中文\n尾", 1, 4), "尾");
+    }
+
+    #[test]
+    fn module_cache_observes_file_edits_and_directory_changes() {
+        let root = std::env::temp_dir().join(format!("xcmcp-module-scan-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("module_demo.h");
+        fs::write(&path, "//@模块名称 初始").unwrap();
+        let cache = ModuleScanCache::default();
+        let cancellation = xcmcp_core::Cancellation::default();
+        let context = ToolContext {
+            cancellation: &cancellation,
+            deadline: None,
+        };
+        let scan = || {
+            let mut modules = Vec::new();
+            scan_module_dir(&root, 0, &mut modules, 10, &cache, &context).unwrap();
+            modules
+        };
+        assert_eq!(scan()[0].name, "初始");
+        assert_eq!(cache.stats(), (0, 1));
+        assert_eq!(scan()[0].name, "初始");
+        assert_eq!(cache.stats(), (1, 1));
+        fs::write(&path, "//@模块名称 已修改").unwrap();
+        assert_eq!(scan()[0].name, "已修改");
+        assert_eq!(cache.stats(), (1, 2));
+        let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(cache
+            .get_header(
+                &path,
+                Some(stamp + std::time::Duration::from_secs(1)),
+                fs::metadata(&path).unwrap().len()
+            )
+            .is_none());
+        let added = root.join("module_second.xc");
+        fs::write(&added, "").unwrap();
+        assert_eq!(scan().len(), 2);
+        fs::remove_file(path).unwrap();
+        let entries = scan();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "module_second.xc");
+        cancellation.cancel();
+        let error = scan_module_dir(&root, 0, &mut Vec::new(), 10, &cache, &context).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Cancelled);
+        fs::remove_file(added).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]

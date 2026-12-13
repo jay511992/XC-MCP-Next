@@ -185,7 +185,7 @@ pub(super) fn handle(tool: &str, call: Call<'_>) -> Result<Value, ToolError> {
 }
 
 fn project_template_list(call: &Call<'_>) -> Result<Value, ToolError> {
-    let root = call.ide.join("data/template/项目模板/炫语言");
+    let root = canonical_path(&call.ide.join("data/template/项目模板/炫语言"))?;
     let mut templates = Vec::new();
     for file in files(&root, true, false, call.context)? {
         call.check()?;
@@ -214,7 +214,7 @@ fn project_new(call: &Call<'_>) -> Result<Value, ToolError> {
     if destination.exists() {
         return Err(operation("Project destination exists"));
     }
-    let root = call.ide.join("data/template/项目模板/炫语言");
+    let root = canonical_path(&call.ide.join("data/template/项目模板/炫语言"))?;
     let mut template_file = root.join("空白窗口程序/空白窗口程序/project/template.xcproj");
     if let Some(template_id) = call.arguments.get("template_id").and_then(Value::as_str) {
         let mut found = None;

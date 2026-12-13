@@ -709,6 +709,16 @@ pub(super) fn files(
     include_generated: bool,
     context: &ToolContext<'_>,
 ) -> Result<Vec<PathBuf>, ToolError> {
+    matching_files(root, recursive, include_generated, context, |_, _| true)
+}
+
+fn matching_files(
+    root: &Path,
+    recursive: bool,
+    include_generated: bool,
+    context: &ToolContext<'_>,
+    include: impl Fn(&Path, bool) -> bool,
+) -> Result<Vec<PathBuf>, ToolError> {
     const GENERATED: &[&str] = &[
         ".git",
         ".svn",
@@ -727,8 +737,9 @@ pub(super) fn files(
             path_text(root)
         )));
     }
-    let root = canonical_path(root)?;
-    let mut pending = vec![root.clone()];
+    // Keep the caller's root spelling for catalog-relative IDs. A private IDE
+    // mounts its catalog roots as junctions into the installation.
+    let mut pending = vec![root.to_path_buf()];
     let mut output = Vec::new();
     while let Some(directory) = pending.pop() {
         context.check()?;
@@ -746,9 +757,18 @@ pub(super) fn files(
         for entry in entries.into_iter().rev() {
             context.check()?;
             let path = entry.path();
-            let metadata = fs::symlink_metadata(&path)
+            let metadata = entry
+                .metadata()
                 .map_err(|_| operation("Directory entry cannot be read"))?;
-            if metadata.file_type().is_symlink() {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    continue;
+                }
+            }
+            if metadata.file_type().is_symlink() || !include(&path, metadata.is_dir()) {
                 continue;
             }
             if metadata.is_dir() {

@@ -79,6 +79,79 @@ pub fn host_paths() -> Result<HostPaths, ToolError> {
     }
 }
 
+/// Append one UTF-8 lifecycle line beside the loaded plugin DLL.
+///
+/// File logging is best-effort for callers: an unavailable path or disk write
+/// is returned as an error so it cannot change plugin initialization or exit
+/// success. Embedded line breaks are flattened to keep each record readable.
+pub fn append_plugin_log_line(message: &str) -> Result<(), ToolError> {
+    let path = host_paths()?.plugin_file.with_file_name("xc_mcp_next.log");
+    let _guard = plugin_log_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    write_plugin_log_line(&path, &plugin_log_timestamp(), message)
+        .map_err(|error| plugin_log_error(format!("cannot append plugin log: {error}")))
+}
+
+fn plugin_log_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn flatten_log_line(message: &str) -> String {
+    message
+        .chars()
+        .map(|character| match character {
+            '\r' | '\n' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+fn write_plugin_log_line(
+    path: &std::path::Path,
+    timestamp: &str,
+    message: &str,
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    let line = format!("[{timestamp}] {}\n", flatten_log_line(message));
+    file.write_all(line.as_bytes())
+}
+
+fn plugin_log_error(message: String) -> ToolError {
+    ToolError::new(
+        ErrorKind::OperationFailed,
+        message,
+        xcmcp_core::RetrySafety::NotRetryable,
+    )
+}
+
+#[cfg(windows)]
+fn plugin_log_timestamp() -> String {
+    abi::local_timestamp()
+}
+
+#[cfg(not(windows))]
+fn plugin_log_timestamp() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let seconds = elapsed.as_secs();
+    format!(
+        "{:02}:{:02}:{:02}.{:03}Z",
+        seconds / 3600 % 24,
+        seconds / 60 % 60,
+        seconds % 60,
+        elapsed.subsec_millis()
+    )
+}
+
 /// Own one extra loader reference to the module containing this adapter.
 ///
 /// The plugin acquires this lease before it creates a dispatcher or any other
@@ -158,6 +231,19 @@ impl Data {
             false
         }
     }
+}
+
+// Match hexDump in tools.cpp, including a space after every eight bytes.
+// Serialize the initialized x64 fields only. Never follow an output handle.
+fn pane_dump(data: &Data) -> String {
+    use std::fmt::Write;
+    let mut dump = String::with_capacity(16 * 17);
+    let first = (data.r#type as u32 as u64) | ((data.id as u32 as u64) << 32);
+    for word in std::iter::once(first).chain(data.v[..15].iter().map(|slot| *slot as usize as u64))
+    {
+        write!(dump, "{:016X} ", word.swap_bytes()).expect("writing to String cannot fail");
+    }
+    dump
 }
 
 /// The host invokes the function with a pointer to a writable `Data` payload.
@@ -429,6 +515,10 @@ impl HostHandles {
     }
 
     fn call_pane(&self, pane_id: i32) -> Result<*mut core::ffi::c_void, ToolError> {
+        self.query_pane(pane_id).map(|(_, data)| data.v[0])
+    }
+
+    fn query_pane(&self, pane_id: i32) -> Result<(i32, Data), ToolError> {
         if !(PANE_ID_MIN..=PANE_ID_MAX).contains(&pane_id) {
             return Err(ToolError::new(
                 ErrorKind::InvalidInput,
@@ -446,8 +536,8 @@ impl HostHandles {
         let mut data = Data::zeroed(SET_GET_HELE, pane_id);
         // SAFETY: type 6/getHELE is measured, and the stack payload has the
         // measured repr(C) layout. The host writes only the opaque output slot.
-        unsafe { boundary::invoke(self.fun_set, &mut data) };
-        Ok(data.v[0])
+        let rc = unsafe { boundary::invoke(self.fun_set, &mut data) };
+        Ok((rc, data))
     }
 
     fn main_window(&self) -> Result<*mut core::ffi::c_void, ToolError> {
@@ -537,6 +627,15 @@ pub trait HostContext: Send + Sync {
         Err(host_unavailable(
             "IDE parse-count reset is unavailable from this adapter",
         ))
+    }
+    /// Read-only type-6 diagnostic. No caller-provided command or pointer
+    /// crosses the host boundary. The string is the C++ diagnostic hex dump.
+    fn pane_diagnostic(
+        &self,
+        _pane_id: i32,
+        _context: &ToolContext<'_>,
+    ) -> Result<(i32, String), ToolError> {
+        Err(host_unavailable("IDE pane diagnostics are unavailable"))
     }
     fn pane_handle(
         &self,
@@ -902,6 +1001,17 @@ impl HostContext for HostContextHandle {
             Err(host_unavailable("Windows IDE host is unavailable"))
         }
     }
+    fn pane_diagnostic(
+        &self,
+        pane_id: i32,
+        context: &ToolContext<'_>,
+    ) -> Result<(i32, String), ToolError> {
+        self.dispatch_result(context, &mut || {
+            let (rc, data) = self.handles.query_pane(pane_id)?;
+            Ok((rc, pane_dump(&data)))
+        })
+    }
+
     fn pane_handle(
         &self,
         pane_id: i32,
@@ -1184,6 +1294,7 @@ fn host_unavailable(message: &str) -> ToolError {
 mod abi {
     use super::*;
     use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
 
     #[link(name = "user32")]
     extern "system" {
@@ -1193,6 +1304,7 @@ mod abi {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcessId() -> u32;
+        fn GetLocalTime(time: *mut SYSTEMTIME);
         fn GetCurrentProcess() -> *mut c_void;
         fn ReadProcessMemory(
             process: *mut c_void,
@@ -1314,6 +1426,16 @@ mod abi {
             return Err(host_unavailable("Windows returned an empty module path"));
         }
         Ok(path)
+    }
+
+    pub(super) fn local_timestamp() -> String {
+        let mut time = SYSTEMTIME::default();
+        // SAFETY: GetLocalTime writes one caller-owned SYSTEMTIME synchronously.
+        unsafe { GetLocalTime(&mut time) };
+        format!(
+            "{:02}:{:02}:{:02}.{:03}",
+            time.wHour, time.wMinute, time.wSecond, time.wMilliseconds
+        )
     }
 
     const PARSE_COUNT_RVA: usize = 0x4B83EC;
@@ -2337,6 +2459,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn plugin_lifecycle_log_appends_utf8_lines_and_flattens_newlines() {
+        let directory = std::env::temp_dir().join(format!(
+            "xcmcp-plugin-log-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("xc_mcp_next.log");
+        let _ = std::fs::remove_file(&path);
+
+        write_plugin_log_line(&path, "12:34:56.789", "OnPlugInit 工程\r\n启动").unwrap();
+        write_plugin_log_line(&path, "12:34:57.001", "OnPlugExit").unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(
+            text,
+            "[12:34:56.789] OnPlugInit 工程  启动\n[12:34:57.001] OnPlugExit\n"
+        );
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
     #[cfg(windows)]
     #[test]
     fn host_paths_use_the_process_image_and_loaded_adapter_module() {
@@ -2430,6 +2576,19 @@ mod tests {
             assert_eq!(align_of::<Data>(), 8);
             assert_eq!(size_of::<Data>(), 256);
         }
+    }
+
+    #[test]
+    fn pane_diagnostic_preserves_the_cpp_grouping_and_byte_order() {
+        let mut data = Data::zeroed(SET_GET_HELE, PANE_OUTPUT_DEBUG_EDIT);
+        data.v[0] = 0x29eusize as *mut _;
+        assert_eq!(
+            pane_dump(&data),
+            format!(
+                "060000004D040000 9E02000000000000 {}",
+                "0000000000000000 ".repeat(14)
+            )
+        );
     }
 
     #[test]

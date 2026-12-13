@@ -61,11 +61,23 @@ registered plugin event list until a callback returns nonzero or the list
 ends. The effects therefore depend on installed plugins and their handlers
 for types 13/14 and the selected ID. Neither branch is a read-only query.
 
+## Read-only pane query in Rust
+
+The IDE SDK `plug_test/plug.h` describes `data_getHELE_` (type 6). The Rust
+adapter uses the same UI-thread pane lookup as the output reader. It accepts
+only `cmd_id=6` with `arg0` set to 1001, 1012 or 1101 and requires both
+`allow_unsafe=true` and `confirm="I-UNDERSTAND-THE-RISK"`. The response keeps
+`unsafe=true` for compatibility with the command classification and returns
+`rc` and the grouped 128-byte diagnostic dump.
+
+In the private IDE 3.3.9 release run, all three pane IDs returned `rc=1` and
+nonzero handles. The confirmation fields cannot enable other command IDs.
+
 ## Consequence for the Rust port
 
 Do not port the zero-payload type-21 call or advertise type 20/21 as verified
-safe diagnostics. Keep execution rejected while preserving tool discovery
-and input-validation compatibility. The rejection can now identify the
+safe diagnostics. Keep both event commands disabled while preserving tool discovery
+and input validation. The rejection can now identify the
 invalid UTF-16 payload and asynchronous plugin-event semantics, rather than
 claim that the immediate implementation is wholly unknown.
 

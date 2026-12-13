@@ -72,7 +72,7 @@ For each slice C++ remains the executable baseline; compare externally visible b
 | `src/http.*`, `src/instance.*`, `src/mcp.*`, `src/json.*` | existing C++ baseline owners, unchanged during Rust migration | baseline tests and HTTP clients |
 | `src/tools.cpp`, `src/dialogs.*`, `src/mcp_log.*`, `src/xcgui_min.h` | existing C++ baseline owners; `src/tools.cpp` also owns current 30-tool schemas | IDE host, 30 tool consumers and tests |
 | `src/workspace.cpp`, `src/workspace_*.cpp`, `src/workspace_catalog.hpp` | existing C++ baseline owners; catalog owns current 62 workspace schemas | workspace clients and tests |
-| `dll/build.ps1`, `dll/package.ps1`, `dll/verify-native.ps1`, `dll/verify.py` | build/release owner; no Rust crate; unchanged until an explicitly staged Rust build integration | local build and package pipeline |
+| `dll/build.ps1`, `dll/package.ps1`, `dll/verify-native.ps1`, `dll/verify.py` | build/release owner for the C++ default and the separate Rust candidate | local build and package pipeline |
 | `bridge/**`, `xcbuild/**`, `wait_ready.py`, `mcp.json` | client/tooling owners; not part of DLL rewrite | external consumers; preserve current health/MCP and instance behavior |
 | `test/**`, `doc/abi.md` | current verification/evidence owner; do not rewrite historical observations as Rust facts | parity and release gates |
 
@@ -94,7 +94,7 @@ The test directory is intentionally owned as a suite rather than split into priv
 
 ## Evidence and remaining release requirements
 
-**C++ remains the production default.** The private IDE run exercised selected live and workspace calls, including a nested private IDE build and program execution. The [private dialog checks](rust-migration/IMPLEMENTATION_STATUS.md#what-the-private-ide-run-verified) verified text, Unicode truncation and closure for visible Win32 and XCGUI dialogs. Rust 1.75.0 passed the all-features workspace tests and built the x64 release DLL. `xc_probe_cmd` retains its schema but [refuses unsafe execution](rust-migration/PROBE_EVIDENCE.md).
+**C++ remains the production default.** The [default Rust release](rust-migration/IMPLEMENTATION_STATUS.md#packaged-release-on-a-private-desktop) passed 18 scenarios with 198 calls in an isolated IDE. All 92 tools had a successful non-dry-run call. The same DLL passed seven single-DLL checks and the binary audit and was packaged separately. The [private dialog checks](rust-migration/IMPLEMENTATION_STATUS.md#what-the-private-ide-run-verified) verified text, Unicode truncation and closure for visible Win32 and XCGUI dialogs. Rust 1.75.0 passed the all-features workspace tests and built the x64 release DLL. `xc_probe_cmd` supports [three read-only pane queries](rust-migration/PROBE_EVIDENCE.md#read-only-pane-query-in-rust). Types 20 and 21 remain blocked. The reset ran only on an idle private IDE with a zero counter.
 
 With the opt-in `ide-acceptance` feature, load, UI work and normal unload ran on the same thread, and event-11 callback entries and returns balanced. The [output pane](rust-migration/LOG_PANE_DESIGN.md) was visible and remains off by default.
 

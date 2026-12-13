@@ -196,6 +196,17 @@ impl HostContext for FakeHost {
         })
     }
 
+    fn pane_diagnostic(
+        &self,
+        pane_id: i32,
+        context: &ToolContext<'_>,
+    ) -> Result<(i32, String), ToolError> {
+        assert_eq!(pane_id, 1101);
+        self.route("pane_diagnostic", context, || {
+            Ok((7, "test snapshot".into()))
+        })
+    }
+
     fn pane_handle(
         &self,
         _pane_id: i32,
@@ -887,6 +898,36 @@ fn output_propagates_cancellation_after_the_full_snapshot_before_tail_work() {
 
     assert_eq!(error.kind, ErrorKind::Cancelled);
     assert_eq!(error.retry_safety, RetrySafety::OutcomeUnknown);
+}
+
+#[test]
+fn probe_only_dispatches_confirmed_read_only_panes() {
+    let host = Arc::new(FakeHost::new("demo"));
+    let tools = LiveTools::with_host(host.clone());
+    let cancellation = Cancellation::default();
+    let args =
+        json!({"cmd_id":6,"arg0":1101,"allow_unsafe":true,"confirm":"I-UNDERSTAND-THE-RISK"});
+    for (field, value) in [
+        ("cmd_id", json!(1)),
+        ("cmd_id", json!(6.5)),
+        ("arg0", json!(1000)),
+        ("arg0", json!(-1)),
+        ("allow_unsafe", json!(false)),
+        ("confirm", json!("")),
+    ] {
+        let mut bad = args.clone();
+        bad[field] = value;
+        assert_eq!(
+            call_json(&tools, "xc_probe_cmd", &bad.to_string(), &cancellation)["ok"],
+            false
+        );
+    }
+    assert!(host.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        call_json(&tools, "xc_probe_cmd", &args.to_string(), &cancellation),
+        json!({"cmd_id":6,"arg0":1101,"ok":true,"unsafe":true,"rc":7,"dump":"test snapshot"})
+    );
+    assert_eq!(*host.calls.lock().unwrap(), ["pane_diagnostic"]);
 }
 
 #[test]

@@ -191,6 +191,12 @@ impl HostOwner {
 
 trait RuntimeTransport: Send + Sync {
     fn start(&self) -> Result<(), String>;
+    fn startup_notice(&self, result: &Result<(), String>) -> String {
+        match result {
+            Ok(()) => "MCP HTTP server started".into(),
+            Err(error) => format!("MCP HTTP server did not start: {error}"),
+        }
+    }
     fn request_stop(&self);
     fn stop(&self);
 }
@@ -223,6 +229,23 @@ impl RuntimeTransport for HttpTransport {
             .start()
             .map(|_| ())
             .map_err(|error| error.to_string())
+    }
+
+    fn startup_notice(&self, result: &Result<(), String>) -> String {
+        match result {
+            Ok(()) => self
+                .transport()
+                .ok()
+                .and_then(Transport::server_info)
+                .map(|server| {
+                    format!(
+                        "MCP 服务已启动  http://127.0.0.1:{}/mcp  instance={}",
+                        server.port, server.instance_id
+                    )
+                })
+                .unwrap_or_else(|| "MCP HTTP server started".into()),
+            Err(error) => format!("MCP 服务启动失败: {error}"),
+        }
     }
 
     fn request_stop(&self) {
@@ -459,13 +482,11 @@ impl RuntimeResources {
                 } else {
                     Err("plugin startup was cancelled".to_string())
                 };
+                let notice = transport.startup_notice(&result);
                 if let Some(pane) = pane {
-                    pane.notice(if result.is_ok() {
-                        "MCP HTTP server started"
-                    } else {
-                        "MCP HTTP server did not start"
-                    });
+                    pane.notice(&notice);
                 }
+                best_effort_plugin_log(|| notice);
                 startup.finish(result);
                 #[cfg(test)]
                 if let Some(worker_exit) = worker_exit {
@@ -805,9 +826,10 @@ fn compose_tool_registry(
     workspace_host: Arc<dyn WorkspaceHost>,
     runtime: Arc<dyn LiveRuntime>,
 ) -> Result<Arc<PluginToolRegistry>, ToolError> {
-    let live: Arc<dyn ToolRegistry> = Arc::new(LiveTools::with_host_and_runtime(host, runtime));
-    let workspace: Arc<dyn ToolRegistry> = Arc::new(WorkspaceTools::new(workspace_host));
-    PluginToolRegistry::new(live, workspace).map(Arc::new)
+    let workspace = WorkspaceTools::new(workspace_host);
+    let live = LiveTools::with_host_and_runtime(host, runtime)
+        .with_additional_tools(workspace.tool_count());
+    PluginToolRegistry::new(Arc::new(live), Arc::new(workspace)).map(Arc::new)
 }
 
 struct RuntimeBuildGuard {
@@ -1033,6 +1055,7 @@ pub fn startup_error() -> Option<String> {
 }
 
 fn abi_init(
+    entry: &str,
     fun_set: *mut std::ffi::c_void,
     main_frame: *mut std::ffi::c_void,
     version: i32,
@@ -1042,6 +1065,15 @@ fn abi_init(
         #[cfg(feature = "ide-acceptance")]
         xcmcp_host_win::trace_lifecycle("init.enter");
         let ok = init(fun_set, main_frame, version, reserved);
+        best_effort_plugin_log(|| {
+            format!("==== {entry} version={version} reserved={reserved} ====")
+        });
+        if ok {
+            best_effort_plugin_log(|| format!("{entry}: plugin initialized"));
+        } else {
+            let detail = startup_error().unwrap_or_else(|| "initialization was refused".into());
+            best_effort_plugin_log(|| format!("{entry}: plugin initialization failed: {detail}"));
+        }
         #[cfg(feature = "ide-acceptance")]
         if ok {
             xcmcp_host_win::trace_lifecycle("init.ok");
@@ -1097,15 +1129,37 @@ pub extern "system" fn xcmcp_loader_test_callback_calls() -> usize {
     LOADER_TEST_CALLBACK_CALLS.load(std::sync::atomic::Ordering::Acquire)
 }
 
-fn abi_exit() -> i32 {
+fn abi_exit(entry: &str) -> i32 {
     #[cfg(feature = "ide-acceptance")]
     let _ = catch_unwind(|| xcmcp_host_win::trace_lifecycle("exit.enter"));
-    let closed = catch_unwind(AssertUnwindSafe(shutdown)).unwrap_or(false);
+    let closed = catch_unwind(AssertUnwindSafe(|| {
+        let closed = shutdown();
+        if closed {
+            best_effort_plugin_log(|| entry.to_owned());
+        } else {
+            let detail = runtime()
+                .startup_error()
+                .unwrap_or_else(|| "shutdown could not complete".into());
+            best_effort_plugin_log(|| format!("{entry}: shutdown failed: {detail}"));
+        }
+        closed
+    }))
+    .unwrap_or_else(|_| {
+        best_effort_plugin_log(|| format!("{entry}: shutdown panicked"));
+        false
+    });
     #[cfg(feature = "ide-acceptance")]
     let _ = catch_unwind(|| {
         xcmcp_host_win::trace_lifecycle(if closed { "exit.ok" } else { "exit.retained" })
     });
     i32::from(closed)
+}
+
+fn best_effort_plugin_log(message: impl FnOnce() -> String) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let message = message();
+        let _ = xcmcp_host_win::append_plugin_log_line(&message);
+    }));
 }
 
 /// IDE entrypoint; aliases are intentionally idempotent and share lifecycle.
@@ -1120,7 +1174,7 @@ pub unsafe extern "system" fn OnInitPlug(
     version: i32,
     reserved: i32,
 ) -> i32 {
-    abi_init(fun_set, main_frame, version, reserved)
+    abi_init("OnInitPlug", fun_set, main_frame, version, reserved)
 }
 
 #[no_mangle]
@@ -1133,21 +1187,21 @@ pub unsafe extern "system" fn OnPlugInit(
     version: i32,
     reserved: i32,
 ) -> i32 {
-    abi_init(fun_set, main_frame, version, reserved)
+    abi_init("OnPlugInit", fun_set, main_frame, version, reserved)
 }
 
 #[no_mangle]
 /// # Safety
 /// Called by the IDE after it has stopped issuing plugin callbacks.
 pub unsafe extern "system" fn OnExitPlug() -> i32 {
-    abi_exit()
+    abi_exit("OnExitPlug")
 }
 
 #[no_mangle]
 /// # Safety
 /// Called by the IDE after it has stopped issuing plugin callbacks.
 pub unsafe extern "system" fn OnPlugExit() -> i32 {
-    abi_exit()
+    abi_exit("OnPlugExit")
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

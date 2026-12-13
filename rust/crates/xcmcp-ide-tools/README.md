@@ -36,19 +36,19 @@ path has a reproducible access violation.
 
 The plugin registers 30 live and 62 workspace schemas, checked against the C++
 catalogs. The [private IDE run](../../../doc/rust-migration/IMPLEMENTATION_STATUS.md)
-exercised selected live and workspace calls, including a nested private IDE
-build and program execution. The table describes handler behavior.
+recorded 198 calls in 18 scenarios. Each of the 92 tools had at least one
+successful non-dry-run call, including a nested IDE build and program execution.
 
 | Tool | Current behavior |
 |---|---|
-| `xc_status` | Composes typed host diagnostics with actual transport state and bounded transcript counters. Numeric `funSet`/`hMainFrame` and current-editor `hEle` values exist only to preserve diagnostic JSON; they are not callable handles. The transcript pane is opt-in and remains disabled in the default build. |
-| `xc_parse_status`, `xc_reset_parse_count` | Read/reset `0x4B83EC` only when the current x64 image matches `ts=69DB26DC,image=597000` and its live memory page passes bounds/allocation/protection checks. A refused reset returns the C++ `{ok:false,wrote:false,error,ideImage,note}` shape; write/readback uncertainty is `OutcomeUnknown`. The reset has not been invoked against the user's IDE. |
+| `xc_status` | Reports the combined registry size (92 in the plugin, 30 for live tools alone), module cache hits and misses, typed host diagnostics, transport state and transcript counters. Numeric `funSet`/`hMainFrame` and current-editor `hEle` values exist only to preserve diagnostic JSON; they are not callable handles. The transcript pane is opt-in and remains disabled in the default build. |
+| `xc_parse_status`, `xc_reset_parse_count` | Read/reset `0x4B83EC` only when the current x64 image matches `ts=69DB26DC,image=597000` and its live memory page passes bounds/allocation/protection checks. A refused reset returns the C++ `{ok:false,wrote:false,error,ideImage,note}` shape; write/readback uncertainty is `OutcomeUnknown`. The private IDE test wrote zero to an idle zero counter and confirmed it by readback. The nonzero case used owned memory. |
 | `xc_server` | Uses its owned transport generation. Stop only requests listener shutdown from the request worker; it never joins itself. Restart joins the old accept thread before rebinding (including explicit ports); completed retired workers are reaped during normal status/start progress, with final unload joining any remaining workers. |
 | `xc_build` | Posts F7 and preserves numeric `hMainFrame`/`hwnd` diagnostics plus the C++ response fields. `ok` means the message was dispatched, not that compilation succeeded. |
 | `xc_symbol` without `name` | Returns the C++ hint, current file, and numeric `hEle` diagnostic identity when an editor is open. |
 | `xc_goto_function` | Performs the type-3 symbol lookup, active-editor lookup and `XEdit_SetCurPosEx` call. Check `moved` to distinguish caret movement from a successful lookup. The C++ functional fixture expects `moved=true`. |
 | `xc_get_dialogs` | Reads same-process popups through the host's registered UI dispatcher. Native `#32770` controls and measured XCGUI control APIs are bounded; XMsg's private body is read only when the exact XCGUI PE identity, instruction bytes, object registry identity, and string bounds match. The private IDE `--dialogs` run verified full and truncated text, repeated reads and an empty list after closing each popup. |
-| `xc_probe_cmd` | Preserves the `cmd_id`, `allow_unsafe`, and `confirm` inputs but rejects every call; those flags never enable execution. Static inspection of the IDE build confirms types 20/21 enqueue plugin callbacks 13/14; type 21 dereferences the C++ tool's null UTF-16 payload when the queue is active, and type 20 also forwards null. These calls can crash the IDE or invoke installed-plugin handlers; do not run either type. Other command IDs have no validated safe call contract. |
+| `xc_probe_cmd` | Only `cmd_id=6` with `arg0` 1001, 1012 or 1101 is supported. The read-only pane query requires `allow_unsafe=true` and `confirm="I-UNDERSTAND-THE-RISK"`. Static inspection of the IDE build confirms types 20/21 enqueue plugin callbacks 13/14; type 21 dereferences the C++ tool's null UTF-16 payload when the queue is active, and type 20 also forwards null. These calls can crash the IDE or invoke installed-plugin handlers; do not run either type. Other command IDs are rejected. |
 
 The transcript pane has an opt-in `log-pane` configuration; the default build
 does not register its event-11 handler or create the pane. The

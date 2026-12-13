@@ -127,7 +127,7 @@ project/module file operations on the workspace/filesystem boundary.
 | `build` | `src/tools.cpp` posts F7 `WM_KEYDOWN`/`WM_KEYUP`; Rust validates the XCGUI HWND with `IsWindow` and current-process ownership, then returns `hMainFrame`/`hwnd` only as numeric diagnostic identities. | Asynchronous; the response preserves C++ `status`, `action`, `channel`, `mainFrameIsWindow`, `compiled`, and note/error fields, but queue acceptance is not build completion. |
 | `main_window` | `src/plug_abi.cpp` and `doc/abi.md` §9: convert XCGUI frame with `XWnd_GetHWND`, validate `IsWindow` and current-process ownership. | Only obtainable by dispatch-routed `HostContext::main_window`. |
 | `diagnostics` | Copies the init version, numeric `funSet`/`hMainFrame`, PE tag, and parse-count write gate through the UI dispatcher. | Numbers preserve C++ status JSON only; they are not callable pointers. |
-| `parse_count_status` / `reset_parse_count` | `src/tools.cpp` §18.9: only the x64 image tagged `ts=69DB26DC,image=597000` may use RVA `0x4B83EC`; PE header, image-size, committed-region, allocation-base, and writable-page checks precede access. Reset revalidates the image/page immediately before `WriteProcessMemory`, then reads back the value. | Wrong-image or non-writable pages refuse without mutation. Write, readback, or post-write cancellation uncertainty is `OutcomeUnknown`; tests use an injected owned-memory boundary, not the user's IDE. No reset was invoked during this phase. |
+| `parse_count_status` / `reset_parse_count` | `src/tools.cpp` §18.9: only the x64 image tagged `ts=69DB26DC,image=597000` may use RVA `0x4B83EC`; PE header, image-size, committed-region, allocation-base, and writable-page checks precede access. Reset revalidates the image/page immediately before `WriteProcessMemory`, then reads back the value. | Wrong-image or non-writable pages refuse without mutation. Write, readback, or post-write cancellation uncertainty is `OutcomeUnknown`. Tests cover a nonzero counter in owned memory and a zero write and readback in an idle private IDE. |
 | `dialogs` | `src/dialogs.cpp` and `test/dialogs_host.cpp`: enumerate same-process top-level popups on the registered IDE desktop, then read native controls or XCGUI controls on the IDE UI thread. Rust reuses the installed UI dispatcher rather than creating a second reader window. The private XMsg body adapter requires XCGUI tag `ts=69DD049C,image=3A3000`, the measured `XObj_GetType` instruction bytes, live registry identity, and bounded string metadata. | The private IDE test read visible `#32770` and `XMsg` popups, preserved an emoji at the truncation boundary and returned an empty list after each close. Unsupported XCGUI layouts return a diagnostic without exposing stale text. |
 | `active_editor_identity` | `src/tools.cpp`'s no-name `xc_symbol` response copies current path and returns `hEle` as a numeric diagnostic identity. | The number is read-only JSON data and cannot be used to call XCGUI. |
 | `goto_function` | `src/tools.cpp` resolves type 3, gets the active editor (type 16), then calls `XEdit_SetCurPosEx` with the returned line and column; Rust returns all symbol fields, `moved`, and the fallback note. | The C++ functional fixture checks `moved=true`. Symbol lookup alone does not confirm caret movement. |
@@ -149,7 +149,7 @@ need a host API.
 | Tools | Required operation / status |
 |---|---|
 | `xc_status` | Process/transport health and response counts come from plugin/transport; host diagnostics and image-protection state come from host-win. With the default build, pane fields remain false/zero; the opt-in `log-pane`/`ide-acceptance` configuration reports its actual pane/queue/UI state. `mcpLogExchanges` counts HTTP responses handed to the response writer, not responses confirmed received by a peer. |
-| `xc_parse_status`, `xc_reset_parse_count` | Host-win checks the measured PE identity and live page protection before accessing RVA `0x4B83EC`; tools preserve the C++ parsing/warning and reset success/refusal fields. The reset branch is implemented but has not been invoked against the user's IDE. |
+| `xc_parse_status`, `xc_reset_parse_count` | Host-win checks the measured PE identity and live page protection before accessing RVA `0x4B83EC`; tools preserve the C++ parsing/warning and reset success/refusal fields. The private IDE test observed `before=0`, `after=0`, `wrote=true`. |
 | `xc_get_project` | `project` (documented type 8). |
 | `xc_ide_log` | `log` (documented type 2). |
 | `xc_get_output` | Reads a complete output-pane snapshot from `editor_text_full(1101)`/fallback `(1012)`, bounded to 32 Mi UTF-16 units, then applies tail-line and response limits. Clear remains unsupported because `XEdit_SetText` corrupts/writes the file. |
@@ -165,7 +165,8 @@ need a host API.
 | `xc_build`, `xc_save_all`, `xc_menu_cmd` | Build posts F7 and preserves numeric diagnostic fields; save/menu commands use the allowlisted direct-child menu path. Unsupported arbitrary menu IDs or guessed command types are rejected. |
 | `xc_module_info` | `module_info` (documented type 17). |
 | `xc_module_list`, `xc_module_search`, `xc_module_add`, `xc_module_remove`, `xc_module_create` | Filesystem/XML module-library operations in `src/tools.cpp`; no IDE host call to add here. |
-| `xc_server`, `xc_probe_cmd` | `xc_server` is implemented by plugin/transport runtime, not host-win; request-worker stop only requests shutdown, restart joins the old accept thread before rebinding, and completed retired workers are reaped during normal status/start progress. `xc_probe_cmd` preserves input preflight but rejects all execution: type 20/21 enqueue plugin callbacks 13/14, and type 21 reads the C++ tool's null UTF-16 payload when its queue is active. |
+| `xc_server` | `xc_server` is implemented by plugin/transport runtime, not host-win; request-worker stop only requests shutdown, restart joins the old accept thread before rebinding, and completed retired workers are reaped during normal status/start progress. |
+| `xc_probe_cmd` | `pane_diagnostic` runs the type-6 pane lookup on the UI thread for IDs 1001, 1012 and 1101. Each returned `rc=1` and a nonzero handle in the private IDE. The caller must supply both confirmation fields. |
 
 ### `xc_symbol` record fields
 
@@ -204,7 +205,7 @@ metadata lines, and every observed event-11 callback returned.
 
 ## Limits and remaining evidence
 
-- `xc_probe_cmd` remains blocked because type 21 dereferences the C++ tool's
+- `xc_probe_cmd` rejects types 20/21 because type 21 dereferences the C++ tool's
   null UTF-16 payload when the task queue is active, and both types enqueue
   plugin events 13/14. A future implementation needs a valid payload contract,
   the intended callback ID/recipient, and evidence for installed-plugin effects;

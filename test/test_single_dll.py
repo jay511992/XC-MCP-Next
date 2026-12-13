@@ -49,6 +49,8 @@ class NamedSession:
 
 
 class SingleDLLTests(unittest.IsolatedAsyncioTestCase):
+    expected_backend = "native C++"
+
     @classmethod
     def prepare_host_project(cls, directory):
         project = directory / "Host.xcproj"
@@ -111,7 +113,7 @@ class SingleDLLTests(unittest.IsolatedAsyncioTestCase):
         if cls.process.poll() not in (0, 1):
             raise AssertionError("Test IDE did not exit normally")
         log = (cls.base / "data/plug/xc_mcp_next.log").read_text(encoding="utf-8-sig")
-        if "OnPlugExit" not in log and "OnExitPlug" not in log:
+        if not any(line.rstrip().endswith(("OnPlugExit", "OnExitPlug")) for line in log.splitlines()):
             raise AssertionError("Plugin exit callback did not complete")
 
     setUp = WorkspaceTests.setUp
@@ -150,7 +152,7 @@ class SingleDLLTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(selected["project"])
             self.assertEqual((await self.call(client, "session_history"))["entries"], [])
             self.assertFalse((self.local / "xc-mcp/runtime").exists())
-            self.assertEqual(json.loads(status.content[0].text)["workspaceBackend"], "native C++")
+            self.assertEqual(json.loads(status.content[0].text)["workspaceBackend"], self.expected_backend)
 
     async def test_named_session_reconnect_and_validation(self):
         name = uuid.uuid4().hex

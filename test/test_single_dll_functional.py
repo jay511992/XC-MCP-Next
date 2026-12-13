@@ -146,9 +146,9 @@ class FunctionalTests(NativeWorkspaceCases, SingleDLLTests):
             self.assertEqual(len(names), 92)
             self.assertEqual(sum(n.startswith("xcide_") for n in names), 62)
             status = await self.native(client, "xc_status")
-            self.assertEqual(status["toolCount"], 92)
+            self.assertEqual(status["toolCount"], len(names))
             self.assertEqual(status["version"], "1.4.0")
-            self.assertEqual(status["workspaceBackend"], "native C++")
+            self.assertEqual(status["workspaceBackend"], self.expected_backend)
             self.assertFalse((self.local / "xc-mcp/runtime").exists())
             sources = await self.call(client, "project_sources_list")
             self.assertGreater(sources["registered_count"], 0)
@@ -299,13 +299,45 @@ class FunctionalTests(NativeWorkspaceCases, SingleDLLTests):
 
     async def test_native_01_status_log_and_guards(self):
         async with self.client() as client:
-            self.assertEqual((await self.native(client, "xc_status"))["pid"], self.process.pid)
+            status = await self.native(client, "xc_status")
+            self.assertEqual(status["pid"], self.process.pid)
+            self.assertEqual(status["workspaceBackend"], self.expected_backend)
             self.assertEqual(Path((await self.native(client, "xc_get_project"))["project_file"]), self.host_project)
-            self.assertIn("parsing", await self.native(client, "xc_parse_status"))
-            self.assertEqual((await self.native(client, "xc_reset_parse_count"))["after"], 0)
+            parse = await self.native(client, "xc_parse_status")
+            self.assertIn("parsing", parse)
+            if self.expected_backend == "native Rust":
+                # Only the disposable, idle test process may exercise the reset.
+                self.assertIsNone(self.process.poll())
+                self.assertEqual(Path(self.target.info["ideExe"]).resolve(), self.executable.resolve())
+                self.assertEqual(self.executable.resolve().parent, self.base.resolve())
+                self.assertEqual(Path(status["pluginDir"]).resolve(), self.base.resolve() / "data/plug")
+                self.assertEqual(status["ideImage"], "ts=69DB26DC,image=597000")
+                self.assertTrue(status["parseCountWritable"])
+                self.assertEqual(parse["count"], 0)
+            reset = await self.native(client, "xc_reset_parse_count")
+            self.assertEqual(reset["after"], 0)
+            if self.expected_backend == "native Rust":
+                self.assertTrue(reset["wrote"])
+                self.assertEqual(reset["before"], 0)
+                self.assertEqual(reset["ideImage"], status["ideImage"])
+                self.assertEqual((await self.native(client, "xc_parse_status"))["count"], 0)
             self.assertTrue((await self.native(client, "xc_server", action="status"))["running"])
             self.assertTrue((await self.native(client, "xc_server", action="start"))["running"])
-            self.assertFalse((await self.native(client, "xc_probe_cmd", cmd_id=20))["unsafe"])
+            if self.expected_backend == "native C++":
+                self.assertFalse((await self.native(client, "xc_probe_cmd", cmd_id=20))["unsafe"])
+            else:
+                # The same read-only getHELE used by xc_get_output. The legacy
+                # unsafe flag denotes a command requiring explicit confirmation.
+                for pane_id in (1001, 1012, 1101):
+                    probe = await self.native(client, "xc_probe_cmd", cmd_id=6, arg0=pane_id,
+                                              allow_unsafe=True, confirm="I-UNDERSTAND-THE-RISK")
+                    self.assertEqual((probe["cmd_id"], probe["arg0"], probe["unsafe"]), (6, pane_id, True))
+                    self.assertIsInstance(probe["rc"], int)
+                    self.assertRegex(probe["dump"], r"^(?:[0-9A-F]{16} ){16}$")
+                    data = bytes.fromhex(probe["dump"])
+                    self.assertEqual(data[:8], (6).to_bytes(4, "little") + pane_id.to_bytes(4, "little"))
+                    self.assertNotEqual(int.from_bytes(data[8:16], "little"), 0)
+                    self.assertEqual(data[16:], bytes(112))
             refused = await client.call_tool("xc_probe_cmd", {"cmd_id": 1})
             self.assertFalse(json.loads(refused.content[0].text)["ok"])
             self.assertTrue(refused.isError)
@@ -389,7 +421,14 @@ class FunctionalTests(NativeWorkspaceCases, SingleDLLTests):
     async def test_native_03_modules(self):
         async with self.client() as client:
             self.contains(await self.native(client, "xc_module_info", name="module_base.h"), "基础模块")
-            self.assertGreater((await self.native(client, "xc_module_list", limit=8, withDeps=True))["count"], 0)
+            first = await self.native(client, "xc_module_list", limit=8, withDeps=True)
+            self.assertGreater(first["count"], 0)
+            before = await self.native(client, "xc_status")
+            self.assertGreater(before["modCacheMisses"], 0)
+            repeated = await self.native(client, "xc_module_list", limit=8, withDeps=True)
+            self.assertEqual(repeated["modules"], first["modules"])
+            after = await self.native(client, "xc_status")
+            self.assertGreater(after["modCacheHits"], before["modCacheHits"])
             self.contains(await self.native(client, "xc_module_search", query="module_xcgui_class", limit=10), "module_xcgui_class.h")
             target = Path(projects.create_project(self.root, "NativeModules")["project_file"])
             added = await self.native(client, "xc_module_add", file="module_ease.h", project=str(target))
@@ -455,11 +494,18 @@ class FunctionalTests(NativeWorkspaceCases, SingleDLLTests):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dll", type=Path, default=ROOT / "out/single-dll/plug_xcmcp.dll")
+    parser.add_argument("--backend", choices=("Cpp", "Rust"), type=str.capitalize,
+                        default=os.environ.get("XC_MCP_BACKEND") or "Cpp")
+    parser.add_argument("--dll", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--case", action="append", help="Run named cases only while diagnosing a failure")
     args = parser.parse_args()
-    plugin = args.dll.resolve()
+    if args.backend not in ("Cpp", "Rust"):
+        parser.error("XC_MCP_BACKEND must be cpp or rust")
+    rust = args.backend == "Rust"
+    FunctionalTests.expected_backend = "native Rust" if rust else "native C++"
+    default_dir = "rust-dll" if rust else "single-dll"
+    plugin = (args.dll or ROOT / "out" / default_dir / "plug_xcmcp.dll").resolve()
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     output = (args.output or ROOT / "out/functional" / stamp).resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -468,6 +514,7 @@ def main():
     os.environ["XCIDE_SINGLE_DLL"] = str(plugin)
     report = {"status": "running", "dll": str(plugin), "sha256": hashlib.sha256(plugin.read_bytes()).hexdigest(),
               "started_at": datetime.now().astimezone().isoformat(), "evidence": str(output)}
+    report["backend"] = FunctionalTests.expected_backend
     write_json(output / "report.json", report)
     suite = unittest.TestSuite(FunctionalTests(name) for name in args.case) if args.case else unittest.TestLoader().loadTestsFromTestCase(FunctionalTests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
@@ -478,7 +525,16 @@ def main():
     missing = sorted(set(catalog) - set(passed))
     if not catalog and not args.case:
         missing = ["tools/list unavailable"]
-    report.update(status="passed" if result.wasSuccessful() and not result.skipped and not missing else "failed",
+    scenarios_passed = result.wasSuccessful() and not result.skipped
+    status = "failed"
+    if scenarios_passed:
+        if args.case:
+            status = "diagnostic"
+        elif len(catalog) == 92 and set(passed) == set(catalog):
+            status = "passed"
+        elif len(catalog) == 92 and missing:
+            status = "incomplete"
+    report.update(status=status,
                   tests_run=result.testsRun, errors=len(result.errors), failures=len(result.failures), skipped=len(result.skipped),
                   calls=len(FunctionalTests.records), tools_discovered=len(catalog), tools_passed=len(passed),
                   passed_tools=passed, missing_tools=missing,
@@ -489,8 +545,13 @@ def main():
                               "断点、监视和书签验证工程元数据，不代表连接实时调试器",
                               "本报告验证真实 IDE 无弹窗；真实 Win32/XCGUI 弹窗正文、隔离及超时由 test/test_dialogs.py 专项验证",
                               "xc_tree_probe 验证文件系统视图；未执行未验证的任意 ABI 探测"])
+    if rust:
+        report["boundaries"].append("xc_probe_cmd 仅实测只读窗格查询（6）及命令 1 拒绝，未分发插件事件 20/21。xc_reset_parse_count 在空闲临时副本中写入零并回读，未重置活跃任务。")
+    if args.case:
+        report["scope"] = "定向诊断，不能用于发行验收"
+        report["boundaries"] = ["只运行了指定场景 " + ", ".join(args.case)]
     write_json(output / "report.json", report)
-    lines = ["# 单 DLL 全功能实测", "", f"结果：{report['status']}；工具 {len(passed)}/{len(catalog)}；场景 {result.testsRun}；调用 {report['calls']}。",
+    lines = ["# 单 DLL 全功能实测", "", f"结果：{report['status']}；成功调用 {len(passed)} 项，发现 {len(catalog)} 项；场景 {result.testsRun}；调用 {report['calls']}。",
              "", f"DLL SHA-256：`{report['sha256']}`", "", "| 工具 | 结果 | 调用证据 |", "| --- | --- | --- |"]
     for name in sorted(catalog):
         evidence = [f"{index:04d}-{name}.json" for index, record in enumerate(FunctionalTests.records, 1)
@@ -501,7 +562,7 @@ def main():
     lines.extend(["", "## 验证边界", "", *["- " + value for value in report["boundaries"]], "", "编译产物、诊断、运行日志和截图保留在 cases；每次请求与响应保留在 calls。", ""])
     (output / "实测报告.md").write_text("\n".join(lines), encoding="utf-8")
     print(json.dumps({k: report[k] for k in ("status", "evidence", "tests_run", "errors", "failures", "calls", "tools_discovered", "tools_passed", "missing_tools")}, ensure_ascii=False, indent=2))
-    return 0 if report["status"] == "passed" else 1
+    return 0 if status in ("passed", "diagnostic") else 1
 
 
 if __name__ == "__main__":

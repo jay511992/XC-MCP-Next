@@ -874,6 +874,13 @@ pub struct DesktopWindow {
     pub title: String,
 }
 
+#[cfg(all(test, windows))]
+#[test]
+fn private_desktop_can_be_empty_before_application_startup() {
+    let desktop = PrivateDesktop::create().unwrap();
+    assert!(desktop.windows(std::process::id()).unwrap().is_empty());
+}
+
 #[cfg(windows)]
 impl PrivateDesktop {
     pub fn windows(&self, process_id: u32) -> Result<Vec<DesktopWindow>, ToolError> {
@@ -917,8 +924,11 @@ impl PrivateDesktop {
             process_id,
             windows: Vec::new(),
         };
-        let mut enumeration_error = false;
-        let selected = self.with_selected_thread(|| {
+        self.with_selected_thread(|| {
+            use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+            // Before the first window appears, Windows can return FALSE without
+            // setting an error. Clear any stale thread error before enumerating.
+            unsafe { SetLastError(0) };
             // SAFETY: The callback and State remain alive for the entire
             // synchronous enumeration; the desktop handle is retained by self.
             if unsafe {
@@ -929,16 +939,15 @@ impl PrivateDesktop {
                 )
             } == 0
             {
-                enumeration_error = true;
+                let error = unsafe { GetLastError() };
+                if error != 0 {
+                    return Err(unavailable(&format!(
+                        "Windows could not enumerate the private desktop (error {error})"
+                    )));
+                }
             }
             Ok(())
-        });
-        selected?;
-        if enumeration_error {
-            return Err(unavailable(
-                "Windows could not enumerate the private desktop",
-            ));
-        }
+        })?;
         Ok(state.windows)
     }
 

@@ -339,6 +339,8 @@ Ctrl+F5 = 编译并运行。
 
 > **2026-12-12 静态核查修正**：下述“20/21 安全默认项”不足以作为调用依据。对 `ts=69DB26DC,image=597000` 的现有 IDE 反汇编表明，两者会向已注册插件分发异步事件；type 21 在任务队列已启用时还会直接读取 `v[0]` 的 UTF-16 文本，而当前 `doProbeCmd` 将其置为空指针。Rust 迁移不得照抄此调用。具体分支、载荷和回调链见 [PROBE_EVIDENCE.md](rust-migration/PROBE_EVIDENCE.md)。本次未执行这些探测。
 
+> **2026-12-13 Rust 实测**　Rust 只开放 type 6 的只读窗格查询，三个已验证的窗格 ID 为 1001、1012、1101。调用须双重确认，详见 [Rust 查询范围](rust-migration/PROBE_EVIDENCE.md#read-only-pane-query-in-rust)。下文记录 C++ 的历史行为。
+
 `xc_probe_cmd` 的实现依据：原插件描述"默认仅放行已验证语义的 cmd_id 20/21"，而 `funSet` 的 `type` 有效范围正是 1..21，其中 20/21 为 `task_plug` / `task_plug_string`。
 
 因此 `xc_probe_cmd` 直接把 `cmd_id` 当作 `type` 传给 `funSet`：

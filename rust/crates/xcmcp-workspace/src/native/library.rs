@@ -36,6 +36,22 @@ pub(super) fn handle(tool: &str, call: Call<'_>) -> Result<Value, ToolError> {
     example_template_tool(tool, &call)
 }
 
+fn module_catalog_entry(path: &Path, is_dir: bool) -> bool {
+    if is_dir {
+        // SDK development trees can contain scratch copies of installed modules.
+        return !path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".scratch"));
+    }
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("module_"))
+                && (extension_is(path, "h") || extension_is(path, "xc"))
+        })
+}
+
 pub(super) fn module_catalog(
     ide: &Path,
     names_only: bool,
@@ -47,23 +63,12 @@ pub(super) fn module_catalog(
         if !root.is_dir() {
             continue;
         }
-        for file in files(&root, true, false, context)? {
+        for file in super::matching_files(&root, true, false, context, module_catalog_entry)? {
             context.check()?;
             let filename = file
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("");
-            let extension = file
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .unwrap_or("");
-            if !lower(filename).starts_with("module_")
-                || !["h", "xc"]
-                    .iter()
-                    .any(|expected| extension.eq_ignore_ascii_case(expected))
-            {
-                continue;
-            }
             if names_only {
                 output.push(json!({"file": filename}));
                 continue;
@@ -559,7 +564,7 @@ fn event_entries(node: &XmlNode, scope: &str, scopes: &mut Vec<Value>, items: &m
 }
 
 fn theme_tool(tool: &str, call: &Call<'_>) -> Result<Value, ToolError> {
-    let root = call.ide.join("data/theme");
+    let root = canonical_path(&call.ide.join("data/theme"))?;
     let mut items = Vec::new();
     for file in files(&root, true, false, call.context)? {
         if !file
@@ -609,11 +614,11 @@ fn theme_tool(tool: &str, call: &Call<'_>) -> Result<Value, ToolError> {
 
 fn example_template_tool(tool: &str, call: &Call<'_>) -> Result<Value, ToolError> {
     let example = tool.starts_with("xcide_example_");
-    let root = if example {
-        call.ide.join("data/示例")
+    let root = canonical_path(&call.ide.join(if example {
+        "data/示例"
     } else {
-        call.ide.join("data/template")
-    };
+        "data/template"
+    }))?;
     let mut items = Vec::new();
     for file in files(&root, true, false, call.context)? {
         call.check()?;

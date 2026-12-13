@@ -1759,20 +1759,27 @@ fn parse_native_diagnostic(line: &str) -> Option<(String, &'static str, String, 
 }
 
 fn parse_reported_error_count(output: &str) -> Option<i64> {
+    let mut reported = None;
     for (index, _) in output.match_indices("错误列表:") {
         let count = output[index + "错误列表:".len()..].trim_start();
         let digits = if let Some(value) = count.strip_prefix("共有(") {
-            value.split_once(")个错误")?.0
+            let Some((digits, _)) = value.split_once(")个错误") else {
+                continue;
+            };
+            digits
         } else if let Some(value) = count.strip_prefix("错误(") {
-            value.split_once(')')?.0
+            let Some((digits, _)) = value.split_once(')') else {
+                continue;
+            };
+            digits
         } else {
             continue;
         };
-        if let Ok(count) = digits.parse() {
-            return Some(count);
+        if let Ok(count) = digits.parse::<i64>() {
+            reported = Some(count);
         }
     }
-    None
+    reported
 }
 
 fn expected_executable(project: &Project) -> Result<PathBuf, ToolError> {
@@ -3395,6 +3402,19 @@ mod tests {
         assert_eq!(incomplete["compiled"], true);
         assert_eq!(incomplete["errorCount"], Value::Null);
         assert_eq!(incomplete["ok"], false);
+    }
+
+    #[test]
+    fn compiler_uses_the_last_reported_error_total() {
+        let output = concat!(
+            "错误列表: 共有(0)个错误\n",
+            "编译中...\n",
+            "错误列表: 共有(1)个错误\n",
+            "编译失败"
+        );
+        let compiler = parse_compiler(output);
+        assert_eq!(compiler["errorCount"], 1);
+        assert_eq!(compiler["ok"], false);
     }
 
     #[test]

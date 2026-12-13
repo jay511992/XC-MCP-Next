@@ -12,7 +12,9 @@ use xcmcp_core::ToolError;
 const MAX_QUEUED_LINES: usize = 4096;
 const MAX_UI_BATCH: usize = 128;
 const MAX_EDITOR_ROWS: i32 = 2000;
-const PANE_ID: i32 = 1876602;
+// Legacy layouts can contain several conflicting slots for C++ ID 1876602.
+// Keep a distinct stable pane/editor pair without rewriting the host layout.
+const PANE_ID: i32 = 1876612;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LogPaneStats {
@@ -32,6 +34,8 @@ struct Queue {
     closing: bool,
     posted: bool,
     show_pending: bool,
+    #[cfg(feature = "ide-acceptance")]
+    select_pending: bool,
 }
 
 impl Queue {
@@ -123,6 +127,11 @@ impl McpLogPane {
         #[cfg(windows)]
         {
             let mut queue = lock(&self.inner.queue);
+            // The acceptance fixture selects the tab once after IDE startup.
+            #[cfg(feature = "ide-acceptance")]
+            {
+                queue.select_pending = true;
+            }
             queue.push(format!("[server] {}", one_line(message, 320)));
             self.inner.schedule(&mut queue);
         }
@@ -194,6 +203,7 @@ mod native {
 
     #[derive(Clone, Copy)]
     struct View {
+        frame: usize,
         pane: usize,
         edit: usize,
     }
@@ -202,6 +212,8 @@ mod native {
         fn create(&self, main: usize) -> Result<View, ToolError>;
         fn valid(&self, view: View) -> bool;
         fn show(&self, view: View);
+        #[cfg(feature = "ide-acceptance")]
+        fn select_for_capture(&self, _view: View) {}
         fn append(&self, view: View, text: &str);
         fn trim(&self, view: View) -> (i32, bool);
     }
@@ -271,10 +283,16 @@ mod native {
             }
             let mut queue = lock(&self.queue);
             let lines = queue.take_batch();
+            #[cfg(feature = "ide-acceptance")]
+            let select = std::mem::take(&mut queue.select_pending);
             let show = std::mem::take(&mut queue.show_pending);
             drop(queue);
             if show {
                 self.api.show(*current);
+            }
+            #[cfg(feature = "ide-acceptance")]
+            if select {
+                self.api.select_for_capture(*current);
             }
             for line in &lines {
                 self.api.append(*current, line);
@@ -332,6 +350,8 @@ mod native {
 
     unsafe extern "system" fn on_host_event(event: *mut Data) -> i32 {
         let _ = catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(feature = "ide-acceptance")]
+            crate::trace_lifecycle("event.enter");
             let Some(inner) = lock(active()).upgrade() else {
                 return;
             };
@@ -344,6 +364,8 @@ mod native {
             {
                 return;
             }
+            #[cfg(feature = "ide-acceptance")]
+            crate::trace_lifecycle("event.11");
             let main = unsafe { std::ptr::addr_of!((*event).v[0]).read_unaligned() };
             if let Ok(pane) = inner.create_view(main as usize) {
                 if pane != 0 {
@@ -355,6 +377,8 @@ mod native {
                 }
             }
         }));
+        #[cfg(feature = "ide-acceptance")]
+        let _ = catch_unwind(|| crate::trace_lifecycle("event.leave"));
         0
     }
 
@@ -711,6 +735,18 @@ mod native {
         is_element: unsafe extern "system" fn(usize) -> i32,
         is_window: unsafe extern "system" fn(usize) -> i32,
         destroy: unsafe extern "system" fn(usize),
+        by_id: unsafe extern "system" fn(usize, i32) -> usize,
+        kind: unsafe extern "system" fn(usize) -> i32,
+        merge: unsafe extern "system" fn(usize, usize, usize) -> i32,
+        hide: unsafe extern "system" fn(usize, i32),
+        #[cfg(feature = "ide-acceptance")]
+        select: unsafe extern "system" fn(usize) -> i32,
+        tab: unsafe extern "system" fn(usize) -> usize,
+        #[cfg(feature = "ide-acceptance")]
+        active: unsafe extern "system" fn(usize) -> i32,
+        adjust: unsafe extern "system" fn(usize),
+        #[cfg(feature = "ide-acceptance")]
+        rect: unsafe extern "system" fn(usize, *mut [i32; 4]),
         show: unsafe extern "system" fn(usize, i32),
         visible: unsafe extern "system" fn(usize) -> i32,
         append: unsafe extern "system" fn(usize, *const u16),
@@ -772,6 +808,30 @@ mod native {
                 is_element: export!("XC_IsHELE", unsafe extern "system" fn(usize) -> i32),
                 is_window: export!("XC_IsHWINDOW", unsafe extern "system" fn(usize) -> i32),
                 destroy: export!("XEle_Destroy", unsafe extern "system" fn(usize)),
+                by_id: export!(
+                    "XC_GetObjectByID",
+                    unsafe extern "system" fn(usize, i32) -> usize
+                ),
+                kind: export!("XC_GetObjectType", unsafe extern "system" fn(usize) -> i32),
+                merge: export!(
+                    "XFrameWnd_MergePane",
+                    unsafe extern "system" fn(usize, usize, usize) -> i32
+                ),
+                hide: export!("XPane_HidePane", unsafe extern "system" fn(usize, i32)),
+                #[cfg(feature = "ide-acceptance")]
+                select: export!("XPane_SetSelect", unsafe extern "system" fn(usize) -> i32),
+                tab: export!("XPane_GetTabBar", unsafe extern "system" fn(usize) -> usize),
+                #[cfg(feature = "ide-acceptance")]
+                active: export!(
+                    "XPane_IsGroupActivate",
+                    unsafe extern "system" fn(usize) -> i32
+                ),
+                adjust: export!("XWnd_AdjustLayout", unsafe extern "system" fn(usize)),
+                #[cfg(feature = "ide-acceptance")]
+                rect: export!(
+                    "XEle_GetWndClientRect",
+                    unsafe extern "system" fn(usize, *mut [i32; 4])
+                ),
                 show: export!("XPane_ShowPane", unsafe extern "system" fn(usize, i32)),
                 visible: export!("XPane_IsShowPane", unsafe extern "system" fn(usize) -> i32),
                 append: export!(
@@ -790,7 +850,7 @@ mod native {
 
     impl PaneApi for XcguiApi {
         fn create(&self, main: usize) -> Result<View, ToolError> {
-            if main == 0 || unsafe { (self.is_window)(main) } == 0 {
+            if main == 0 || unsafe { (self.is_window)(main) == 0 || (self.kind)(main) != 3 } {
                 return Err(host_unavailable("MCP pane frame is invalid"));
             }
             let pane = unsafe { (self.pane_create)(wide("MCP 输出").as_ptr(), 620, 220, main) };
@@ -813,12 +873,17 @@ mod native {
                 (self.set_id)(pane, PANE_ID);
                 (self.set_id)(edit, PANE_ID + 1);
             }
-            Ok(View { pane, edit })
+            Ok(View {
+                frame: main,
+                pane,
+                edit,
+            })
         }
 
         fn valid(&self, view: View) -> bool {
             unsafe {
-                (self.is_element)(view.pane) != 0
+                (self.is_window)(view.frame) != 0
+                    && (self.is_element)(view.pane) != 0
                     && (self.is_element)(view.edit) != 0
                     && (self.get_id)(view.pane) == PANE_ID
                     && (self.get_id)(view.edit) == PANE_ID + 1
@@ -826,7 +891,42 @@ mod native {
         }
 
         fn show(&self, view: View) {
-            unsafe { (self.show)(view.pane, 0) };
+            const DEBUG_OUTPUT: i32 = 1012;
+            const XC_PANE: i32 = 42;
+            // Preserve a restored tab group. For a new pane release the host's
+            // provisional right-hand column before merging it into Output.
+            unsafe {
+                if (self.tab)(view.pane) == 0 {
+                    let dest = (self.by_id)(view.frame, DEBUG_OUTPUT);
+                    if dest != 0 && (self.is_element)(dest) != 0 && (self.kind)(dest) == XC_PANE {
+                        (self.hide)(view.pane, 0);
+                        if (self.merge)(view.frame, dest, view.pane) == 0 {
+                            // Recover the standalone pane when grouping is unavailable.
+                            (self.show)(view.pane, 1);
+                            (self.adjust)(view.frame);
+                            return;
+                        }
+                    }
+                }
+                (self.show)(view.pane, 0);
+                (self.adjust)(view.frame);
+            }
+        }
+
+        #[cfg(feature = "ide-acceptance")]
+        fn select_for_capture(&self, view: View) {
+            let mut rect = [0; 4];
+            unsafe {
+                (self.select)(view.pane);
+                (self.adjust)(view.frame);
+                (self.rect)(view.edit, &mut rect);
+                let grouped = (self.tab)(view.pane) != 0;
+                let active = (self.active)(view.pane) != 0;
+                let [left, top, right, bottom] = rect;
+                crate::trace_lifecycle(&format!(
+                    "pane.{grouped}.{active}.{left}.{top}.{right}.{bottom}"
+                ));
+            }
         }
 
         fn append(&self, view: View, text: &str) {
@@ -924,6 +1024,7 @@ mod native {
                 assert_eq!(main, 99);
                 self.valid.store(true, Ordering::Release);
                 Ok(View {
+                    frame: main,
                     pane: 100,
                     edit: 101,
                 })

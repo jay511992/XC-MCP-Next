@@ -15,7 +15,8 @@ use std::thread::{self, JoinHandle, ThreadId};
 use std::time::Duration;
 use xcmcp_core::{ErrorKind, RetrySafety, ToolContext, ToolError, ToolRegistry};
 use xcmcp_host_win::{
-    HostContext, HostContextHandle, HostHandles, UiDispatcherShutdown, UiThreadDispatcher,
+    HostContext, HostContextHandle, HostHandles, McpLogPane, UiDispatcherShutdown,
+    UiThreadDispatcher,
 };
 use xcmcp_ide_tools::{
     LiveRuntime, LiveTools, RuntimeLogStats, RuntimeStatus, ServerAction, ServerActionResult,
@@ -239,6 +240,7 @@ impl RuntimeTransport for HttpTransport {
 
 struct HttpLiveRuntime {
     transport: Weak<HttpTransport>,
+    pane: Option<Arc<McpLogPane>>,
 }
 
 impl HttpLiveRuntime {
@@ -259,7 +261,11 @@ impl LiveRuntime for HttpLiveRuntime {
         let owner = self.transport()?;
         let transport = owner.transport().map_err(runtime_error)?;
         let info = transport.server_info();
-        let transcript = transport.transcript_stats();
+        let pane = self
+            .pane
+            .as_ref()
+            .map(|owner| owner.stats())
+            .unwrap_or_default();
         let status = RuntimeStatus {
             running: transport.is_running(),
             port: info
@@ -268,13 +274,13 @@ impl LiveRuntime for HttpLiveRuntime {
             instance_id: info.map_or_else(String::new, |server| server.instance_id),
             pid: std::process::id(),
             log: RuntimeLogStats {
-                pane: false,
-                visible: false,
-                rows: 0,
-                pending: 0,
-                exchanges: transcript.exchanges,
-                lines: 0,
-                dropped: 0,
+                pane: pane.pane,
+                visible: pane.visible,
+                rows: pane.rows.max(0) as u32,
+                pending: pane.pending,
+                exchanges: transport.transcript_stats().exchanges,
+                lines: pane.lines,
+                dropped: pane.dropped,
             },
         };
         context.check()?;
@@ -374,6 +380,7 @@ struct RuntimeResources {
     ui_shutdown: Option<Box<dyn UiShutdown>>,
     transport: Option<Arc<dyn RuntimeTransport>>,
     workspace: Option<Arc<NativeWorkspaceHost>>,
+    pane: Option<Arc<McpLogPane>>,
     mcp: Option<Arc<Mcp<PluginToolRegistry>>>,
     tools: Option<Arc<PluginToolRegistry>>,
     host: Option<HostOwner>,
@@ -400,6 +407,7 @@ impl RuntimeResources {
             ui_shutdown: Some(ui_shutdown),
             transport: Some(transport),
             workspace: None,
+            pane: None,
             mcp: Some(mcp),
             tools: Some(tools),
             host: Some(host),
@@ -417,6 +425,7 @@ impl RuntimeResources {
             ui_shutdown: Some(ui_shutdown),
             transport: None,
             workspace: None,
+            pane: None,
             mcp: None,
             tools: None,
             host: None,
@@ -429,6 +438,7 @@ impl RuntimeResources {
 
     fn start_worker(&mut self, host_ready_delay: Duration) -> Result<(), String> {
         let startup = Arc::clone(&self.startup);
+        let pane = self.pane.clone();
         let transport = Arc::clone(self.transport.as_ref().expect("transport is installed"));
         #[cfg(test)]
         let worker_exit = self.startup_worker_exit.clone();
@@ -446,6 +456,13 @@ impl RuntimeResources {
                 } else {
                     Err("plugin startup was cancelled".to_string())
                 };
+                if let Some(pane) = pane {
+                    pane.notice(if result.is_ok() {
+                        "MCP HTTP server started"
+                    } else {
+                        "MCP HTTP server did not start"
+                    });
+                }
                 startup.finish(result);
                 #[cfg(test)]
                 if let Some(worker_exit) = worker_exit {
@@ -508,6 +525,11 @@ impl RuntimeResources {
         }
         #[cfg(test)]
         self.test_workspace_shutdown.take();
+
+        if let Some(pane) = self.pane.as_ref() {
+            pane.shutdown().map_err(format_tool_error)?;
+        }
+        self.pane.take();
 
         // The dispatcher is destroyed only after transport callers and private
         // workspace work are gone; a failure above leaves it quiesced and owned
@@ -891,6 +913,19 @@ fn build_production_runtime(
         _ => {}
     }
 
+    // Store the partial owner before creating any class, HWND or event binding.
+    // The acceptance build exercises the measured IDE only.
+    #[cfg(feature = "log-pane")]
+    {
+        let pane = match McpLogPane::prepare(&handles) {
+            Ok(pane) => Arc::new(pane),
+            Err(error) => return Err(guard.into_failure(format_tool_error(error))),
+        };
+        guard.resources_mut().pane = Some(Arc::clone(&pane));
+        if let Err(error) = pane.install(&handles) {
+            return Err(guard.into_failure(format_tool_error(error)));
+        }
+    }
     let handle = Arc::new(HostContextHandle::new(handles, Some(dispatcher)));
     let host = HostOwner::from_handle(Arc::clone(&handle));
     guard.resources_mut().host = Some(host);
@@ -912,6 +947,7 @@ fn build_production_runtime(
     let transport = Arc::new(HttpTransport::new());
     let live_runtime: Arc<dyn LiveRuntime> = Arc::new(HttpLiveRuntime {
         transport: Arc::downgrade(&transport),
+        pane: guard.resources_mut().pane.clone(),
     });
     let tools = match compose_tool_registry(Arc::clone(&host_context), workspace_host, live_runtime)
     {
@@ -931,10 +967,13 @@ fn build_production_runtime(
             project_name: metadata.project_name,
         })
     });
-    if let Err(error) = transport.install(Transport::new(
-        TransportConfig::new(metadata_provider),
-        handler,
-    )) {
+    let mut listener = Transport::new(TransportConfig::new(metadata_provider), handler);
+    if let Some(pane) = guard.resources_mut().pane.clone() {
+        listener = listener.with_exchange_logger(move |request, response| {
+            pane.record_exchange(request, response);
+        });
+    }
+    if let Err(error) = transport.install(listener) {
         return Err(guard.into_failure(error));
     }
     guard.resources_mut().tools = Some(tools);
@@ -1083,7 +1122,16 @@ fn abi_init(
     reserved: i32,
 ) -> i32 {
     let result = catch_unwind(AssertUnwindSafe(|| {
-        i32::from(init(fun_set, main_frame, version, reserved))
+        #[cfg(feature = "ide-acceptance")]
+        xcmcp_host_win::trace_lifecycle("init.enter");
+        let ok = init(fun_set, main_frame, version, reserved);
+        #[cfg(feature = "ide-acceptance")]
+        if ok {
+            xcmcp_host_win::trace_lifecycle("init.ok");
+        } else {
+            xcmcp_host_win::trace_lifecycle(&format!("init.failed {:?}", startup_error()));
+        }
+        i32::from(ok)
     }))
     .unwrap_or(0);
     retain_failed_init_if_needed(result)
@@ -1125,6 +1173,8 @@ pub extern "system" fn xcmcp_loader_test_callback_calls() -> usize {
 }
 
 fn abi_exit() -> i32 {
+    #[cfg(feature = "ide-acceptance")]
+    let _ = catch_unwind(|| xcmcp_host_win::trace_lifecycle("exit.enter"));
     let result = finish_exit(
         || catch_unwind(AssertUnwindSafe(shutdown)).unwrap_or(false),
         || {
@@ -1136,7 +1186,13 @@ fn abi_exit() -> i32 {
         },
     );
     match result {
-        Ok(closed) => i32::from(closed),
+        Ok(closed) => {
+            #[cfg(feature = "ide-acceptance")]
+            let _ = catch_unwind(|| {
+                xcmcp_host_win::trace_lifecycle(if closed { "exit.ok" } else { "exit.retained" })
+            });
+            i32::from(closed)
+        }
         Err(error) => {
             runtime().record_retention_failure(error);
             0

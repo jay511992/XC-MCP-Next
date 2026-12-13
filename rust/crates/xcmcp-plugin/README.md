@@ -18,12 +18,21 @@ cycle. `xc_server stop` only requests the listener to stop; a request worker
 never joins itself. Restart joins the old accept thread before reusing an
 explicit port, and ordinary status/start calls reap completed retired workers.
 The final lifecycle shutdown joins every remaining generation.
-`mcpLogExchanges` counts each HTTP response handed to the response writer; pane,
-pending, line, and drop counters stay false/zero because Rust does not create
-the visible IDE MCP log pane. This candidate does not register a `funSet`
-event-11 handler. The inspected IDE build clears its C++ plugin event list
-before exit callbacks, but that loader evidence does not prove safe teardown of
-a future XCGUI window callback.
+
+## Choose the plugin build
+
+| `xcmcp-plugin` features | Behavior |
+|---|---|
+| Default | Runs the live and workspace tools without registering a pane callback. Pane flags and counters stay false or zero. |
+| `log-pane` | Registers the create-view callback during initialization and sends bounded HTTP summaries to the IDE's MCP output pane. Initialization fails if the IDE image or required XCGUI exports cannot be validated. |
+| `ide-acceptance` | Enables `log-pane` and writes process, thread and lifecycle events to `plug_xcmcp.events` beside the DLL for the disposable IDE fixture. Use only in the private copy. |
+
+In every build `mcpLogExchanges` counts responses handed to the HTTP writer,
+including framing errors. It cannot confirm network delivery. With `log-pane`,
+the plugin retains the `McpLogPane` owner before installing the callback so
+that failed initialization can clean up partial state. The host owns the pane
+and editor returned through event 11. The plugin owns the message-only window
+that flushes queued text on the UI thread.
 
 ## Workspace adapter integration
 
@@ -41,10 +50,18 @@ owners, and returns failure before destroying dispatcher state. The owner
 thread must retry. A reentrant quiesce cancels queued UI work but keeps the
 window and owners until the active callback and WndProc unwind.
 
-Normal owner-thread shutdown requests startup/listener stop, quiesces queued UI
-work, joins transport callers, shuts down owned workspace processes and helper
-threads, destroys the UI dispatcher, then releases host references. A failed
-stage leaves the remaining owners available for an owner-thread retry.
+On normal owner-thread shutdown the plugin performs these steps in order.
+
+1. Cancel startup, request listener stop and cancel queued UI work before
+   joining any caller that might be waiting for the UI thread.
+2. Recheck listener stop under the startup lock, then join the startup worker
+   and transport generations.
+3. Shut down the workspace's private processes and helper threads.
+4. If the pane is enabled, check that the host retired the callback and no
+   callback is active, then destroy the pane notification window.
+5. Destroy the dispatcher, release the request handlers and invalidate the host.
+
+A failed stage leaves the remaining owners available for an owner-thread retry.
 
 Static inspection of the local IDE build (`ts=69DB26DC,image=597000`) found
 that its loader ignores a failed exit result and immediately calls
@@ -55,15 +72,10 @@ its reference. The `FreeLibrary` evidence is specific to the inspected C++ IDE
 exit path; it does not establish how that build handles failed initialization.
 The isolated loader check below confirms the production `OnPlugExit` entrypoint
 can retry cleanup on the owner thread; the inspected IDE has no proven
-second-call path. Without that retry, resources remain resident in `Closing`. A module
+second-call path. Without that retry, resources remain resident. A module
 reference acquired after failure stays pinned until process exit, even if a
 retry later succeeds, because the callback cannot safely unload its own module
-while it is returning. Clean first-call owner-thread cleanup takes no pin. The
-normal static caller path runs cleanup after `XRunXCGUI` returns, but actual
-init/exit thread IDs remain unmeasured.
-Do not replace the production DLL or restart the IDE until the real IDE
-acceptance pass confirms owner-thread cleanup and successful resource release.
-The C++ backend remains the production default.
+while it is returning. Clean first-call owner-thread cleanup takes no pin.
 
 ## Isolated loader check
 
@@ -78,6 +90,13 @@ reference first, dispatches an in-DLL callback through the live dispatcher
 window, then retries through `OnPlugExit` on the owner thread. Test-only exports
 exist only in this separate build and are absent from production.
 
-The harness establishes isolated DLL retention and retry mechanics, not real
-IDE init/exit thread IDs, host callback quiescence, XCGUI rendering, or compiler
-behavior. Those remain private-copy acceptance checks.
+## Private IDE evidence
+
+The [private IDE fixture](../../../test/rust-migration/private_ide.py) observed
+DLL load, initialization, the recorded host callbacks, successful exit and DLL
+unload on the main window's UI thread. It also exercised a nested private IDE,
+compiled a temporary x64 project and ran the resulting executable. These
+observations cover normal shutdown on the measured IDE build. The isolated
+loader harness supplies the failure and retry evidence. See the
+[acceptance status](../../../doc/rust-migration/IMPLEMENTATION_STATUS.md) for
+the tested configuration and remaining limits. C++ remains the production default.

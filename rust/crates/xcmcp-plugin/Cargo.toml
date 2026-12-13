@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+log-pane = []
+ide-acceptance = ["log-pane", "xcmcp-host-win/ide-acceptance"]
+
 [lib]
 crate-type = ["cdylib"]
 name = "plug_xcmcp"

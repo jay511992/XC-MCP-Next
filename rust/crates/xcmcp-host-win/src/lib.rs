@@ -17,6 +17,28 @@ pub use log_pane::{LogPaneStats, McpLogPane};
 mod dialogs;
 pub use dialogs::{DialogDiagnostic, DialogReadResult, DialogRow};
 
+/// Test-build lifecycle evidence for the isolated IDE fixture only.
+#[cfg(feature = "ide-acceptance")]
+pub fn trace_lifecycle(event: &str) {
+    use std::io::Write;
+    if let Ok(paths) = host_paths() {
+        let path = paths.plugin_file.with_extension("events");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(
+                file,
+                "{} {} {}",
+                std::process::id(),
+                ui_dispatch::current_thread_id(),
+                event
+            );
+        }
+    }
+}
+
 pub const EVENT_CREATE_VIEW: i32 = 11;
 pub const PANE_FILEVIEW: i32 = 1001;
 pub const PANE_OUTPUT_DEBUG: i32 = 1012;

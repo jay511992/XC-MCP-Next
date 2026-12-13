@@ -1,68 +1,61 @@
-# Restore the MCP output pane without a main-window callback
+# Rust MCP output pane
 
-The Rust log pane will retain the C++ user-visible behavior: an `MCP 输出`
-pane, read-only wrapped text, two metadata-only lines per HTTP response,
-bounded RPC/tool summaries, a 4,096-line queue, UI batches of 128, and at most
-2,000 editor rows. `pending`, `lines` and `dropped` retain their queue/UI
-meanings. Request arguments, headers and response bodies are never logged.
+The plugin's `log-pane` feature adds the `MCP 输出` tab. It is off by default.
+The opt-in `ide-acceptance` configuration includes the pane and records
+lifecycle observations for private IDE testing.
 
-## Use the host event only to create the pane
+The read-only editor wraps text. It displays bounded RPC and tool summaries,
+without request arguments, headers or response bodies. Workers can queue up to
+4,096 lines. The UI drains batches of 128 and keeps at most 2,000 editor rows.
+`mcpLogPending`, `mcpLogLines` and `mcpLogDropped` track queued, appended and
+dropped lines. `mcpLogExchanges` counts responses handed to the HTTP writer,
+including framing errors, regardless of delivery to the peer.
 
-`SET_BIND_EVENT` is registered during plugin initialization. Event 11 supplies
-the frame in `Data.v[0]` and accepts the first returned pane in `Data.v[1]`.
-Normal host work and HTTP startup retain the six-second cancellable delay.
+## Host integration
 
-Static inspection of the installed IDE (`TimeDateStamp=0x69DB26DC`,
-`SizeOfImage=0x597000`) confirms the create-view loop at RVA
-`0x1AFF10..0x1AFFE3`. It loads the callback range from manager offsets
-`+0x38..+0x40`, sets event type 11 at `0x1AFF59`, calls each callback at
-`0x1AFF75`, and reads returned pane entries starting at the payload's
-`v[1]` at `0x1AFF7A`. It consumes at most ten non-null entries. The exception
-directory splits this function, so use the full instruction-aligned span,
-not just its `0x1AFF38` fragment, when reproducing the inspection.
+With the feature enabled, the plugin uses `SET_BIND_EVENT` during initialization
+to register the create-pane handler. Event 11 supplies the frame in `Data.v[0]`
+and accepts the first returned pane in `Data.v[1]`. Ordinary host work and HTTP
+startup retain the six-second cancellable delay.
 
-## Flush through an owned message-only window
+In the inspected IDE (`TimeDateStamp=0x69DB26DC`, `SizeOfImage=0x597000`), the
+create-view loop at RVA `0x1AFF10..0x1AFFE3` reads the callback range from
+manager offsets `+0x38..+0x40`. It sets event 11 at `0x1AFF59`, calls each
+handler at `0x1AFF75` and reads up to ten non-null pane entries starting at
+`v[1]` at `0x1AFF7A`. The exception directory splits this function; the
+`0x1AFF38` fragment alone does not cover the loop.
 
-Do not port the C++ `XWnd_RegEventC(main, XWM_WINDPROC, ...)` callback. Its
-removal is unsafe once the host frame is destroyed. Instead, use an owned
-message-only Win32 window on the same checked UI thread. HTTP workers enqueue
-owned strings and post a coalesced notification. The window drains bounded
-batches and performs XCGUI operations on that UI thread. No worker stack
-pointer crosses the asynchronous notification.
+HTTP workers enqueue owned strings and post a coalesced notification to an
+owned message-only Win32 window. The UI thread drains bounded batches and
+performs the XCGUI operations. No worker stack pointer crosses the asynchronous
+notification. The pane uses this private window for flushing rather than
+registering `XWnd_RegEventC` on the host's XCGUI main window. The host owns
+the returned pane and editor. Check their public XCGUI identities before use.
+The inspected `xcgui.dll` (`TimeDateStamp=0x69DD049C`, `SizeOfImage=0x3A3000`)
+exported the required pane and editor functions.
 
-The host owns the returned pane and editor. Validate their public XCGUI
-identities before use; do not call into destroyed handles during shutdown.
-The pane requires no XCGUI event callback of its own. All required pane/editor
-exports are present in the installed `xcgui.dll` with
-`TimeDateStamp=0x69DD049C`, `SizeOfImage=0x3A3000`; this export inspection
-does not establish runtime rendering or behavior.
+## Acceptance evidence
 
-## Make callback retirement part of shutdown
+The 1920 × 1040 `pane.png` capture from a disposable IDE showed the selected
+`MCP 输出` tab and request metadata lines. The docked pane did not overlap the
+editor, menus or side panes. The corresponding pane/group trace was
+`pane.true.true.625.832.1686.993` (rectangle `625,832` to `1686,993`).
+Load, UI work and normal unload ran on the same thread. Every observed event-11
+entry had a matching return. These measurements cover the observed layout and
+normal exit; they do not rule out a callback selected before shutdown but not
+yet entered.
 
-The measured loader clears the bound-event vector before calling plugin exit;
-see [the loader evidence](HOST_EXIT_EVIDENCE.md). There is no evidenced public
-unregister operation. The log owner therefore checks the measured image and
-event list at its owning boundary and refuses successful retirement while
-its callback is still registered or a callback is executing. Unknown image
-layouts do not authorize private list writes or guessed unregistration.
+## Shutdown requirements
 
-Shutdown must run on the owner thread, close enqueueing, verify callback
-retirement, synchronously destroy the owned notification window, and unregister
-its class after `DestroyWindow` returns. Off-thread/reentrant failure retains
-ownership and routes through the plugin's failure-only module residency
-policy. Normal successful shutdown must not permanently pin the DLL.
-Initialization failures after event registration need the same containment.
+The [inspected loader](HOST_EXIT_EVIDENCE.md) clears its bound-event vector
+before calling plugin exit. There is no verified public unregister operation.
+On the owner thread, stop enqueueing and check that the event handler is no
+longer registered or executing. Destroy the notification window synchronously
+and unregister its class after `DestroyWindow` returns.
 
-## Integration and acceptance
-
-The coordinator owns the new host-win log-pane module and its transport/plugin
-consumers. The current live repair worker leaves the pane disabled while
-finishing its separate lifecycle batch. Final composition retains the concrete
-workspace owner and the log owner alongside transport and UI dispatcher.
-
-Acceptance requires bounded queue/counter tests, a real Win32 notification
-window test for worker posting and synchronous teardown, event-slot and
-callback-retirement tests, and integration with the loaded-DLL lifecycle
-harness. The eventual private IDE acceptance must inspect the actual pane,
-exercise scrolling/trimming, verify status counters, and measure normal exit.
-This design and static evidence do not claim those checks have already run.
+The loader calls `FreeLibrary` even after a failed exit. The plugin must keep
+the DLL resident if initialization cannot roll back or shutdown fails. Clean
+first-call shutdown must still permit unload. After the `complete_init` fix,
+the [integrated DLL harness](IMPLEMENTATION_STATUS.md#integrated-dll-lifecycle)
+passed both clean unload and failure retention checks. The pane-enabled IDE
+run covered normal exit only. Whether the IDE retries a failed exit is unknown.

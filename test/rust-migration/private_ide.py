@@ -125,6 +125,13 @@ def exercise(target, project, temporary, report):
         item.get('line') == 2 and '不存在的函数' in item['message']
         for item in errors['diagnostics']
     ), errors
+    report['failed_build'] = {
+        'errorCount': errors['compiler']['errorCount'],
+        'diagnostic': next(
+            item for item in errors['diagnostics']
+            if item.get('line') == 2 and '不存在的函数' in item['message']
+        ),
+    }
     print('Compiler failure diagnostics passed', flush=True)
     original = temporary / 'original.xc'
     original.write_text(original_source, encoding='utf-8')
@@ -230,6 +237,11 @@ def verify(report):
         assert sequence[:2] == ['init.enter', 'init.ok'] and sequence[-2:] == ['exit.enter', 'exit.ok']
         assert 'event.11' in sequence
         assert sequence.count('event.enter') == sequence.count('event.leave')
+        pane = next((event.split('.') for event in sequence if event.startswith('pane.')), None)
+        assert pane and pane[1:3] == ['true', 'true'], pane
+        left, top, right, bottom = map(int, pane[3:7])
+        assert left >= 0 and top >= 0 and right > left and bottom > top, pane
+        report['pane_layout'] = dict(grouped=True, active=True, rect=[left, top, right, bottom])
 
 
 if __name__ == '__main__':

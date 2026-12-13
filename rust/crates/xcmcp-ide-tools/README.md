@@ -32,28 +32,36 @@ creation, and module XML edits. `xc_tree_probe` remains the filesystem-view
 fallback: direct XTree traversal is excluded because the documented first-child
 path has a reproducible access violation.
 
-## Implemented live responses and remaining evidence
+## Implemented live responses and acceptance scope
+
+The plugin registers 30 live and 62 workspace schemas, checked against the C++
+catalogs. The [private IDE run](../../../doc/rust-migration/IMPLEMENTATION_STATUS.md)
+exercised selected live and workspace calls, including a nested private IDE
+build and program execution. The table describes handler behavior.
 
 | Tool | Current behavior |
 |---|---|
-| `xc_status` | Composes typed host diagnostics with actual transport state and bounded transcript counters. Numeric `funSet`/`hMainFrame` and current-editor `hEle` values exist only to preserve diagnostic JSON; they are not callable handles. |
+| `xc_status` | Composes typed host diagnostics with actual transport state and bounded transcript counters. Numeric `funSet`/`hMainFrame` and current-editor `hEle` values exist only to preserve diagnostic JSON; they are not callable handles. The transcript pane is opt-in and remains disabled in the default build. |
 | `xc_parse_status`, `xc_reset_parse_count` | Read/reset `0x4B83EC` only when the current x64 image matches `ts=69DB26DC,image=597000` and its live memory page passes bounds/allocation/protection checks. A refused reset returns the C++ `{ok:false,wrote:false,error,ideImage,note}` shape; write/readback uncertainty is `OutcomeUnknown`. The reset has not been invoked against the user's IDE. |
 | `xc_server` | Uses its owned transport generation. Stop only requests listener shutdown from the request worker; it never joins itself. Restart joins the old accept thread before rebinding (including explicit ports); completed retired workers are reaped during normal status/start progress, with final unload joining any remaining workers. |
 | `xc_build` | Posts F7 and preserves numeric `hMainFrame`/`hwnd` diagnostics plus the C++ response fields. `ok` means the message was dispatched, not that compilation succeeded. |
 | `xc_symbol` without `name` | Returns the C++ hint, current file, and numeric `hEle` diagnostic identity when an editor is open. |
-| `xc_goto_function` | Performs the type-3 symbol lookup, active-editor lookup, and `XEdit_SetCurPosEx` call from the C++ path. The checked-in C++ functional fixture expects `moved=true`; Rust still needs the same real-IDE acceptance pass. |
-| `xc_get_dialogs` | Reads same-process popups through the host's registered UI dispatcher. Native `#32770` controls and measured XCGUI control APIs are bounded; XMsg's private body is read only when the exact XCGUI PE identity, instruction bytes, object registry identity, and string bounds match. Rust has an isolated native-dialog message-loop test; its XCGUI body and full IDE behavior still need controlled IDE acceptance. |
+| `xc_goto_function` | Performs the type-3 symbol lookup, active-editor lookup and `XEdit_SetCurPosEx` call. Check `moved` to distinguish caret movement from a successful lookup. The C++ functional fixture expects `moved=true`. |
+| `xc_get_dialogs` | Reads same-process popups through the host's registered UI dispatcher. Native `#32770` controls and measured XCGUI control APIs are bounded; XMsg's private body is read only when the exact XCGUI PE identity, instruction bytes, object registry identity, and string bounds match. The private-IDE run returned zero dialogs, so it did not validate non-empty native or XCGUI popup content. |
 | `xc_probe_cmd` | Preserves the `cmd_id`, `allow_unsafe`, and `confirm` inputs but rejects every call; those flags never enable execution. Static inspection of the IDE build confirms types 20/21 enqueue plugin callbacks 13/14; type 21 dereferences the C++ tool's null UTF-16 payload when the queue is active, and type 20 also forwards null. These calls can crash the IDE or invoke installed-plugin handlers; do not run either type. Other command IDs have no validated safe call contract. |
 
-This Rust candidate does not register a `funSet` event-11 handler and does not
-create the visible `src/mcp_log.cpp` pane. The inspected IDE build clears its
-plugin `funSet` event list before its exit callbacks, but that C++ loader fact
-does not describe this Rust candidate or prove that a future XCGUI window
-callback has been unregistered or an in-flight callback has unwound. Rust keeps
-the status fields honest:
-`mcpLogPane`, `mcpLogVisible`, `mcpLogRows`, `mcpLogPending`, `mcpLogLines`, and
-`mcpLogDropped` stay false/zero; `mcpLogExchanges` counts HTTP responses handed
-to the response writer, including framing-error responses.
+The transcript pane has an opt-in `log-pane` configuration; the default build
+does not register its event-11 handler or create the pane. The
+`ide-acceptance` configuration was visually inspected in a disposable private
+IDE: the selected `MCP 输出` tab and request metadata were visible without
+overlapping the editor or neighboring UI. The run observed balanced event-11
+callback counts on the normal exit path. See
+[`LOG_PANE_DESIGN.md`](../../../doc/rust-migration/LOG_PANE_DESIGN.md).
+
+When the pane is disabled, its pane/queue fields remain false or zero; when
+enabled, they report actual pane/queue state. `mcpLogExchanges` counts HTTP
+responses handed to the response writer, including framing-error responses,
+not responses confirmed received by a peer.
 
 `xc_get_output` reads the complete pane before applying `tailLines` and
 `maxChars`, matching C++ tail behavior. Host reads are capped at 32 Mi UTF-16
@@ -79,5 +87,8 @@ cargo clippy -p xcmcp-ide-tools --all-targets --offline -- -D warnings
 Catalog tests compare all 30 names, descriptions, and schemas to the C++
 inventory. Focused handler tests cover live result fields, error/cancel
 semantics, and no-name symbol response; host-win also reads an isolated native
-dialog on a real Windows message loop. The Rust XCGUI dialog path, live IDE
-tool behavior, and unload behavior still require controlled IDE acceptance.
+dialog on a real Windows message loop. After the `complete_init` race fix,
+the private IDE run passed with load, UI work and normal unload on the same
+thread. The [integrated DLL harness](../../../doc/rust-migration/IMPLEMENTATION_STATUS.md#integrated-dll-lifecycle)
+verified retry after failed exit. The real IDE run covered normal exit only
+and does not establish whether the IDE retries a failed exit.

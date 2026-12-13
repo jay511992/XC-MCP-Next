@@ -628,7 +628,7 @@ impl LifecycleManager {
 
     fn complete_init(&self, resources: RuntimeResources) -> Option<RuntimeResources> {
         let mut state = lock(&self.state);
-        if state.phase != Phase::Initializing {
+        if state.phase != Phase::Initializing || state.host_may_have_unloaded {
             return Some(resources);
         }
         state.resources = Some(resources);
@@ -1698,6 +1698,7 @@ mod tests {
             Duration::from_secs(60),
             None,
         );
+        let resources = manager.complete_init(resources).unwrap();
         manager.abort_init(resources, "failed init".into());
         assert!(lock(&manager.state).host_may_have_unloaded);
         assert!(manager.begin_init().unwrap());

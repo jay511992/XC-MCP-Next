@@ -8,7 +8,7 @@ The seven canonical crates are exactly those listed here; names and paths are al
 
 | Canonical Rust owner / exact path | Sole responsibility | Current C++ evidence / owner remains |
 |---|---|---|
-| `xcmcp-core` — `rust/crates/xcmcp-core/` | shared errors, cancellation/deadline context, tool/session traits and portable domain types; no platform calls | common starter contracts; `src/json.hpp` and `src/workspace_internal.hpp` are C++ evidence only |
+| `xcmcp-core` — `rust/crates/xcmcp-core/` | shared errors, cancellation/deadline context, tool/session traits, portable domain types and the raw live catalog (`src/live_catalog.json`) shared by both tool crates; no platform calls | common starter contracts; `src/json.hpp` and `src/workspace_internal.hpp` are C++ evidence only |
 | `xcmcp-plugin` — `rust/crates/xcmcp-plugin/` | cdylib, four host ABI exports, lifecycle state and composition root; only this crate defines export symbols | `src/plugin.cpp` lifecycle; `src/plug_abi.h`/`.cpp` ABI definition/evidence |
 | `xcmcp-mcp` — `rust/crates/xcmcp-mcp/` | MCP and JSON-RPC envelopes, methods, notifications and batches; separate from HTTP | `src/mcp.cpp`/`.hpp`, JSON value/parser in `src/json.cpp`/`.hpp` |
 | `xcmcp-transport` — `rust/crates/xcmcp-transport/` | HTTP parser/server, health/instance identity publication, port selection and request guards; invokes an injected MCP handler | `src/http.cpp`/`.hpp`, `src/instance.cpp`/`.hpp`; `bridge/instances.py` is a compatibility consumer |
@@ -20,7 +20,7 @@ Dependency direction is `xcmcp-plugin -> {xcmcp-mcp, xcmcp-transport, xcmcp-host
 
 ## Exact tool ownership (92)
 
-The tool catalog stays discoverable at runtime through `tools/list`. This table assigns behavior owners; the authoritative parameter schemas remain the existing source catalog until each family is ported. Names are not to be inferred from file ownership.
+`tools/list` exposes 92 schemas. The table assigns behavior owners. Compare the live schemas with `src/tools.cpp` and the workspace schemas with `src/workspace_catalog.hpp`. The plugin routes supported live calls through the host and runtime adapters, and workspace calls through the session layer and `NativeWorkspaceHost`.
 
 | Family owner | Names | Count |
 |---|---|---:|
@@ -35,11 +35,11 @@ The tool catalog stays discoverable at runtime through `tools/list`. This table 
 | `xcmcp-workspace::assets` | `xcide_interface_list`, `xcide_interface_check`, `xcide_interface_nodes`, `xcide_interface_node`, `xcide_resource_list`, `xcide_resource_show`, `xcide_archive_list`, `xcide_archive_read`, `xcide_archive_export` | 9 |
 | `xcmcp-workspace::process` | `xcide_build`, `xcide_runtime_run`, `xcide_runtime_test`, `xcide_preview_recipes`, `xcide_preview_capture`, `xcide_preview_latest`, `xcide_ide_tools`, `xcide_ide_start`, `xcide_ide_list`, `xcide_ide_call`, `xcide_ide_stop` | 11 |
 
-Counts by source family: real-time IDE rows total 30; workspace rows total 62. The README's grouping differs from implementation dispatch, so use the named catalog in `src/workspace_catalog.hpp` as final inventory and do not use this table's count alone as a release test.
+The live IDE rows total 30 and the workspace rows total 62. The README groups some tools differently. Use the source catalogs above for inventory and the [implementation status](rust-migration/IMPLEMENTATION_STATUS.md) for the scope of the private IDE run.
 
 ## Migration order and completion evidence
 
-The architecture's adoption gates refer to these same numbered dependency slices; no alternate migration sequence is implied.
+These are the architecture's acceptance requirements. Current results are recorded separately below.
 
 | Order | Canonical owner/path and dependency slice | Gate before dependent work / cutover |
 |---:|---|---|
@@ -92,8 +92,12 @@ Concrete source inventory behind the grouped rows above:
 
 The test directory is intentionally owned as a suite rather than split into private copies: Python tests exercise bridge, discovery, HTTP, MCP, workspace and native end-to-end behavior; C++ test hosts exercise lifecycle, dialogs, transport and workspace/process regression seams. Keep existing tests as C++ baseline evidence and add Rust-side assertions alongside the applicable Rust behavior; do not silently retarget or delete them during migration.
 
-## Risks and unverified claims
+## Evidence and remaining release requirements
 
-The integration candidate has a built Rust DLL, four checked exports, offline tests and a reconciled 92-tool catalog; [the implementation status](rust-migration/IMPLEMENTATION_STATUS.md) identifies the candidate covered by that evidence. The concrete workspace backend and live-tool repairs are still being integrated. Real IDE/XCGUI behavior, callback lifetime, complete tool parity and production cutover remain acceptance gates. Static inspection also shows that this IDE build ignores failed exit callbacks and still calls `FreeLibrary`; [host exit evidence](rust-migration/HOST_EXIT_EVIDENCE.md) records the required failure-path residency repair.
+**C++ remains the production default.** The private IDE run exercised selected live and workspace calls, including a nested private IDE build and program execution. `xc_get_dialogs` returned zero dialogs. Visible popup contents still need verification. `xc_probe_cmd` retains its schema but [refuses unsafe execution](rust-migration/PROBE_EVIDENCE.md).
 
-The measured ABI is for IDE 3.3.9 x64 and does not authorize calls beyond its documented verified branches. The current DLL explicitly disables token authentication despite retained token metadata. Continue reconciling the tool inventory against `workspace_catalog.hpp`; schema equality does not establish implementation completeness, and the human-readable README contains category/grouping differences.
+With the opt-in `ide-acceptance` feature, load, UI work and normal unload ran on the same thread, and event-11 callback entries and returns balanced. The [output pane](rust-migration/LOG_PANE_DESIGN.md) was visible and remains off by default.
+
+`2ea7ed1` includes the `ModuleLease` fix (`b6cb6d9`). After the subsequent `complete_init` fix, the [integrated DLL harness](rust-migration/IMPLEMENTATION_STATUS.md#integrated-dll-lifecycle) passed all scenarios, including immediate loader release after a failed exit and an owner-thread retry. The real IDE run covered normal exit only and does not establish whether the IDE retries a failed exit.
+
+The measured ABI is for IDE 3.3.9 x64 and does not authorize calls beyond its documented verified branches. The current DLL explicitly disables token authentication despite retained token metadata.

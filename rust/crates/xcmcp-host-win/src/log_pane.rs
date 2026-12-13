@@ -34,7 +34,6 @@ struct Queue {
     closing: bool,
     posted: bool,
     show_pending: bool,
-    #[cfg(feature = "ide-acceptance")]
     select_pending: bool,
 }
 
@@ -127,11 +126,8 @@ impl McpLogPane {
         #[cfg(windows)]
         {
             let mut queue = lock(&self.inner.queue);
-            // The acceptance fixture selects the tab once after IDE startup.
-            #[cfg(feature = "ide-acceptance")]
-            {
-                queue.select_pending = true;
-            }
+            // Select on the startup notice only. Exchanges must not steal the tab.
+            queue.select_pending = true;
             queue.push(format!("[server] {}", one_line(message, 320)));
             self.inner.schedule(&mut queue);
         }
@@ -212,8 +208,7 @@ mod native {
         fn create(&self, main: usize) -> Result<View, ToolError>;
         fn valid(&self, view: View) -> bool;
         fn show(&self, view: View);
-        #[cfg(feature = "ide-acceptance")]
-        fn select_for_capture(&self, _view: View) {}
+        fn select(&self, view: View);
         fn append(&self, view: View, text: &str);
         fn trim(&self, view: View) -> (i32, bool);
     }
@@ -285,16 +280,15 @@ mod native {
             }
             let mut queue = lock(&self.queue);
             let lines = queue.take_batch();
-            #[cfg(feature = "ide-acceptance")]
             let select = std::mem::take(&mut queue.select_pending);
             let show = std::mem::take(&mut queue.show_pending);
             drop(queue);
             if show {
                 self.api.show(*current);
             }
-            #[cfg(feature = "ide-acceptance")]
             if select {
-                self.api.select_for_capture(*current);
+                self.api.select(*current);
+                #[cfg(feature = "ide-acceptance")]
                 if self.dialogs.get().is_some() {
                     let hwnd = self.window.load(Ordering::Acquire);
                     crate::trace_lifecycle(&format!("dialog.control.{hwnd}"));
@@ -761,7 +755,6 @@ mod native {
         kind: unsafe extern "system" fn(usize) -> i32,
         merge: unsafe extern "system" fn(usize, usize, usize) -> i32,
         hide: unsafe extern "system" fn(usize, i32),
-        #[cfg(feature = "ide-acceptance")]
         select: unsafe extern "system" fn(usize) -> i32,
         tab: unsafe extern "system" fn(usize) -> usize,
         #[cfg(feature = "ide-acceptance")]
@@ -840,7 +833,6 @@ mod native {
                     unsafe extern "system" fn(usize, usize, usize) -> i32
                 ),
                 hide: export!("XPane_HidePane", unsafe extern "system" fn(usize, i32)),
-                #[cfg(feature = "ide-acceptance")]
                 select: export!("XPane_SetSelect", unsafe extern "system" fn(usize) -> i32),
                 tab: export!("XPane_GetTabBar", unsafe extern "system" fn(usize) -> usize),
                 #[cfg(feature = "ide-acceptance")]
@@ -935,12 +927,14 @@ mod native {
             }
         }
 
-        #[cfg(feature = "ide-acceptance")]
-        fn select_for_capture(&self, view: View) {
-            let mut rect = [0; 4];
+        fn select(&self, view: View) {
             unsafe {
                 (self.select)(view.pane);
                 (self.adjust)(view.frame);
+            }
+            #[cfg(feature = "ide-acceptance")]
+            unsafe {
+                let mut rect = [0; 4];
                 (self.rect)(view.edit, &mut rect);
                 let grouped = (self.tab)(view.pane) != 0;
                 let active = (self.active)(view.pane) != 0;
@@ -1036,6 +1030,7 @@ mod native {
             lines: Mutex<Vec<String>>,
             rows: AtomicUsize,
             visible: AtomicBool,
+            selections: AtomicUsize,
             valid: AtomicBool,
             owner: Mutex<Weak<Inner>>,
             rejected_reentrant_shutdown: AtomicBool,
@@ -1060,6 +1055,11 @@ mod native {
 
             fn show(&self, _view: View) {
                 self.visible.store(true, Ordering::Release);
+            }
+
+            fn select(&self, _view: View) {
+                assert!(self.visible.load(Ordering::Acquire));
+                self.selections.fetch_add(1, Ordering::AcqRel);
             }
 
             fn append(&self, _view: View, text: &str) {
@@ -1169,6 +1169,7 @@ mod native {
             assert_eq!(event.v[1] as usize, 100);
             assert!(pump_one(&inner));
             assert_eq!(log.stats().lines, 1);
+            assert_eq!(ui.selections.load(Ordering::Acquire), 1);
             assert!(log.stats().visible);
             assert!(ui.rejected_reentrant_shutdown.load(Ordering::Acquire));
 
@@ -1190,6 +1191,7 @@ mod native {
                 assert!(pump_one(&inner));
             }
             assert_eq!(log.stats().lines, 2201);
+            assert_eq!(ui.selections.load(Ordering::Acquire), 1);
             assert_eq!(log.stats().rows, 2000);
 
             assert!(

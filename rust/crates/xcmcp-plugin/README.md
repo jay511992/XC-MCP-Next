@@ -25,8 +25,8 @@ The final lifecycle shutdown joins every remaining generation.
 
 | `xcmcp-plugin` features | Behavior |
 |---|---|
-| Default | Runs the live and workspace tools without registering a pane callback. Pane flags and counters stay false or zero. |
-| `log-pane` | Registers the create-view callback during initialization and sends bounded HTTP summaries to the IDE's MCP output pane. Initialization fails if the IDE image or required XCGUI exports cannot be validated. |
+| `--no-default-features` | Runs the live and workspace tools without registering a pane callback. Pane flags and counters stay false or zero. |
+| `log-pane` (default) | Registers the create-view callback, selects `MCP 输出` on the startup notice and appends bounded HTTP summaries without switching tabs again. Initialization fails if the IDE image or required XCGUI exports cannot be validated. |
 | `ide-acceptance` | Enables `log-pane` and writes process, thread and lifecycle events to `plug_xcmcp.events` beside the DLL for the disposable IDE fixture. The private fixtures also use marker files to enable fixed-content modal dialogs or a one-time failed return after cleanup. Use only in the private copy. |
 
 In every build `mcpLogExchanges` counts responses handed to the HTTP writer,

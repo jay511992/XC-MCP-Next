@@ -154,6 +154,21 @@ class FunctionalTests(NativeWorkspaceCases, SingleDLLTests):
             self.assertGreater(sources["registered_count"], 0)
             self.assertEqual(Path(sources["project_file"]), self.host_project)
             self.assertIsNone((await self.call(client, "session_status"))["project"])
+            if self.expected_backend == "native Rust":
+                # The release DLL must display new traffic without test hooks.
+                refreshed = await self.native(client, "xc_status")
+                self.assertTrue(refreshed["mcpLogPane"] and refreshed["mcpLogVisible"])
+                self.assertGreater(refreshed["mcpLogLines"], status["mcpLogLines"])
+                self.assertGreater(refreshed["mcpLogRows"], 0)
+                self.assertEqual(refreshed["mcpLogDropped"], 0)
+                window = int(self.target.health()["hwnd"])
+                self.assertIn(window, build._ide_windows(self.process.pid, self.executable, self.desktop.handle))
+                sys.path.insert(0, str(ROOT / "test/rust-migration"))
+                try:
+                    from pane_capture import capture
+                finally:
+                    sys.path.pop(0)
+                capture(window, self.report_root / "pane.png")
             self.assertEqual((await self.call(client, "session_history"))["entries"], [])
             self.assertFalse((self.local / "xc-mcp/runtime").exists())
 

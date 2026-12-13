@@ -900,7 +900,6 @@ fn build_production_runtime(
     resources.ui_shutdown = Some(Box::new(WindowsUiShutdown(ui_shutdown)));
 
     // Store the partial owner before creating any class, HWND or event binding.
-    // The acceptance build exercises the measured IDE only.
     #[cfg(feature = "log-pane")]
     {
         let pane = match McpLogPane::prepare(&handles) {

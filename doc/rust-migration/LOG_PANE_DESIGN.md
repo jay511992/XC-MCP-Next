@@ -1,6 +1,9 @@
 # Rust MCP output pane
 
-The plugin's `log-pane` feature adds the `MCP 输出` tab. It is off by default.
+The Rust plugin enables `log-pane` by default. The startup notice selects
+`MCP 输出` once after the six-second delay. Subsequent HTTP traffic appends
+lines without switching tabs. Use `--no-default-features` in a direct Cargo
+build to omit the pane.
 The opt-in `ide-acceptance` configuration includes the pane and records
 lifecycle observations for private IDE testing.
 
@@ -36,7 +39,13 @@ exported the required pane and editor functions.
 
 ## Acceptance evidence
 
-The 1920 × 1040 `pane.png` capture from a disposable IDE showed the selected
+On 2026-12-14 the default release in an isolated IDE selected `MCP 输出`
+and showed live MCP request and response summaries. The first two status
+reads recorded 9 and 15 appended lines with zero drops. The ZIP includes
+`verification/pane.png`. A window test checked that 1,100 subsequent
+exchanges did not select the tab again.
+
+The earlier 1920 × 1040 `pane.png` capture from a disposable IDE showed the selected
 `MCP 输出` tab and request metadata lines. The docked pane did not overlap the
 editor, menus or side panes. The corresponding pane/group trace was
 `pane.true.true.625.832.1686.993` (rectangle `625,832` to `1686,993`).

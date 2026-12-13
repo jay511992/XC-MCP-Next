@@ -46,7 +46,7 @@
 
 1. 保存工程并关闭要更新的 IDE。
 2. 将发行包中的 `plug_xcmcp.dll` 复制到 `<IDE>/data/plug/plug_xcmcp.dll`；旧版本备份放在插件目录外。
-3. 重启 IDE，在 C++ 版的输出窗格或 Rust 版 DLL 同目录的 `xc_mcp_next.log` 查找 MCP 地址，单实例通常为 `http://127.0.0.1:18766/mcp`。
+3. 重启 IDE，在 Rust 版的「MCP 输出」标签或 C++ 版的输出窗格查找 MCP 地址，单实例通常为 `http://127.0.0.1:18766/mcp`。
 4. 在客户端添加下面的 HTTP 配置，地址替换为实际输出地址。
 5. 调用 `tools/list` 和 `xc_status`，确认有 92 个工具、版本为 `1.4.0`、`workspaceBackend` 与安装版本一致（`native C++` 或 `native Rust`）。
 
@@ -281,7 +281,7 @@ pwsh -File dll/build.ps1 -Backend Cpp -IdeRoot I:/xcide
 pwsh -File dll/verify-native.ps1 -Backend Cpp -Dll out/native-dll/plug_xcmcp.dll
 ```
 
-可用 `XC_MCP_BACKEND=cpp` 或 `rust` 指定构建、验收和打包后端，显式命令参数优先。Rust 默认关闭 `log-pane`，启动地址记录在 DLL 同目录的 `xc_mcp_next.log`。它使用锁定的离线依赖、Rust 1.75.0 和 `x86_64-pc-windows-msvc`，执行默认 release 构建，不启用验收 feature：
+可用 `XC_MCP_BACKEND=cpp` 或 `rust` 指定构建、验收和打包后端，显式命令参数优先。Rust 默认开启 `log-pane`，启动时会选中「MCP 输出」一次，后续请求不会切换标签。启动地址也会记录在 DLL 同目录的 `xc_mcp_next.log`。它使用锁定的离线依赖、Rust 1.75.0 和 `x86_64-pc-windows-msvc`，执行默认 release 构建，不启用验收 feature：
 
 ```powershell
 pwsh -File dll/build.ps1 -Backend Rust -IdeRoot I:/xcide
@@ -319,7 +319,7 @@ Rust 打包使用 `-Backend Rust` 和与 Rust DLL 匹配的完整实测报告；
 
 ## 验证记录
 
-**2026-12-13 Rust x64 候选** 在隔离的炫彩 IDE 3.3.9 中通过 18 个场景，198 次调用覆盖 92 个工具。每个工具至少有一次成功的非预演调用。`xc_probe_cmd` 验证只读窗格查询，未执行旧版命令 20、21。`xc_reset_parse_count` 在空闲副本中完成零值写入和回读。详见 [Rust 实测范围](doc/rust-migration/IMPLEMENTATION_STATUS.md)。
+**2026-12-14 Rust x64** 在隔离的炫彩 IDE 中通过 18 个场景，199 次调用覆盖 92 个工具。实测「MCP 输出」自动选中并刷新请求记录。每个工具至少有一次成功的非预演调用。`xc_probe_cmd` 验证只读窗格查询，未执行旧版命令 20、21。`xc_reset_parse_count` 在空闲副本中完成零值写入和回读。详见 [Rust 实测范围](doc/rust-migration/IMPLEMENTATION_STATUS.md)。
 
 **2026-11-29 C++ 源码验证**：最终构建的 DLL 通过原生二进制审计；隔离 IDE 中 **92/92 工具通过，18 个场景、190 次调用，零错误、零失败、零跳过**。同一 DLL 的 `xcbuild` 后台实机专项 4/4 通过；1,298 次桌面采样未发现前台占用或输入桌面窗口泄漏。另有 95 项离线/测试宿主回归通过，3 项可选实机用例跳过。完整哈希、证据及范围见 [本次验证记录](doc/FUNCTIONAL_VERIFICATION.md#2026-11-29-源码回归) 和 [本次 JSON 摘要](doc/verification/source-regressions-20261129.json)；复验入口见 [原生工作区验证](doc/WORKSPACE.md#定向回归) 和 [CLI 验证说明](xcbuild/README.md#验证范围)。本次只提交源码、测试和文档，不发布新的 DLL 或 ZIP。
 

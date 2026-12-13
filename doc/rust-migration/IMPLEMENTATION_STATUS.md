@@ -1,9 +1,9 @@
 # Rust implementation and acceptance status
 
-**C++ remains the production default.** The Rust release candidate passed
+**The build scripts default to C++.** The Rust release candidate passed
 all 18 functional scenarios and seven single-DLL tests on disposable copies
 of IDE 3.3.9 x64. The packaged DLL uses the default release features. Separate
-instrumented runs covered the optional output pane, dialogs and exit behavior.
+instrumented runs covered dialogs, pane callbacks and exit behavior.
 
 ## Current implementation
 
@@ -21,13 +21,16 @@ schemas, checked against the C++ catalogs:
 
 ## Packaged release on a private desktop
 
-On 2026-12-13, the default Rust release completed **198 calls across 18
+On 2026-12-14, the default Rust release completed **199 calls across 18
 scenarios** with zero failed, errored or skipped scenarios. Each of the 30
 live and 62 workspace tools had at least one successful non-dry-run call.
 The run covered saving edits, real compiler output, a nested IDE, Chinese
 input and a click in the counter program, project selection and session
 isolation. The process audit passed. The plugin logged `OnPlugInit`, its
-loopback endpoint and `OnPlugExit` for PID 15552.
+loopback endpoint and `OnPlugExit` for PID 29296. The release selected
+`MCP 输出` at startup. Two reads showed the appended line count growing
+from 9 to 15 with zero drops. The selected tab and live summaries are
+visible in `verification/pane.png` in the ZIP.
 
 - Repeating the module list returned the same data. Cache hits rose from 0
   to 32 while misses stayed at 32.
@@ -40,7 +43,7 @@ loopback endpoint and `OnPlugExit` for PID 15552.
 The same DLL passed the seven single-DLL checks and the AMD64 binary audit.
 The local ZIP `out/xc-mcp-next-single-dll-rust-win-x64.zip` contains the DLL,
 installation instructions, build and audit reports, and `verification/` with
-`report.json`, the catalog, all 198 call records and the interaction captures.
+`report.json`, the catalog, all 199 call records and the interaction captures.
 The seven-test report is `out/rust-single-dll-verification.json`.
 
 To reproduce from the repository root with Rust 1.75.0, cached locked
@@ -57,7 +60,7 @@ python -X utf8 -B dll/verify.py --backend Rust --functional-report out/functiona
 
 The separate [private IDE harness](../../test/rust-migration/private_ide.py)
 used `ide-acceptance` to measure UI and lifecycle behavior. The packaged
-release excludes these test controls and the opt-in `log-pane` feature.
+release enables `log-pane` and excludes the test controls.
 
 - **Tools:** The workspace tools built a project in a nested private IDE and
   ran the program. A second build with an undefined function returned a
@@ -70,7 +73,7 @@ release excludes these test controls and the opt-in `log-pane` feature.
   empty. PID `37216` loaded and unloaded the DLL on UI thread `5704`. The
   Win32 client capture matched the fixture. XMsg returned a blank `PrintWindow`
   surface, so its visual appearance remains unverified.
-- **UI:** The `log-pane` feature is off by default. With `ide-acceptance`
+- **UI:** With `ide-acceptance`
   enabled, the [MCP output pane](LOG_PANE_DESIGN.md) showed the selected
   `MCP 输出` tab and request metadata without obscuring the editor or adjacent
   controls. The capture recorded the pane rectangle and group state.

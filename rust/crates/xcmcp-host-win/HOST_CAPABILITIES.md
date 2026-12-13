@@ -148,7 +148,7 @@ need a host API.
 
 | Tools | Required operation / status |
 |---|---|
-| `xc_status` | Process/transport health and response counts come from plugin/transport; host diagnostics and image-protection state come from host-win. With the default build, pane fields remain false/zero; the opt-in `log-pane`/`ide-acceptance` configuration reports its actual pane/queue/UI state. `mcpLogExchanges` counts HTTP responses handed to the response writer, not responses confirmed received by a peer. |
+| `xc_status` | Process/transport health and response counts come from plugin/transport; host diagnostics and image-protection state come from host-win. The default `log-pane` configuration reports the actual pane and queue state. Builds without the pane report false or zero for pane fields. `mcpLogExchanges` counts HTTP responses handed to the response writer, not responses confirmed received by a peer. |
 | `xc_parse_status`, `xc_reset_parse_count` | Host-win checks the measured PE identity and live page protection before accessing RVA `0x4B83EC`; tools preserve the C++ parsing/warning and reset success/refusal fields. The private IDE test observed `before=0`, `after=0`, `wrote=true`. |
 | `xc_get_project` | `project` (documented type 8). |
 | `xc_ide_log` | `log` (documented type 2). |
@@ -195,10 +195,10 @@ return code signals not-found, so a successful result with `kind == 0` and
 The three string fields are copied from borrowed UTF-16 pointers immediately,
 with bounds of 4,096 units for `name` and `alias` and 32,768 units for `file`.
 
-### Optional MCP output pane
+### MCP output pane
 
 The [transcript pane](../../../doc/rust-migration/LOG_PANE_DESIGN.md) is
-separate from `xc_ide_log`. The opt-in `log-pane` feature registers event 11
+separate from `xc_ide_log`. The default `log-pane` feature registers event 11
 to create the pane and editor. A private notification window flushes queued
 lines on the UI thread. The `ide-acceptance` run showed the docked tab and
 metadata lines, and every observed event-11 callback returned.

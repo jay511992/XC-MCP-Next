@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+default = ["log-pane"]
 log-pane = []
 ide-acceptance = ["log-pane", "xcmcp-host-win/ide-acceptance"]
 

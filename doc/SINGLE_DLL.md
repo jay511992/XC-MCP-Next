@@ -6,7 +6,7 @@
 
 1. 保存工程，关闭需要更新的 IDE。
 2. 将包中的 `plug_xcmcp.dll` 放入 `<IDE>/data/plug`，旧 DLL 可先备份到插件目录外。
-3. 重启 IDE，约 6 秒后查看 MCP 地址。C++ 版可看输出窗格。Rust 默认构建未启用 `log-pane`，请查看 DLL 同目录的 `xc_mcp_next.log`，或下方的实例登记文件。
+3. 重启 IDE，约 6 秒后查看 MCP 地址。Rust 版默认选中「MCP 输出」标签，显示服务地址和请求摘要。切到其他标签后，新请求不会自动切回。也可查看 DLL 同目录的 `xc_mcp_next.log` 或下方的实例登记文件。C++ 版可看输出窗格。
 4. 客户端配置 Streamable HTTP，填写实际地址。单实例通常使用 `http://127.0.0.1:18766/mcp`。
 5. 检查工具列表有 92 项，`xc_status` 返回版本 `1.4.0`，并确认 `workspaceBackend` 与所安装构建相符：C++ 为 `native C++`，Rust 为 `native Rust`。
 

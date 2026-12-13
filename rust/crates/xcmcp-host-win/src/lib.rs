@@ -11,6 +11,8 @@ use xcmcp_core::{ErrorKind, ToolContext, ToolError};
 
 mod ui_dispatch;
 pub use ui_dispatch::{UiDispatcherShutdown, UiThreadDispatcher};
+mod log_pane;
+pub use log_pane::{LogPaneStats, McpLogPane};
 
 pub const EVENT_CREATE_VIEW: i32 = 11;
 pub const PANE_FILEVIEW: i32 = 1001;

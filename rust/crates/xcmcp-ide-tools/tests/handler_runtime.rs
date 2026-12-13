@@ -2,7 +2,6 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 use xcmcp_core::{Cancellation, ErrorKind, RetrySafety, ToolContext, ToolError, ToolRegistry};
 use xcmcp_host_win::{
     BuildResult, CodeEditor, DialogDiagnostic, DialogReadResult, DialogRow, EditorIdentity,
@@ -438,7 +437,7 @@ impl LiveRuntime for FakeRuntime {
 fn context(cancellation: &Cancellation) -> ToolContext<'_> {
     ToolContext {
         cancellation,
-        deadline: Some(Instant::now() + std::time::Duration::from_secs(2)),
+        deadline: None,
     }
 }
 

@@ -4,10 +4,6 @@
 //! joins all happen through explicit host entrypoints, never under loader lock.
 
 #![deny(unsafe_op_in_unsafe_fn)]
-#![allow(
-    unexpected_cfgs,
-    reason = "The private loader harness uses an opt-in rustc cfg and is absent from normal artifacts."
-)]
 
 pub use xcmcp_core as core;
 

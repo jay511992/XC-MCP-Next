@@ -4,10 +4,6 @@
 //! dereference and host call is isolated in `abi`; callers receive safe errors.
 
 #![deny(unsafe_op_in_unsafe_fn)]
-#![allow(
-    unexpected_cfgs,
-    reason = "The isolated loader harness uses a private opt-in rustc cfg."
-)]
 
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -1131,12 +1127,12 @@ mod abi {
     use std::ffi::c_void;
 
     #[link(name = "user32")]
-    unsafe extern "system" {
+    extern "system" {
         fn IsWindow(hwnd: *mut c_void) -> i32;
         fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
     }
     #[link(name = "kernel32")]
-    unsafe extern "system" {
+    extern "system" {
         fn GetCurrentProcessId() -> u32;
         fn GetCurrentProcess() -> *mut c_void;
         fn ReadProcessMemory(
@@ -1165,7 +1161,7 @@ mod abi {
         fn GetProcAddress(module: *mut c_void, name: *const i8) -> *mut c_void;
     }
     #[link(name = "user32")]
-    unsafe extern "system" {
+    extern "system" {
         fn PostMessageW(hwnd: *mut c_void, message: u32, wparam: usize, lparam: isize) -> i32;
     }
 

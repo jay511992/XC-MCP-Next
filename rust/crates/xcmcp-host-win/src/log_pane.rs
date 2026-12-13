@@ -230,7 +230,8 @@ mod native {
                 return;
             }
             let Ok(mut view) = self.view.try_lock() else {
-                self.schedule(&mut queue);
+                // The outer UI operation schedules remaining lines when it
+                // returns. Reposting here could spin a nested message pump.
                 return;
             };
             let Some(current) = view.as_mut() else {
@@ -337,7 +338,14 @@ mod native {
     }
 
     pub(super) fn install(host: &HostHandles) -> Result<Arc<Inner>, ToolError> {
-        host.main_window()?;
+        let main = host.main_window()?;
+        // SAFETY: main_window has validated this same-process HWND. This
+        // owner needs the window's UI thread, not merely the init caller.
+        if unsafe { GetWindowThreadProcessId(main, std::ptr::null_mut()) } != current_thread() {
+            return Err(host_unavailable(
+                "MCP pane installation requires the IDE UI thread",
+            ));
+        }
         let _host_call = host
             .call_lock
             .lock()
@@ -803,6 +811,7 @@ mod native {
         fn SetWindowLongPtrW(window: *mut c_void, index: i32, value: isize) -> isize;
         fn GetWindowLongPtrW(window: *mut c_void, index: i32) -> isize;
         fn PostMessageW(window: *mut c_void, message: u32, wparam: usize, lparam: isize) -> i32;
+        fn GetWindowThreadProcessId(window: *mut c_void, process: *mut u32) -> u32;
     }
 
     #[link(name = "kernel32")]
@@ -860,6 +869,7 @@ mod native {
                 let owner = lock(&self.owner).upgrade().unwrap();
                 assert_eq!(current_thread(), owner.owner);
                 assert!(owner.create_view(99).is_err());
+                owner.flush();
                 if shutdown(&owner).is_err() {
                     self.rejected_reentrant_shutdown
                         .store(true, Ordering::Release);

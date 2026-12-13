@@ -25,6 +25,29 @@ workers are reaped during status/start calls, and final `stop` joins any
 remaining generations. A process-wide guard rejects a second listener,
 including one configured with port 0.
 
+## Connect an output pane
+
+Pass a nonblocking sink when constructing the transport. Connection workers
+can call the sink concurrently across listener restarts.
+
+```rust
+let transport = Transport::new(config, handler)
+    .with_exchange_logger(move |request, response| pane.record_exchange(request, response));
+```
+
+Each exchange yields two lines with the same local timestamp and sequence
+number. `transcript_stats().exchanges` counts responses handed to the HTTP
+writer, including framing errors. The pane owner reports actual UI counters.
+A sink panic leaves the response and counter intact.
+
+The lines show HTTP labels, lengths, status and elapsed time. For accepted
+MCP calls, the logger inspects up to 64 KiB per JSON document. Larger
+documents retain HTTP metadata only. It summarizes at most eight batch
+entries, 180 UTF-8 bytes per call and 360 bytes total. Treat RPC method,
+scalar ID and tool name as public identifiers. The sink never receives raw
+URLs, headers, arguments, nested IDs or response text. Only numeric error
+codes and fixed tool outcome labels come from the response.
+
 ## HTTP and identity behavior
 
 - Binds `127.0.0.1`; an unset `XC_MCP_PORT` prefers `18766` and falls back to an

@@ -92,6 +92,14 @@ impl Transport {
         }
     }
 
+    /// Send two metadata-only lines to a nonblocking sink on the connection
+    /// worker before each HTTP response is handed to the writer. The sink
+    /// may run concurrently and persists across listener restarts.
+    pub fn with_exchange_logger(self, logger: impl Fn(&str, &str) + Send + Sync + 'static) -> Self {
+        self.inner.set_exchange_logger(Arc::new(logger));
+        self
+    }
+
     /// Starts once or returns the current instance for a repeated start.
     pub fn start(&self) -> Result<ServerInfo, TransportError> {
         let result = self.inner.start();

@@ -1,4 +1,5 @@
 use crate::instance::{matches_project, Identity};
+use crate::logging::{Exchange, ExchangeLogger};
 use crate::{HostMetadata, RequestHandler, TransportConfig, TransportError};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -34,7 +35,7 @@ pub struct ServerInfo {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct McpLogStats {
     pub exchanges: u64,
-    /// Lines appended to the native IDE pane. Rust currently has no pane.
+    /// UI counters are supplied separately by the pane owner.
     pub lines: u64,
     pub dropped: u64,
     pub pending: usize,
@@ -43,12 +44,21 @@ pub struct McpLogStats {
 #[derive(Default)]
 struct TranscriptState {
     stats: McpLogStats,
+    logger: Option<ExchangeLogger>,
+    next_id: u64,
 }
 
 #[derive(Default)]
 struct Transcript(Mutex<TranscriptState>);
 
 impl Transcript {
+    fn begin(&self) -> Option<Exchange> {
+        let mut state = lock(&self.0);
+        let logger = state.logger.clone()?;
+        state.next_id = state.next_id.saturating_add(1);
+        Some(Exchange::new(state.next_id, logger))
+    }
+
     fn record_response(&self) {
         let mut state = lock(&self.0);
         state.stats.exchanges = state.stats.exchanges.saturating_add(1);
@@ -299,6 +309,10 @@ enum TerminationReason {
 }
 
 impl TransportInner {
+    pub(crate) fn set_exchange_logger(&self, logger: ExchangeLogger) {
+        lock(&self.transcript.0).logger = Some(logger);
+    }
+
     pub(crate) fn new(config: TransportConfig, handler: RequestHandler) -> Self {
         let dispatch = PROCESS_DISPATCH
             .get_or_init(|| Arc::new(Mutex::new(())))
@@ -957,7 +971,17 @@ fn connection_loop(stream: &mut TcpStream, runtime: &Arc<Runtime>, connection_id
             Ok(Some(request)) => request,
             Ok(None) => break,
             Err(response) => {
+                let exchange = runtime.transcript.begin();
                 runtime.transcript.record_response();
+                if let Some(exchange) = exchange {
+                    exchange.respond(
+                        "HTTP",
+                        "(request not accepted)",
+                        &[],
+                        response.status,
+                        &response.body,
+                    );
+                }
                 send_response(stream, &response, false);
                 break;
             }
@@ -991,8 +1015,18 @@ fn connection_loop(stream: &mut TcpStream, runtime: &Arc<Runtime>, connection_id
             logged_path,
             request.body.len()
         ));
+        let exchange = runtime.transcript.begin();
         let response = handle_request(stream, &request, path, runtime, connection_id);
         runtime.transcript.record_response();
+        if let Some(exchange) = exchange {
+            exchange.respond(
+                logged_method,
+                logged_path,
+                &request.body,
+                response.status,
+                &response.body,
+            );
+        }
         crate::logging::log(format_args!(
             "xcmcp-transport: response status={} body={}B",
             response.status,
@@ -1846,6 +1880,56 @@ mod tests {
         assert_eq!(stats.pending, 0);
         assert_eq!(stats.dropped, 0);
         assert_eq!(stats.lines, 0);
+    }
+
+    #[test]
+    fn exchange_logger_redacts_payloads_and_survives_framing_errors_and_sink_panics() {
+        let _environment = environment_lock();
+        let (transport, directory) = test_transport(
+            0,
+            Arc::new(Mutex::new(String::new())),
+            request_handler(|_, _| {
+                r#"{"result":{"content":[{"text":"SECRET_REPLY"}],"isError":true}}"#.into()
+            }),
+        );
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let sink = records.clone();
+        let transport = transport.with_exchange_logger(move |request, response| {
+            lock(&sink).push((request.to_owned(), response.to_owned()));
+            if request.contains("#1 ") {
+                panic!("injected logger panic");
+            }
+        });
+        let port = transport.start().unwrap().port;
+        let body = r#"[{"method":"tools/call","id":7,"params":{"name":"xc_get_project","arguments":{"path":"SECRET_ARGUMENT"}}},{"method":"ping","id":{"value":"SECRET_ID"}},{"method":"notifications/initialized"}]"#;
+        let req = request(
+            port,
+            "POST",
+            "/mcp?SECRET_QUERY",
+            "Content-Type: application/json\r\nAuthorization: SECRET_HEADER\r\n",
+            body,
+        );
+        let (status, _, response) = exchange(port, &req);
+        assert_eq!(status, 200);
+        assert!(response.contains("SECRET_REPLY"));
+        assert_eq!(exchange(port, "SECRET_MALFORMED\r\n\r\n").0, 400);
+        assert_eq!(
+            exchange(port, &request(port, "GET", "/SECRET_TARGET", "", "")).0,
+            404
+        );
+        transport.stop();
+        assert_eq!(transport.transcript_stats().exchanges, 3);
+        let records = lock(&records);
+        assert_eq!(records.len(), 3);
+        assert!(records[0].0.contains("#1 <- POST /mcp"));
+        assert!(records[0].0.contains("tools/call id=7 tool=xc_get_project | ping id=invalid-id | notifications/initialized id=notification"));
+        assert!(records[0].1.contains("#1 -> HTTP 200"));
+        assert!(records[0].1.ends_with("tool error"));
+        assert!(records[1].0.contains("#2 <- HTTP (request not accepted)"));
+        assert!(records[1].1.contains("#2 -> HTTP 400"));
+        assert!(records[2].0.contains("#3 <- GET other"));
+        assert!(!format!("{records:?}").contains("SECRET"));
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]

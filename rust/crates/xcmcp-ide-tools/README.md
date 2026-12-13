@@ -43,12 +43,14 @@ path has a reproducible access violation.
 | `xc_symbol` without `name` | Returns the C++ hint, current file, and numeric `hEle` diagnostic identity when an editor is open. |
 | `xc_goto_function` | Performs the type-3 symbol lookup, active-editor lookup, and `XEdit_SetCurPosEx` call from the C++ path. The checked-in C++ functional fixture expects `moved=true`; Rust still needs the same real-IDE acceptance pass. |
 | `xc_get_dialogs` | Reads same-process popups through the host's registered UI dispatcher. Native `#32770` controls and measured XCGUI control APIs are bounded; XMsg's private body is read only when the exact XCGUI PE identity, instruction bytes, object registry identity, and string bounds match. Rust has an isolated native-dialog message-loop test; its XCGUI body and full IDE behavior still need controlled IDE acceptance. |
-| `xc_probe_cmd` | Applies the input preflight and rejects execution. In the inspected IDE build, types 20/21 enqueue plugin callbacks 13/14; type 21 dereferences the C++ tool's null UTF-16 payload when the queue is active, and type 20 also forwards a null payload. The route can crash the IDE or trigger installed-plugin handlers; do not run either type in the IDE. |
+| `xc_probe_cmd` | Preserves the `cmd_id`, `allow_unsafe`, and `confirm` inputs but rejects every call; those flags never enable execution. Static inspection of the IDE build confirms types 20/21 enqueue plugin callbacks 13/14; type 21 dereferences the C++ tool's null UTF-16 payload when the queue is active, and type 20 also forwards null. These calls can crash the IDE or invoke installed-plugin handlers; do not run either type. Other command IDs have no validated safe call contract. |
 
-Rust does not create the visible `src/mcp_log.cpp` pane. Its event-11 plugin
-callback is cleared from the `funSet` event list on unload, but the inspected
-host evidence does not prove that an XCGUI window callback has been unregistered
-or that an in-flight callback has unwound. Rust keeps the status fields honest:
+This Rust candidate does not register a `funSet` event-11 handler and does not
+create the visible `src/mcp_log.cpp` pane. The inspected IDE build clears its
+plugin `funSet` event list before its exit callbacks, but that C++ loader fact
+does not describe this Rust candidate or prove that a future XCGUI window
+callback has been unregistered or an in-flight callback has unwound. Rust keeps
+the status fields honest:
 `mcpLogPane`, `mcpLogVisible`, `mcpLogRows`, `mcpLogPending`, `mcpLogLines`, and
 `mcpLogDropped` stay false/zero; `mcpLogExchanges` counts HTTP responses handed
 to the response writer, including framing-error responses.

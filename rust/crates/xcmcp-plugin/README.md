@@ -20,9 +20,10 @@ explicit port, and ordinary status/start calls reap completed retired workers.
 The final lifecycle shutdown joins every remaining generation.
 `mcpLogExchanges` counts each HTTP response handed to the response writer; pane,
 pending, line, and drop counters stay false/zero because Rust does not create
-the visible IDE MCP log pane. Its event-11 registration is cleared before plugin exit, but this does
-not prove teardown of an already-registered XCGUI window callback or unwind of
-an in-flight callback.
+the visible IDE MCP log pane. This candidate does not register a `funSet`
+event-11 handler. The inspected IDE build clears its C++ plugin event list
+before exit callbacks, but that loader evidence does not describe this Rust
+candidate or prove safe teardown of a future XCGUI window callback.
 
 ## Workspace adapter integration
 
@@ -45,11 +46,31 @@ only after dispatcher shutdown succeeds and workers are joined.
 Static inspection of the local IDE build (`ts=69DB26DC,image=597000`) found
 that its loader ignores a failed exit result and immediately calls
 `FreeLibrary`. The plugin therefore takes one extra module reference only on a
-failed shutdown, keeping its callbacks and workers resident after the loader
-drops its reference. This is a process-lifetime failure-containment path: the
-resources remain in `Closing`, and no safe later owner-thread retry outside the
-dispatcher WndProc has been proven. The normal static caller path runs cleanup
-after `XRunXCGUI` returns, but actual init/exit thread IDs remain unmeasured.
+failed shutdown or failed initialization cleanup that still owns runtime
+resources, keeping its callbacks and workers resident after a loader releases
+its reference. The `FreeLibrary` evidence is specific to the inspected C++ IDE
+exit path; it does not establish how that build handles failed initialization.
+The isolated loader check below confirms the production `OnPlugExit` entrypoint
+can retry cleanup on the owner thread; the inspected IDE has no proven
+second-call path. Without that retry, resources remain in `Closing`. A module
+reference acquired after failure stays pinned until process exit, even if a
+retry later succeeds, because the callback cannot safely unload its own module
+while it is returning. Clean first-call owner-thread cleanup takes no pin. The
+normal static caller path runs cleanup after `XRunXCGUI` returns, but actual
+init/exit thread IDs remain unmeasured.
 Do not replace the production DLL or restart the IDE until the real IDE
 acceptance pass confirms owner-thread cleanup and successful resource release.
 The C++ backend remains the production default.
+
+## Isolated loader check
+
+On x64 Windows, run
+`pwsh -File rust\crates\xcmcp-plugin\tests\loader_harness.ps1` from the workspace
+root. It builds a private test DLL, loads it in an isolated process, and calls
+the real `LoadLibraryW` / `FreeLibrary` APIs. The harness creates and destroys
+its own hidden HWND; it does not load or modify the installed IDE plugin. Clean
+init rollback and successful owner-thread exit unload normally. For failed-init
+cleanup, off-thread exit, and shutdown panic, the harness releases the loader's
+reference first, dispatches an in-DLL callback through the live dispatcher
+window, then retries through `OnPlugExit` on the owner thread. Test-only exports
+exist only in this separate build and are absent from production.

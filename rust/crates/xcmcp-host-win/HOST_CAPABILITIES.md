@@ -51,12 +51,18 @@ from this DLL remains on the owner thread's stack.
 The measured IDE ABI identifies `OnExitPlug`/`OnPlugExit`, but neither
 `doc/abi.md` nor the checked-in exit-entry source establishes that the host
 invokes them on the UI thread. Static inspection of the local IDE build
-(`ts=69DB26DC,image=597000`) found its loader ignores the exit callback result
-and calls `FreeLibrary` immediately. The plugin therefore takes one additional
-module reference only if owner-thread cleanup fails, keeping dispatcher and
-worker code resident after the host drops its reference. This failure pin is a
-process-lifetime containment path: host resources remain in `Closing`, and no
-safe later owner-thread retry outside the dispatcher WndProc has been proven.
+(`ts=69DB26DC,image=597000`) found its loader ignores an exit callback result
+and calls `FreeLibrary` immediately. The Rust plugin takes one additional
+module reference when exit cleanup fails or failed initialization still owns
+resources, keeping dispatcher and worker code resident after a loader releases
+its reference. The isolated loaded-DLL harness confirms the production
+`OnPlugExit` entrypoint can retry cleanup on the owner thread; the inspected IDE
+has no proven second-call path. Without that retry, resources remain in
+`Closing`. The failure-only module reference stays pinned until process exit,
+even after a retry succeeds, because code cannot safely unload its module while
+the cleanup callback is still returning. A clean first-call owner-thread exit
+does not take the pin. The static `FreeLibrary` evidence describes the inspected
+C++ IDE exit path, not its handling of failed initialization.
 The normal direct caller path is after `XRunXCGUI` returns, but runtime init and
 exit thread IDs have not been measured. Do not enable production replacement
 until controlled IDE acceptance records those IDs and confirms successful
@@ -146,7 +152,7 @@ need a host API.
 
 | Tools | Required operation / status |
 |---|---|
-| `xc_status` | Process/transport health and response counts come from plugin/transport; host diagnostics and image-protection state come from host-win. Rust has no visible IDE transcript pane: `mcpLogPane=false`, `mcpLogVisible=false`, `mcpLogRows=0`, `mcpLogPending=0`, `mcpLogLines=0`, and `mcpLogDropped=0`; `mcpLogExchanges` counts completed HTTP responses. |
+| `xc_status` | Process/transport health and response counts come from plugin/transport; host diagnostics and image-protection state come from host-win. Rust has no visible IDE transcript pane: `mcpLogPane=false`, `mcpLogVisible=false`, `mcpLogRows=0`, `mcpLogPending=0`, `mcpLogLines=0`, and `mcpLogDropped=0`; `mcpLogExchanges` counts HTTP responses handed to the response writer. |
 | `xc_parse_status`, `xc_reset_parse_count` | Host-win checks the measured PE identity and live page protection before accessing RVA `0x4B83EC`; tools preserve the C++ parsing/warning and reset success/refusal fields. The reset branch is implemented but has not been invoked against the user's IDE. |
 | `xc_get_project` | `project` (documented type 8). |
 | `xc_ide_log` | `log` (documented type 2). |
@@ -194,11 +200,12 @@ with bounds of 4,096 units for `name` and `alias` and 32,768 units for `file`.
 
 `src/mcp_log.cpp`'s visible transcript pane is separate from `xc_ide_log`: it
 binds event 11, creates a pane/editor, then flushes queued lines on the UI
-thread. Rust does not create that pane because the measured unload path only
-clears the plugin's `funSet` event table; it does not prove that an already
-running XCGUI window callback has unwound or that its callback is unregistered.
-Rust preserves the counters' meaning instead of treating retained memory as a
-pane: `mcpLogPending`, `mcpLogLines`, and `mcpLogDropped` stay zero;
+thread. This Rust candidate does not register event 11 and does not create that
+pane. Static inspection found that the C++ IDE loader clears its own plugin
+event table before exit, but that does not establish any Rust callback
+registration or prove teardown of a future XCGUI window callback. Rust
+preserves the counters' meaning instead of treating retained memory as a pane:
+`mcpLogPending`, `mcpLogLines`, and `mcpLogDropped` stay zero;
 `mcpLogExchanges` counts each generated HTTP response handed to the response
 writer, including a framing-error response.
 

@@ -4,6 +4,10 @@
 //! dereference and host call is isolated in `abi`; callers receive safe errors.
 
 #![deny(unsafe_op_in_unsafe_fn)]
+#![allow(
+    unexpected_cfgs,
+    reason = "The isolated loader harness uses a private opt-in rustc cfg."
+)]
 
 use std::ptr::NonNull;
 use std::sync::Arc;

@@ -55,6 +55,17 @@ impl UiThreadDispatcher {
             ))
         }
     }
+
+    /// Installs the production dispatcher against a harness-owned HWND.
+    ///
+    /// This entrypoint exists only in the isolated loaded-DLL test build; the
+    /// ordinary plugin still obtains its HWND from the measured XCGUI adapter.
+    #[cfg(xcmcp_loader_harness)]
+    pub fn install_for_loader_harness(
+        main_hwnd: *mut std::ffi::c_void,
+    ) -> Result<(Arc<dyn UiDispatcher>, UiDispatcherShutdown), ToolError> {
+        install_on_hwnd(main_hwnd, current_thread_id())
+    }
 }
 
 /// Explicit lifecycle owner for the UI dispatcher. Shut it down on the owning
@@ -83,6 +94,13 @@ impl UiDispatcherShutdown {
                 "Windows IDE UI dispatcher is unavailable on this platform",
             ))
         }
+    }
+
+    /// Reports whether the loader harness's owned dispatcher window is still
+    /// present. This is absent from production artifacts.
+    #[cfg(all(xcmcp_loader_harness, windows))]
+    pub fn is_window_alive_for_loader_harness(&self) -> bool {
+        win32::is_window_alive(&self.inner)
     }
 }
 
@@ -565,6 +583,12 @@ mod win32 {
     #[cfg(test)]
     pub(super) fn window_proc_depth() -> usize {
         WINDOW_PROC_DEPTH.with(std::cell::Cell::get)
+    }
+
+    #[cfg(xcmcp_loader_harness)]
+    pub(super) fn is_window_alive(inner: &DispatcherInner) -> bool {
+        let window = inner.window.load(std::sync::atomic::Ordering::Acquire);
+        !window.is_null() && unsafe { IsWindow(window) } != 0
     }
 
     #[repr(C)]

@@ -62,34 +62,24 @@ impl LocalFileSystem {
     pub fn with_commit(commit: Arc<dyn AtomicFileCommit>) -> Self {
         Self { commit }
     }
-}
 
-impl FileSystem for LocalFileSystem {
-    fn read(&self, root: &Path, path: &str, limit: u64) -> Result<Vec<u8>, ToolError> {
-        let path = validate_path(root, path)?;
-        let metadata = fs::metadata(&path).map_err(|_| operation("File cannot be read"))?;
-        if !metadata.is_file() || metadata.len() > limit {
-            return Err(operation(
-                "File exceeds size limit or is not a regular file",
-            ));
-        }
-        let file = File::open(path).map_err(|_| operation("File cannot be read"))?;
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        file.take(limit + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| operation("File read failed"))?;
-        if bytes.len() as u64 > limit {
-            return Err(operation("File exceeds size limit"));
-        }
-        Ok(bytes)
-    }
-
-    fn write_atomic(
+    pub(crate) fn write_atomic_without_parent_creation(
         &self,
         root: &Path,
         path: &str,
         bytes: &[u8],
         replace: bool,
+    ) -> Result<(), ToolError> {
+        self.write_atomic_inner(root, path, bytes, replace, false)
+    }
+
+    fn write_atomic_inner(
+        &self,
+        root: &Path,
+        path: &str,
+        bytes: &[u8],
+        replace: bool,
+        create_parents: bool,
     ) -> Result<(), ToolError> {
         if bytes.len() as u64 > DEFAULT_FILE_LIMIT {
             return Err(operation("File exceeds size limit"));
@@ -98,7 +88,12 @@ impl FileSystem for LocalFileSystem {
         let parent = target
             .parent()
             .ok_or_else(|| operation("Target has no parent directory"))?;
-        fs::create_dir_all(parent).map_err(|_| operation("Target directory cannot be created"))?;
+        if create_parents {
+            fs::create_dir_all(parent)
+                .map_err(|_| operation("Target directory cannot be created"))?;
+        } else if !parent.is_dir() {
+            return Err(operation("Target directory does not exist"));
+        }
         // Re-check after creating parents so a symlink cannot redirect the write outside root.
         let target = validate_path(root, path)?;
         let nonce = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
@@ -132,6 +127,37 @@ impl FileSystem for LocalFileSystem {
             let _ = fs::remove_file(&temp);
         }
         result
+    }
+}
+
+impl FileSystem for LocalFileSystem {
+    fn read(&self, root: &Path, path: &str, limit: u64) -> Result<Vec<u8>, ToolError> {
+        let path = validate_path(root, path)?;
+        let metadata = fs::metadata(&path).map_err(|_| operation("File cannot be read"))?;
+        if !metadata.is_file() || metadata.len() > limit {
+            return Err(operation(
+                "File exceeds size limit or is not a regular file",
+            ));
+        }
+        let file = File::open(path).map_err(|_| operation("File cannot be read"))?;
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        file.take(limit + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| operation("File read failed"))?;
+        if bytes.len() as u64 > limit {
+            return Err(operation("File exceeds size limit"));
+        }
+        Ok(bytes)
+    }
+
+    fn write_atomic(
+        &self,
+        root: &Path,
+        path: &str,
+        bytes: &[u8],
+        replace: bool,
+    ) -> Result<(), ToolError> {
+        self.write_atomic_inner(root, path, bytes, replace, true)
     }
 }
 

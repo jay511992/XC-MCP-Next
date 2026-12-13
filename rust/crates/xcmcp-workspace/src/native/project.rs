@@ -425,7 +425,7 @@ fn editor(call: &Call<'_>, write: bool) -> Result<Value, ToolError> {
             )));
         }
         if !call.dry_run {
-            write_atomic(&path, &bytes, true)?;
+            super::write_atomic_without_parent_creation(&path, &bytes, true)?;
             if read_bytes(&path, MAX_FILE_BYTES)? != bytes {
                 return Err(ToolError::new(
                     ErrorKind::OperationFailed,

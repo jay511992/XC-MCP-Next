@@ -162,6 +162,61 @@ fn call(registry: &WorkspaceTools, tool: &str, args: Value) -> Value {
     serde_json::from_str(&result).unwrap()
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn empty_stored_zip(name: &str) -> Vec<u8> {
+    let name = name.as_bytes();
+    let mut archive = Vec::new();
+
+    archive.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    archive.extend_from_slice(&20u16.to_le_bytes());
+    archive.extend_from_slice(&(1u16 << 11).to_le_bytes());
+    archive.extend_from_slice(&0u16.to_le_bytes());
+    archive.extend_from_slice(&[0; 4]);
+    archive.extend_from_slice(&0u32.to_le_bytes());
+    archive.extend_from_slice(&0u32.to_le_bytes());
+    archive.extend_from_slice(&0u32.to_le_bytes());
+    archive.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    archive.extend_from_slice(&0u16.to_le_bytes());
+    archive.extend_from_slice(name);
+
+    let central_offset = archive.len();
+    archive.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+    archive.extend_from_slice(&20u16.to_le_bytes());
+    archive.extend_from_slice(&20u16.to_le_bytes());
+    archive.extend_from_slice(&(1u16 << 11).to_le_bytes());
+    archive.extend_from_slice(&0u16.to_le_bytes());
+    archive.extend_from_slice(&[0; 4]);
+    archive.extend_from_slice(&0u32.to_le_bytes());
+    archive.extend_from_slice(&0u32.to_le_bytes());
+    archive.extend_from_slice(&0u32.to_le_bytes());
+    archive.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    archive.extend_from_slice(&0u16.to_le_bytes());
+    archive.extend_from_slice(&0u16.to_le_bytes());
+    archive.extend_from_slice(&0u16.to_le_bytes());
+    archive.extend_from_slice(&0u16.to_le_bytes());
+    archive.extend_from_slice(&0u32.to_le_bytes());
+    archive.extend_from_slice(&0u32.to_le_bytes());
+    archive.extend_from_slice(name);
+
+    let central_size = archive.len() - central_offset;
+    archive.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    archive.extend_from_slice(&0u16.to_le_bytes());
+    archive.extend_from_slice(&0u16.to_le_bytes());
+    archive.extend_from_slice(&1u16.to_le_bytes());
+    archive.extend_from_slice(&1u16.to_le_bytes());
+    archive.extend_from_slice(&(central_size as u32).to_le_bytes());
+    archive.extend_from_slice(&(central_offset as u32).to_le_bytes());
+    archive.extend_from_slice(&0u16.to_le_bytes());
+    archive
+}
+
 #[test]
 fn concrete_host_reads_and_writes_real_files_and_matches_session_history() {
     let temporary = tempdir().unwrap();
@@ -341,6 +396,228 @@ fn explicitly_permitted_fixture_installation_write_matches_cpp_path_rules() {
 }
 
 #[test]
+fn editor_and_archive_writes_fail_without_existing_output_parents() {
+    let temporary = tempdir().unwrap();
+    let install = temporary.path().join("ide");
+    std::fs::create_dir(&install).unwrap();
+    std::fs::write(install.join("炫彩IDE.exe"), b"fixture").unwrap();
+    let project = fixture_project(temporary.path(), "missing-output-parents");
+    let input = temporary.path().join("replacement.txt");
+    std::fs::write(&input, "replacement").unwrap();
+    let archive = project.parent().unwrap().join("empty.zip");
+    std::fs::write(&archive, empty_stored_zip("member.txt")).unwrap();
+    let tools = registry(&project, &install);
+
+    let editor_parent = project.parent().unwrap().join("missing-editor-parent");
+    let editor = call(
+        &tools,
+        "xcide_editor_write",
+        json!({
+            "path": editor_parent.join("notes.txt"),
+            "input_file": input,
+            "workspace_ide": install,
+        }),
+    );
+    assert_eq!(editor["ok"], false, "{editor}");
+    assert!(!editor_parent.exists());
+
+    let archive_parent = project.parent().unwrap().join("missing-archive-parent");
+    let exported = call(
+        &tools,
+        "xcide_archive_export",
+        json!({
+            "path": archive,
+            "member": "member.txt",
+            "output": archive_parent.join("member.txt"),
+            "workspace_ide": install,
+        }),
+    );
+    assert_eq!(exported["ok"], false, "{exported}");
+    assert!(!archive_parent.exists());
+}
+
+#[test]
+fn project_load_and_save_use_xml_line_normalization_and_attribute_values() {
+    let temporary = tempdir().unwrap();
+    let install = temporary.path().join("ide");
+    std::fs::create_dir(&install).unwrap();
+    std::fs::write(install.join("炫彩IDE.exe"), b"fixture").unwrap();
+    let project = fixture_project(temporary.path(), "xml-roundtrip");
+    std::fs::write(
+        &project,
+        concat!(
+            "<project name=\"xml-roundtrip\" marker=\"a\r\nb\rc&#13;d\tq\">",
+            "<note>one\r\ntwo\rthree&#13;end<![CDATA[raw\r\nline\rlast]]></note>",
+            "<vc config=\"Debug\" platform=\"x64\"><setting>",
+            "<config name=\"Debug\"><x64><common type=\"exe\" debug=\"1\"/>",
+            "<out name=\"xml-roundtrip\"/></x64></config></setting></vc>",
+            "<codeExpand><item file=\"main.xc\" state=\"1,\"/></codeExpand></project>"
+        ),
+    )
+    .unwrap();
+    let tools = registry(&project, &install);
+
+    let saved = call(
+        &tools,
+        "xcide_project_config_set",
+        json!({"configuration": "Debug", "platform": "x64", "workspace_ide": install}),
+    );
+    assert_eq!(saved["ok"], true, "{saved}");
+    let bytes = std::fs::read(&project).unwrap();
+    let serialized = String::from_utf8(bytes).unwrap();
+    assert!(
+        serialized.contains("marker=\"a b c&#13;d q\""),
+        "{serialized}"
+    );
+    assert!(
+        serialized.contains("<note>one&#10;two&#10;three&#13;endraw&#10;line&#10;last</note>"),
+        "{serialized}"
+    );
+
+    let reloaded = call(
+        &tools,
+        "xcide_project_open",
+        json!({"project_file": project, "workspace_ide": install}),
+    );
+    assert_eq!(reloaded["ok"], true, "{reloaded}");
+}
+
+#[test]
+fn native_project_new_and_example_copy_commit_history_and_undo() {
+    let temporary = tempdir().unwrap();
+    let install = temporary.path().join("ide");
+    let template_dir =
+        install.join("data/template/项目模板/炫语言/空白窗口程序/空白窗口程序/project");
+    let example_dir = install.join("data/示例/Example");
+    std::fs::create_dir_all(&template_dir).unwrap();
+    std::fs::create_dir_all(&example_dir).unwrap();
+    std::fs::write(install.join("炫彩IDE.exe"), b"fixture").unwrap();
+    fixture_project(&template_dir, "template");
+    fixture_project(&example_dir, "Example");
+    let active_project = fixture_project(temporary.path(), "history-host-project");
+
+    let host = Arc::new(NativeWorkspaceHost::new(Arc::new(TestHost {
+        project: active_project.to_string_lossy().into_owned(),
+    })));
+    let tools = WorkspaceTools::new(host.clone());
+    let project_parent = temporary.path().join("new-projects");
+    let created = call(
+        &tools,
+        "xcide_project_new",
+        json!({
+            "name": "Created",
+            "directory": project_parent,
+            "configuration": "Debug",
+            "platform": "x64",
+            "workspace_ide": install,
+        }),
+    );
+    assert_eq!(created["ok"], true, "{created}");
+    let created_project = std::path::PathBuf::from(created["project_file"].as_str().unwrap());
+    assert!(created_project.is_file());
+    assert!(
+        project_parent.is_dir(),
+        "project_new creates its destination tree"
+    );
+
+    let example_parent = temporary.path().join("copied-examples");
+    let copied = call(
+        &tools,
+        "xcide_example_copy",
+        json!({
+            "example_id": "Example/Example.xcproj",
+            "name": "Copied",
+            "directory": example_parent,
+            "workspace_ide": install,
+        }),
+    );
+    assert_eq!(copied["ok"], true, "{copied}");
+    let copied_project = std::path::PathBuf::from(copied["project_file"].as_str().unwrap());
+    assert!(copied_project.is_file());
+    assert!(
+        example_parent.is_dir(),
+        "example_copy creates its destination tree"
+    );
+
+    let status = call(&tools, "xcide_session_status", json!({}));
+    assert_eq!(status["ok"], true, "{status}");
+    assert_eq!(status["project"], copied_project.to_string_lossy().as_ref());
+    assert_eq!(status["cursor"], 2);
+    let history = call(&tools, "xcide_session_history", json!({}));
+    assert_eq!(history["ok"], true, "{history}");
+    let entries = history["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        entries[0]["project"],
+        created_project.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        entries[1]["project"],
+        copied_project.to_string_lossy().as_ref()
+    );
+    assert_eq!(entries[1]["current"], true);
+
+    let isolated = call(
+        &tools,
+        "xcide_session_status",
+        json!({"workspace_session": "isolated"}),
+    );
+    assert_eq!(isolated["ok"], true, "{isolated}");
+    assert_eq!(isolated["project"], Value::Null);
+    assert_eq!(isolated["cursor"], 0);
+
+    let dry_run_parent = temporary.path().join("dry-run-projects");
+    let dry_run = call(
+        &tools,
+        "xcide_project_new",
+        json!({
+            "name": "Planned",
+            "directory": dry_run_parent,
+            "configuration": "Debug",
+            "platform": "x64",
+            "dry_run": true,
+            "workspace_ide": install,
+        }),
+    );
+    assert_eq!(dry_run["ok"], true, "{dry_run}");
+    assert!(!dry_run_parent.exists());
+    let duplicate = call(
+        &tools,
+        "xcide_project_new",
+        json!({
+            "name": "Created",
+            "directory": project_parent,
+            "configuration": "Debug",
+            "platform": "x64",
+            "workspace_ide": install,
+        }),
+    );
+    assert_eq!(duplicate["ok"], false, "{duplicate}");
+    let missing_example = call(
+        &tools,
+        "xcide_example_copy",
+        json!({
+            "example_id": "Missing/Missing.xcproj",
+            "name": "NotCopied",
+            "directory": example_parent,
+            "workspace_ide": install,
+        }),
+    );
+    assert_eq!(missing_example["ok"], false, "{missing_example}");
+    let unchanged = call(&tools, "xcide_session_history", json!({}));
+    assert_eq!(unchanged["entries"], history["entries"]);
+
+    let undone = call(&tools, "xcide_session_undo", json!({}));
+    assert_eq!(undone["ok"], true, "{undone}");
+    assert_eq!(
+        undone["project"],
+        created_project.to_string_lossy().as_ref()
+    );
+    assert_eq!(undone["cursor"], 1);
+    host.shutdown().unwrap();
+}
+
+#[test]
 fn default_session_uses_the_active_project_for_module_and_relative_editor_calls() {
     let temporary = tempdir().unwrap();
     let install = temporary.path().join("ide");
@@ -411,7 +688,7 @@ fn process_dry_runs_return_cpp_operation_plans_before_filesystem_or_owner_checks
     let host = NativeWorkspaceHost::new(Arc::new(TestHost {
         project: String::new(),
     }));
-    let project = temporary.path().join("not-created.xcproj");
+    let project = fixture_project(temporary.path(), "dry-run-selected-project");
     let absent_exe = temporary.path().join("not-created.exe");
     let absent_scenario = temporary.path().join("not-created.json");
     let output = temporary.path().join("must-not-exist");
@@ -460,6 +737,24 @@ fn process_dry_runs_return_cpp_operation_plans_before_filesystem_or_owner_checks
         assert_eq!(result["dry_run"], true);
     }
     assert!(!output.exists());
+
+    let invalid_project = temporary.path().join("invalid-selected-project.xcproj");
+    std::fs::write(&invalid_project, b"<project>broken</missing>").unwrap();
+    let arguments = json!({"dry_run": true});
+    let error = host
+        .execute(
+            xcmcp_workspace::WorkspaceRequest {
+                tool: "xcide_build",
+                arguments: &arguments,
+                session: "default",
+                project: Some(invalid_project.to_str().unwrap()),
+                workspace_ide: Some(install.to_str().unwrap()),
+                dry_run: true,
+            },
+            &context,
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::InvalidInput);
     host.shutdown().unwrap();
 }
 
@@ -547,6 +842,76 @@ fn preview_latest_discovers_a_cpp_index_keyed_by_lowercased_project_path() {
     );
     assert_eq!(latest["ok"], true, "{latest}");
     assert_eq!(latest["source"], "cpp-index");
+}
+
+#[test]
+fn preview_capture_reuses_and_invalidates_a_cpp_fingerprint_with_entrypoints() {
+    let temporary = tempdir().unwrap();
+    let install = temporary.path().join("ide");
+    std::fs::create_dir(&install).unwrap();
+    std::fs::write(install.join("炫彩IDE.exe"), b"fixture").unwrap();
+    let project = fixture_project(temporary.path(), "preview-compatible-entrypoint");
+    let root = temporary.path().join("cpp-preview-index");
+    std::fs::create_dir(&root).unwrap();
+
+    let project_bytes = std::fs::read(&project).unwrap();
+    let entrypoint = std::fs::read(project.parent().unwrap().join("main.xc")).unwrap();
+    assert!(!entrypoint.is_empty());
+    let mut fingerprint_input = project_bytes;
+    fingerprint_input.extend_from_slice(b"|project");
+    fingerprint_input.extend_from_slice(sha256_hex(&entrypoint).as_bytes());
+    let cpp_fingerprint = sha256_hex(&fingerprint_input);
+
+    let resolved_project = std::fs::canonicalize(&project)
+        .unwrap()
+        .to_string_lossy()
+        .trim_start_matches("\\\\?\\")
+        .to_owned();
+    let index_key = format!("{}|project", resolved_project.to_lowercase());
+    let index_name = sha256_hex(index_key.as_bytes());
+    std::fs::write(
+        root.join(format!("{index_name}.json")),
+        json!({
+            "status": "ok",
+            "source": "cpp-compatible-index",
+            "fingerprint": cpp_fingerprint,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let tools = registry(&project, &install);
+    let latest = call(
+        &tools,
+        "xcide_preview_latest",
+        json!({"target_project": project, "root_dir": root, "workspace_ide": install}),
+    );
+    assert_eq!(latest["ok"], true, "{latest}");
+    assert_eq!(latest["source"], "cpp-compatible-index");
+    assert_eq!(latest["fingerprint"], cpp_fingerprint);
+
+    let reused = call(
+        &tools,
+        "xcide_preview_capture",
+        json!({"target_project": project, "root_dir": root, "workspace_ide": install}),
+    );
+    assert_eq!(reused["ok"], true, "{reused}");
+    assert_eq!(reused["cached"], true);
+    assert_eq!(reused["source"], "cpp-compatible-index");
+
+    std::fs::write(
+        project.parent().unwrap().join("main.xc"),
+        "main()\nchanged\n",
+    )
+    .unwrap();
+    let refreshed = call(
+        &tools,
+        "xcide_preview_capture",
+        json!({"target_project": project, "root_dir": root, "workspace_ide": install}),
+    );
+    assert_eq!(refreshed["ok"], true, "{refreshed}");
+    assert_eq!(refreshed["cached"], false);
+    assert_ne!(refreshed["fingerprint"], cpp_fingerprint);
 }
 
 #[test]

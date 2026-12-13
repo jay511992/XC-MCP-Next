@@ -622,7 +622,7 @@ mod win32 {
     }
 
     #[link(name = "user32")]
-    unsafe extern "system" {
+    extern "system" {
         fn IsWindow(window: *mut c_void) -> i32;
         fn GetWindowThreadProcessId(window: *mut c_void, process_id: *mut u32) -> u32;
         fn RegisterClassW(window_class: *const WindowClassW) -> u16;
@@ -655,7 +655,7 @@ mod win32 {
     }
 
     #[link(name = "kernel32")]
-    unsafe extern "system" {
+    extern "system" {
         pub(super) fn GetCurrentThreadId() -> u32;
         fn GetCurrentProcessId() -> u32;
         fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
@@ -921,7 +921,7 @@ mod tests {
     }
 
     #[link(name = "user32")]
-    unsafe extern "system" {
+    extern "system" {
         fn CreateWindowExW(
             extended_style: u32,
             class_name: *const u16,
@@ -951,7 +951,7 @@ mod tests {
     }
 
     #[link(name = "kernel32")]
-    unsafe extern "system" {
+    extern "system" {
         fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
     }
 

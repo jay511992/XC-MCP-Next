@@ -84,9 +84,9 @@ impl<R: ToolRegistry + ?Sized> Mcp<R> {
             "tools/list" => match self.registry.list_json() {
                 Ok(tools) => match serde_json::from_str::<Value>(&tools) {
                     Ok(tools) => Some(json!({"tools": tools})),
-                    Err(_) => Some(error_value(id.clone(), -32603, "Internal error")),
+                    Err(_) => return Some(error_value(id, -32603, "Internal error")),
                 },
-                Err(_) => Some(error_value(id.clone(), -32603, "Internal error")),
+                Err(_) => return Some(error_value(id, -32603, "Internal error")),
             },
             "tools/call" => {
                 let Some(name) = params.get("name").and_then(Value::as_str) else {
@@ -205,12 +205,34 @@ mod tests {
         (Mcp::new(Arc::new(Registry)), Cancellation::default())
     }
 
-    fn handle(mcp: &Mcp<Registry>, cancellation: &Cancellation, body: &str) -> Value {
+    fn handle<R: ToolRegistry>(mcp: &Mcp<R>, cancellation: &Cancellation, body: &str) -> Value {
         let context = ToolContext {
             cancellation,
             deadline: Some(Instant::now() + Duration::from_secs(1)),
         };
         serde_json::from_str(&mcp.handle(body, &context)).unwrap()
+    }
+
+    struct BrokenListRegistry {
+        invalid_json: bool,
+    }
+
+    impl ToolRegistry for BrokenListRegistry {
+        fn list_json(&self) -> Result<String, ToolError> {
+            if self.invalid_json {
+                Ok("not JSON".into())
+            } else {
+                Err(ToolError::new(
+                    ErrorKind::OperationFailed,
+                    "list failed",
+                    RetrySafety::NotRetryable,
+                ))
+            }
+        }
+
+        fn call_json(&self, _: &str, _: &str, _: &ToolContext<'_>) -> Result<String, ToolError> {
+            unreachable!("tools/list tests do not call tools")
+        }
     }
 
     #[test]
@@ -295,6 +317,23 @@ mod tests {
             )["result"]["isError"],
             true
         );
+    }
+
+    #[test]
+    fn invalid_tool_lists_return_top_level_json_rpc_errors() {
+        let cancellation = Cancellation::default();
+        for invalid_json in [false, true] {
+            let mcp = Mcp::new(Arc::new(BrokenListRegistry { invalid_json }));
+            let response = handle(
+                &mcp,
+                &cancellation,
+                r#"{"id":"list","method":"tools/list"}"#,
+            );
+            assert_eq!(response["jsonrpc"], "2.0");
+            assert_eq!(response["id"], "list");
+            assert_eq!(response["error"]["code"], -32603);
+            assert!(response.get("result").is_none());
+        }
     }
 
     #[test]

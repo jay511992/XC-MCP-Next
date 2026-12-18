@@ -109,6 +109,25 @@ class ProcessRegressions(unittest.TestCase):
         self.assertEqual((result['errorCount'], result['warningCount'], result['output']), (1, 1, output))
         self.assertEqual([row['message'] for row in result['diagnostics']], ['message', '注意'])
 
+    def test_code_check_failure_overrides_completion(self):
+        source = self.root / 'check.log'
+        success = '编译完成, 耗时 12ms\r\n错误列表: 错误(0)'
+        diagnostic = ('检查代码失败\r\n----- 🐞错误列表: -----\r\n'
+                      '🐛检查错误: E:\\app\\regression_host_game.xc(452), 列(154-166)\r\n未定义:minimize_box')
+        for error in (diagnostic, '🐞*检查代码失败', '🐞*代码检查失败, main.xc(2)',
+                      '检查错误：未定义:minimize_box', '错误列表: 共有(1)个错误'):
+            with self.subTest(error=error):
+                source.write_bytes((error + '\r\n' + success).encode())
+                result = json.loads(self.host('diagnostics', source))
+                self.assertTrue(result['failed'])
+                self.assertFalse(result['compiled'] or result['ok'])
+                self.assertEqual(result['errorCount'], 1)
+                if error == diagnostic:
+                    row = result['diagnostics'][0]
+                    self.assertEqual((row['line'], row['column'], row['message']), (452, 154, '未定义:minimize_box'))
+        source.write_bytes(('C:\\检查代码失败\\test.cpp : warning C4996: test\r\n' + success).encode())
+        self.assertTrue(json.loads(self.host('diagnostics', source))['ok'])
+
     def private(self, mode):
         config = self.root / 'install/data/config/config.config'
         config.parent.mkdir(parents=True)

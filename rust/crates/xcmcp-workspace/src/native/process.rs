@@ -1524,6 +1524,39 @@ fn is_context_stop(error: &ToolError) -> bool {
             && error.message == "Workspace host is shutting down")
 }
 
+fn compiler_output(call: &Call<'_>, ide: &mut PrivateIde) -> Result<String, ToolError> {
+    let output = ide.invoke(
+        call,
+        "xc_get_output",
+        &json!({"tailLines": 0, "maxChars": 1_000_000}),
+        Duration::from_secs(15),
+    )?;
+    let text = output["text"]
+        .as_str()
+        .ok_or_else(|| operation("Missing compiler output"))?;
+    if output["truncated"] == true
+        || (text.is_empty() && output["length"].as_u64().unwrap_or(0) > 0)
+    {
+        return Err(operation("Incomplete compiler output; cannot verify build"));
+    }
+    Ok(text.to_owned())
+}
+
+// Keep a failure across pane resets. While the IDE is appending the diagnostic
+// location, message and footer, continue to collect the more complete snapshot.
+fn update_compiler(compiler: &mut Value, text: &str) {
+    let snapshot = parse_compiler(text);
+    if compiler["failed"] == true {
+        let appended = text.starts_with(compiler["output"].as_str().unwrap_or_default());
+        let more_details = snapshot["diagnostics"].as_array().map(Vec::len)
+            > compiler["diagnostics"].as_array().map(Vec::len);
+        if snapshot["failed"] != true || !(appended || more_details) {
+            return;
+        }
+    }
+    *compiler = snapshot;
+}
+
 fn compile_project(
     call: &Call<'_>,
     ide: &mut PrivateIde,
@@ -1534,7 +1567,6 @@ fn compile_project(
 ) -> Result<(), ToolError> {
     let startup_deadline = Instant::now() + Duration::from_secs(30);
     let mut initial_text = String::new();
-    let mut previous_text = None;
     let mut stable_since = Instant::now();
     let mut ready = false;
     while Instant::now() < startup_deadline {
@@ -1542,34 +1574,35 @@ fn compile_project(
         if ide.child.pump(100, false)? {
             return Err(operation("Private IDE exited during initial parsing"));
         }
-        let output = ide.invoke(call, "xc_get_output", &json!({}), Duration::from_secs(15))?;
-        let text = output
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        let text = compiler_output(call, ide)?;
+        if text != initial_text {
+            update_compiler(compiler, &text);
+            initial_text = text;
+            stable_since = Instant::now();
+        }
         let parsing = ide.invoke(call, "xc_parse_status", &json!({}), Duration::from_secs(15))?;
-        if text.contains("错误列表:")
+        if (initial_text.contains("错误列表:") || compiler["failed"] == true)
             && parsing.get("parsing").and_then(Value::as_bool) != Some(true)
+            && stable_since.elapsed() >= Duration::from_millis(1200)
         {
-            if previous_text.as_deref() != Some(text.as_str()) {
-                previous_text = Some(text.clone());
-                stable_since = Instant::now();
-            } else if stable_since.elapsed() >= Duration::from_millis(1200) {
-                initial_text = text;
-                ready = true;
-                break;
-            }
+            ready = true;
+            break;
         }
         thread::sleep(Duration::from_millis(100));
+    }
+    // This private IDE has just opened this project. Its initial check is part
+    // of this build, not stale output to discard when recompile clears the pane.
+    if compiler["failed"] == true {
+        return Ok(());
     }
     if !ready {
         return Err(operation("Private IDE initial parsing timed out"));
     }
+    *compiler = json!({});
     let command = json!({"command": "recompile"});
     ide.invoke(call, "xc_menu_cmd", &command, Duration::from_secs(15))?;
     let deadline = Instant::now() + timeout;
-    let mut last_text = initial_text.clone();
+    let mut last_text = String::new();
     let mut output_stable_since = Instant::now();
     let mut previous_artifact = before;
     let mut artifact_stable_since = Instant::now();
@@ -1579,25 +1612,13 @@ fn compile_project(
         if ide.child.pump(100, false)? {
             return Err(operation("Compiler IDE exited"));
         }
-        let output = ide.invoke(
-            call,
-            "xc_get_output",
-            &json!({"maxChars": 1_000_000}),
-            Duration::from_secs(15),
-        )?;
-        let text = output
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        if text == initial_text {
-            continue;
-        }
+        let snapshot = compiler_output(call, ide)?;
+        let text = snapshot.strip_prefix(&initial_text).unwrap_or(&snapshot);
         if text != last_text {
-            last_text = text.clone();
+            update_compiler(compiler, text);
+            last_text = text.to_owned();
             output_stable_since = Instant::now();
         }
-        *compiler = parse_compiler(&text);
         let current_artifact = fs::metadata(expected).ok().and_then(|metadata| {
             metadata
                 .modified()
@@ -1622,6 +1643,7 @@ fn compile_project(
         if artifact_changed
             && compiler.get("ok").and_then(Value::as_bool) == Some(true)
             && artifact_stable_since.elapsed() > Duration::from_secs(2)
+            && output_stable_since.elapsed() > Duration::from_millis(700)
         {
             return Ok(());
         }
@@ -1666,13 +1688,17 @@ fn parse_compiler(output: &str) -> Value {
     if let Some(reported) = reported {
         errors = errors.max(reported);
     }
-    let compiled = output
+    if xcmcp_core::code_check_failed(output) {
+        errors = errors.max(1);
+    }
+    let completed = output
         .split_once("编译完成,")
         .is_some_and(|(_, suffix)| suffix.trim_start().starts_with("耗时"));
     let skipped = output.contains("跳过编译");
     let failed = output.contains("编译失败") || errors > 0;
-    let terminal = compiled || failed || skipped;
-    let ok = compiled && !skipped && !failed && reported == Some(0);
+    let compiled = completed && !failed && !skipped;
+    let terminal = completed || failed || skipped;
+    let ok = compiled && reported == Some(0);
     json!({
         "compiled": compiled,
         "skipped": skipped,
@@ -1688,15 +1714,12 @@ fn parse_compiler(output: &str) -> Value {
 }
 
 fn parse_language_diagnostic(line: &str, next_line: Option<&str>) -> Option<Value> {
-    let label = if line.contains("解析错误:") {
-        "解析错误:"
-    } else if line.contains("检查错误:") {
-        "检查错误:"
-    } else {
-        return None;
-    };
-    let suffix = line.split_once(label)?.1.trim_start();
-    let delimiter = suffix.find("),")?;
+    let suffix = ["解析错误:", "检查错误:", "解析错误：", "检查错误："]
+        .iter()
+        .find_map(|label| line.split_once(label))?
+        .1
+        .trim_start();
+    let delimiter = suffix.rfind("),")?;
     let open = suffix[..delimiter].rfind('(')?;
     let file = suffix[..open].trim();
     let line_number = suffix[open + 1..delimiter].parse::<i64>().ok()?;
@@ -1776,7 +1799,7 @@ fn parse_reported_error_count(output: &str) -> Option<i64> {
             continue;
         };
         if let Ok(count) = digits.parse::<i64>() {
-            reported = Some(count);
+            reported = Some(count.max(reported.unwrap_or(0)));
         }
     }
     reported
@@ -3400,16 +3423,62 @@ mod tests {
     }
 
     #[test]
-    fn compiler_uses_the_last_reported_error_total() {
+    fn compiler_never_lets_a_zero_summary_erase_an_error() {
         let output = concat!(
             "错误列表: 共有(0)个错误\n",
             "编译中...\n",
             "错误列表: 共有(1)个错误\n",
-            "编译失败"
+            "编译完成, 耗时 12ms\n错误列表: 错误(0)"
         );
         let compiler = parse_compiler(output);
         assert_eq!(compiler["errorCount"], 1);
+        assert_eq!(compiler["failed"], true);
+        assert_eq!(compiler["compiled"], false);
         assert_eq!(compiler["ok"], false);
+    }
+
+    #[test]
+    fn compiler_preserves_check_diagnostics_across_output_changes() {
+        let failed = concat!(
+            "检查代码失败\r\n----- 🐞错误列表: -----\r\n",
+            "🐛检查错误: E:\\app\\src\\regression\\regression_host_game.xc(452), 列(154-166)\r\n",
+            "未定义:minimize_box\r\n"
+        );
+        let success = "编译完成, 耗时 12ms\n错误列表: 错误(0)";
+        let mut compiler = json!({});
+        update_compiler(&mut compiler, "🐞*代码检查失败, path: main.xc(452)");
+        update_compiler(&mut compiler, failed);
+        update_compiler(&mut compiler, &format!("{failed}{success}"));
+        update_compiler(&mut compiler, "");
+        update_compiler(&mut compiler, success);
+        assert_eq!(compiler["errorCount"], 1);
+        assert_eq!(compiler["compiled"], false);
+        assert_eq!(compiler["ok"], false);
+        assert_eq!(
+            compiler["diagnostics"][0]["file"],
+            r"E:\app\src\regression\regression_host_game.xc"
+        );
+        assert_eq!(compiler["diagnostics"][0]["line"], 452);
+        assert_eq!(compiler["diagnostics"][0]["column"], 154);
+        assert_eq!(compiler["diagnostics"][0]["message"], "未定义:minimize_box");
+    }
+
+    #[test]
+    fn compiler_does_not_need_a_footer_to_detect_check_failure() {
+        for line in [
+            "检查代码失败",
+            "🐞*代码检查失败, path: main.xc(2)",
+            "🐛检查错误：未定义:minimize_box",
+            "解析代码失败",
+        ] {
+            let compiler = parse_compiler(line);
+            assert_eq!(compiler["failed"], true, "{line}");
+            assert_eq!(compiler["terminal"], true);
+            assert_eq!(compiler["errorCount"], 1);
+        }
+        let warning = parse_compiler("C:\\检查代码失败\\test.cpp : warning C4996: deprecated\n编译完成, 耗时 12ms\n错误列表: 错误(0)");
+        assert_eq!(warning["warningCount"], 1);
+        assert_eq!(warning["ok"], true);
     }
 
     #[test]

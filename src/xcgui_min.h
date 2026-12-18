@@ -17,6 +17,11 @@ HELE __stdcall XPane_Create(const wchar_t* pName, int width, int height, HWINDOW
 void __stdcall XPane_SetView(HELE hPane, HELE hView);
 void __stdcall XPane_ShowPane(HELE hPane, BOOL activate);
 BOOL __stdcall XPane_IsShowPane(HELE hPane);
+HELE __stdcall XC_GetObjectByID(HWINDOW hWindow, int id);
+BOOL __stdcall XFrameWnd_MergePane(HWINDOW hWindow, HELE dest, HELE pane);
+BOOL __stdcall XFrameWnd_AddPane(HWINDOW hWindow, HELE dest, HELE pane, int align);
+void __stdcall XWnd_AdjustLayout(HWINDOW hWindow);
+void __stdcall XEle_Destroy(HELE hEle);
 HELE __stdcall XEdit_Create(int x, int y, int width, int height, HELE hParent);
 void __stdcall XEdit_EnableMultiLine(HELE hEle, BOOL enable);
 void __stdcall XEdit_EnableReadOnly(HELE hEle, BOOL enable);

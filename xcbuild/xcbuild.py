@@ -117,7 +117,7 @@ class IdeClient(object):
         text = result["text"]
         if not text and result.get("length"):
             raise ValueError("输出窗格长度非零但读取为空，无法核实本次编译输出")
-        if len(text.encode("utf-8")) > OUTPUT_LIMIT:
+        if result.get("truncated") or len(text.encode("utf-8")) > OUTPUT_LIMIT:
             raise ValueError("输出超过采样上限，无法完整核实本次编译结果")
         return text
 
@@ -539,13 +539,14 @@ class IdeProcess:
 
 # ---------------------------------------------------------------- 错误解析
 
-RE_PARSE_ERR = re.compile(r"🐛解析错误:\s*(.+?)\((\d+)\),\s*列\((\d+)-(\d+)\)")
-RE_CHECK_ERR = re.compile(r"🐛检查错误:\s*(.+?)\((\d+)\),\s*列\((\d+)-(\d+)\)")
+RE_XC_ERR = re.compile(r"(解析|检查)错误[:：]\s*(.+?)\((\d+)\),\s*列\((\d+)-(\d+)\)")
 RE_CPP_DIAG = re.compile(r"^(.+?)\((\d+)\):\s*(错误|警告)\s+(C\d+):\s*(.*)$")
 RE_CPP_HINT = re.compile(r"^(.+?)\((\d+)\):\s*提示:\s*(.*)$")
-RE_FAIL = re.compile(r"🐞\*编译失败,\s*错误码:\s*(-?\d+)")
-RE_TOTAL = re.compile(r"错误列表:\s*共有\((\d+)\)个错误")
-RE_ZERO = re.compile(r"错误列表:\s*错误\(0\)")
+RE_FAIL = re.compile(r"编译失败,\s*错误码[:：]\s*(-?\d+)")
+RE_TOTAL = re.compile(r"错误列表:\s*(?:共有\((\d+)\)个错误|错误\((\d+)\))")
+RE_CHECK_FAILED = re.compile(
+    r"(?m)^[ \t🐞🐛*]*(?:检查代码失败|代码检查失败|解析代码失败|代码解析失败|检查错误[:：]|解析错误[:：])"
+)
 RE_SKIP = re.compile(r"跳过编译")
 RE_OK = re.compile(r"(编译完成,[^\S\r\n]*耗时)[^\r\n]*")
 
@@ -558,22 +559,13 @@ def parse_output(text, previous_completions=()):
     n = len(lines)
     while i < n:
         ln = lines[i]
-        m = RE_PARSE_ERR.search(ln)
+        m = RE_XC_ERR.search(ln)
         if m:
             reason = lines[i + 1].strip() if i + 1 < n else ""
             errors.append({
-                "kind": "parse", "file": m.group(1), "line": int(m.group(2)),
-                "col1": int(m.group(3)), "col2": int(m.group(4)),
-                "message": reason,
-            })
-            i += 2
-            continue
-        m = RE_CHECK_ERR.search(ln)
-        if m:
-            reason = lines[i + 1].strip() if i + 1 < n else ""
-            errors.append({
-                "kind": "check", "file": m.group(1), "line": int(m.group(2)),
-                "col1": int(m.group(3)), "col2": int(m.group(4)),
+                "kind": "parse" if m.group(1) == "解析" else "check",
+                "file": m.group(2), "line": int(m.group(3)),
+                "col1": int(m.group(4)), "col2": int(m.group(5)),
                 "message": reason,
             })
             i += 2
@@ -602,22 +594,25 @@ def parse_output(text, previous_completions=()):
     if m:
         fail_code = int(m.group(1))
 
-    total = max((int(match.group(1)) for match in RE_TOTAL.finditer(text)), default=0)
+    total = max((int(match.group(1) or match.group(2)) for match in RE_TOTAL.finditer(text)), default=0)
 
     skipped = bool(RE_SKIP.search(text))
     completion = next((match for match in RE_OK.finditer(text)
                        if match.group().rstrip() not in previous_completions), None)
-    compiled = completion is not None
-    summary = compiled and (RE_ZERO.search(text, completion.end(1)) or RE_TOTAL.search(text, completion.end(1)))
-
     err_cnt = sum(1 for e in errors
                   if e["kind"] != "cpp" or e.get("severity") == "error")
-    ok = bool(summary) and (not skipped) and fail_code is None and err_cnt == 0 and total == 0
+    check_failed = bool(RE_CHECK_FAILED.search(text))
+    err_cnt = max(err_cnt, total, int(check_failed))
+    failed = "编译失败" in text or err_cnt > 0
+    compiled = completion is not None and not failed and not skipped
+    ok = compiled and bool(RE_TOTAL.search(text, completion.end(1)))
 
     return {
         "ok": ok,
         "skipped": skipped,
         "compiled": compiled,
+        "failed": failed,
+        "checkFailed": check_failed,
         "failCode": fail_code,
         "reportedTotal": total,
         "errorCount": err_cnt,
@@ -687,6 +682,10 @@ def _cleanup_after_error(proc):
 
 def _compile_result(client, tool, arguments, timeout):
     baseline = client.output()
+    startup = parse_output(baseline)
+    if startup["checkFailed"] or startup["reportedTotal"] > 0:
+        startup["error"] = "工程启动时的代码检查未通过，未再投递编译。"
+        return startup, baseline
     baseline_completions = frozenset(match.group().rstrip() for match in RE_OK.finditer(baseline))
     previous = None
     dispatch = client.call(tool, arguments, timeout=60)
@@ -714,12 +713,14 @@ def _compile_result(client, tool, arguments, timeout):
         elif not baseline.startswith(current):
             fresh = current
             result = parse_output(fresh, previous_completions=baseline_completions)
+        stable = current == previous
         if fresh:
             previous = current
         if time.monotonic() >= deadline:
             break
-        if (result["ok"] or result["skipped"] or result["failCode"] is not None or result["reportedTotal"] > 0
-                or result["errorCount"] and (RE_ZERO.search(fresh) or RE_TOTAL.search(fresh))):
+        # A check heading can arrive before the location and the next-line message.
+        if (result["ok"] or result["skipped"] or result["failCode"] is not None
+                or result["failed"] and (stable or RE_TOTAL.search(fresh))):
             return result, fresh
         time.sleep(min(1.0, max(0, deadline - time.monotonic())))
     result.update(ok=False, timedOut=True, error="等待本次编译的完整结果超时；请检查输出，不要盲目重试。")

@@ -17,9 +17,16 @@ including framing errors, regardless of delivery to the peer.
 ## Host integration
 
 With the feature enabled, the plugin uses `SET_BIND_EVENT` during initialization
-to register the create-pane handler. Event 11 supplies the frame in `Data.v[0]`
-and accepts the first returned pane in `Data.v[1]`. Ordinary host work and HTTP
-startup retain the six-second cancellable delay.
+to register the create-pane handler. Event 11 supplies the frame in `Data.v[0]`.
+The handler leaves that slot intact, writes null to `Data.v[1]` (an empty pane
+list), and queues one UI notification. Returning a pane here would let the
+IDE restore one tab for every matching entry in an old layout.
+
+After layout restoration, the UI thread creates one pane and merges it into
+the debug output group (ID 1012), falling back to the bottom of the frame.
+Repeated requests share the pending frame or the existing view. The plugin
+does not rewrite the IDE layout file. HTTP startup retains its six-second
+cancellable delay.
 
 In the inspected IDE (`TimeDateStamp=0x69DB26DC`, `SizeOfImage=0x597000`), the
 create-view loop at RVA `0x1AFF10..0x1AFFE3` reads the callback range from
@@ -33,7 +40,7 @@ owned message-only Win32 window. The UI thread drains bounded batches and
 performs the XCGUI operations. No worker stack pointer crosses the asynchronous
 notification. The pane uses this private window for flushing rather than
 registering `XWnd_RegEventC` on the host's XCGUI main window. The host owns
-the returned pane and editor. Check their public XCGUI identities before use.
+the docked pane and editor. Check their public XCGUI identities before use.
 The inspected `xcgui.dll` (`TimeDateStamp=0x69DD049C`, `SizeOfImage=0x3A3000`)
 exported the required pane and editor functions.
 

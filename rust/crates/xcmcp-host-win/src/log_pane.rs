@@ -1,6 +1,6 @@
 //! Metadata-only MCP output with an explicitly owned UI notification window.
 //!
-//! The host create-view callback returns the pane in slot 1. No callback is
+//! The host create-view callback defers docking until after layout restore. No callback is
 //! registered on the host's XCGUI window. Retirement checks the measured host
 //! event list before synchronously destroying our own notification window.
 
@@ -12,8 +12,7 @@ use xcmcp_core::ToolError;
 const MAX_QUEUED_LINES: usize = 4096;
 const MAX_UI_BATCH: usize = 128;
 const MAX_EDITOR_ROWS: i32 = 2000;
-// Legacy layouts can contain several conflicting slots for C++ ID 1876602.
-// Keep a distinct stable pane/editor pair without rewriting the host layout.
+// The pane is attached once after layout restore, never once per saved ID.
 const PANE_ID: i32 = 1876612;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -33,7 +32,7 @@ struct Queue {
     stats: LogPaneStats,
     closing: bool,
     posted: bool,
-    show_pending: bool,
+    pending_frame: Option<usize>,
     select_pending: bool,
 }
 
@@ -207,7 +206,6 @@ mod native {
     trait PaneApi: Send + Sync {
         fn create(&self, main: usize) -> Result<View, ToolError>;
         fn valid(&self, view: View) -> bool;
-        fn show(&self, view: View);
         fn select(&self, view: View);
         fn append(&self, view: View, text: &str);
         fn trim(&self, view: View) -> (i32, bool);
@@ -233,8 +231,8 @@ mod native {
         pub(super) fn schedule(&self, queue: &mut Queue) {
             if queue.closing
                 || queue.posted
-                || !queue.stats.pane
-                || (queue.pending.is_empty() && !queue.show_pending)
+                || (queue.pending_frame.is_none()
+                    && (!queue.stats.pane || queue.pending.is_empty()))
             {
                 return;
             }
@@ -265,27 +263,33 @@ mod native {
                 // returns. Reposting here could spin a nested message pump.
                 return;
             };
-            let Some(current) = view.as_mut() else {
+            let frame = queue.pending_frame.take();
+            drop(queue);
+            if let Some(frame) = frame {
+                match self.api.create(frame) {
+                    Ok(created) => *view = Some(created),
+                    Err(error) => {
+                        let _ = crate::append_plugin_log_line(&error.message);
+                        return;
+                    }
+                }
+            }
+            let Some(current) = view.as_ref() else {
                 return;
             };
-            drop(queue);
             if !self.api.valid(*current) {
                 *view = None;
                 let mut queue = lock(&self.queue);
                 queue.stats.pane = false;
                 queue.stats.visible = false;
                 queue.stats.rows = 0;
-                queue.show_pending = false;
                 return;
             }
             let mut queue = lock(&self.queue);
+            queue.stats.pane = true;
             let lines = queue.take_batch();
             let select = std::mem::take(&mut queue.select_pending);
-            let show = std::mem::take(&mut queue.show_pending);
             drop(queue);
-            if show {
-                self.api.show(*current);
-            }
             if select {
                 self.api.select(*current);
                 #[cfg(feature = "ide-acceptance")]
@@ -308,28 +312,23 @@ mod native {
             self.schedule(&mut queue);
         }
 
-        fn create_view(&self, main: usize) -> Result<usize, ToolError> {
-            if current_thread() != self.owner || lock(&self.queue).closing {
+        fn request_view(&self, main: usize) -> Result<(), ToolError> {
+            if current_thread() != self.owner || main == 0 {
                 return Err(host_unavailable(
                     "MCP pane creation requires the active UI thread",
                 ));
             }
-            let mut view = self
+            let view = self
                 .view
                 .try_lock()
                 .map_err(|_| host_unavailable("MCP pane UI operation is already running"))?;
-            if view.is_some() {
-                return Ok(0);
-            }
-            let created = self.api.create(main)?;
-            *view = Some(created);
-            drop(view);
             let mut queue = lock(&self.queue);
-            queue.stats.pane = true;
-            queue.show_pending = true;
-            // Post, rather than flush inline: the host still has to adopt v[1].
+            if queue.closing || view.is_some() {
+                return Ok(());
+            }
+            queue.pending_frame.get_or_insert(main);
             self.schedule(&mut queue);
-            Ok(created.pane)
+            Ok(())
         }
     }
 
@@ -367,15 +366,13 @@ mod native {
             #[cfg(feature = "ide-acceptance")]
             crate::trace_lifecycle("event.11");
             let main = unsafe { std::ptr::addr_of!((*event).v[0]).read_unaligned() };
-            if let Ok(pane) = inner.create_view(main as usize) {
-                if pane != 0 {
-                    // SAFETY: Event 11 provides a writable pane array beginning
-                    // in v[1]. Preserve v[0], the host's main frame.
-                    unsafe {
-                        std::ptr::addr_of_mut!((*event).v[1]).write_unaligned(pane as _);
-                    }
-                }
+            // Event 11 reads a null-terminated pane array from v[1]. Returning a
+            // pane here attaches it to *every* matching slot in legacy layouts.
+            // Return an empty list and dock once on the next UI message instead.
+            unsafe {
+                std::ptr::addr_of_mut!((*event).v[1]).write_unaligned(std::ptr::null_mut());
             }
+            let _ = inner.request_view(main as usize);
         }));
         #[cfg(feature = "ide-acceptance")]
         let _ = catch_unwind(|| crate::trace_lifecycle("event.leave"));
@@ -567,7 +564,7 @@ mod native {
             let mut queue = lock(&inner.queue);
             queue.closing = true;
             queue.pending.clear();
-            queue.show_pending = false;
+            queue.pending_frame = None;
             return Ok(());
         }
         if inner.callbacks.load(Ordering::Acquire) != 0 {
@@ -583,7 +580,7 @@ mod native {
             queue.closing = true;
             queue.pending.clear();
             queue.posted = false;
-            queue.show_pending = false;
+            queue.pending_frame = None;
             queue.stats.pane = false;
             queue.stats.visible = false;
             queue.stats.rows = 0;
@@ -754,8 +751,9 @@ mod native {
         by_id: unsafe extern "system" fn(usize, i32) -> usize,
         kind: unsafe extern "system" fn(usize) -> i32,
         merge: unsafe extern "system" fn(usize, usize, usize) -> i32,
-        hide: unsafe extern "system" fn(usize, i32),
+        add: unsafe extern "system" fn(usize, usize, usize, i32) -> i32,
         select: unsafe extern "system" fn(usize) -> i32,
+        #[cfg(feature = "ide-acceptance")]
         tab: unsafe extern "system" fn(usize) -> usize,
         #[cfg(feature = "ide-acceptance")]
         active: unsafe extern "system" fn(usize) -> i32,
@@ -832,8 +830,12 @@ mod native {
                     "XFrameWnd_MergePane",
                     unsafe extern "system" fn(usize, usize, usize) -> i32
                 ),
-                hide: export!("XPane_HidePane", unsafe extern "system" fn(usize, i32)),
+                add: export!(
+                    "XFrameWnd_AddPane",
+                    unsafe extern "system" fn(usize, usize, usize, i32) -> i32
+                ),
                 select: export!("XPane_SetSelect", unsafe extern "system" fn(usize) -> i32),
+                #[cfg(feature = "ide-acceptance")]
                 tab: export!("XPane_GetTabBar", unsafe extern "system" fn(usize) -> usize),
                 #[cfg(feature = "ide-acceptance")]
                 active: export!(
@@ -886,6 +888,21 @@ mod native {
                 (self.set_view)(pane, edit);
                 (self.set_id)(pane, PANE_ID);
                 (self.set_id)(edit, PANE_ID + 1);
+
+                const DEBUG_OUTPUT: i32 = 1012;
+                const XC_PANE: i32 = 42;
+                const ALIGN_BOTTOM: i32 = 3;
+                let dest = (self.by_id)(main, DEBUG_OUTPUT);
+                let merged = dest != 0
+                    && (self.is_element)(dest) != 0
+                    && (self.kind)(dest) == XC_PANE
+                    && (self.merge)(main, dest, pane) != 0;
+                if !merged && (self.add)(main, 0, pane, ALIGN_BOTTOM) == 0 {
+                    (self.destroy)(pane);
+                    return Err(host_unavailable("MCP output pane could not be docked"));
+                }
+                (self.show)(pane, 0);
+                (self.adjust)(main);
             }
             Ok(View {
                 frame: main,
@@ -901,29 +918,6 @@ mod native {
                     && (self.is_element)(view.edit) != 0
                     && (self.get_id)(view.pane) == PANE_ID
                     && (self.get_id)(view.edit) == PANE_ID + 1
-            }
-        }
-
-        fn show(&self, view: View) {
-            const DEBUG_OUTPUT: i32 = 1012;
-            const XC_PANE: i32 = 42;
-            // Preserve a restored tab group. For a new pane release the host's
-            // provisional right-hand column before merging it into Output.
-            unsafe {
-                if (self.tab)(view.pane) == 0 {
-                    let dest = (self.by_id)(view.frame, DEBUG_OUTPUT);
-                    if dest != 0 && (self.is_element)(dest) != 0 && (self.kind)(dest) == XC_PANE {
-                        (self.hide)(view.pane, 0);
-                        if (self.merge)(view.frame, dest, view.pane) == 0 {
-                            // Recover the standalone pane when grouping is unavailable.
-                            (self.show)(view.pane, 1);
-                            (self.adjust)(view.frame);
-                            return;
-                        }
-                    }
-                }
-                (self.show)(view.pane, 0);
-                (self.adjust)(view.frame);
             }
         }
 
@@ -1027,6 +1021,7 @@ mod native {
 
         #[derive(Default)]
         struct FakeUi {
+            creations: AtomicUsize,
             lines: Mutex<Vec<String>>,
             rows: AtomicUsize,
             visible: AtomicBool,
@@ -1039,6 +1034,8 @@ mod native {
         impl PaneApi for Arc<FakeUi> {
             fn create(&self, main: usize) -> Result<View, ToolError> {
                 assert_eq!(main, 99);
+                self.creations.fetch_add(1, Ordering::AcqRel);
+                self.visible.store(true, Ordering::Release);
                 self.valid.store(true, Ordering::Release);
                 Ok(View {
                     frame: main,
@@ -1053,10 +1050,6 @@ mod native {
                 self.valid.load(Ordering::Acquire)
             }
 
-            fn show(&self, _view: View) {
-                self.visible.store(true, Ordering::Release);
-            }
-
             fn select(&self, _view: View) {
                 assert!(self.visible.load(Ordering::Acquire));
                 self.selections.fetch_add(1, Ordering::AcqRel);
@@ -1065,7 +1058,7 @@ mod native {
             fn append(&self, _view: View, text: &str) {
                 let owner = lock(&self.owner).upgrade().unwrap();
                 assert_eq!(current_thread(), owner.owner);
-                assert!(owner.create_view(99).is_err());
+                assert!(owner.request_view(99).is_err());
                 owner.flush();
                 if shutdown(&owner).is_err() {
                     self.rejected_reentrant_shutdown
@@ -1166,7 +1159,7 @@ mod native {
             event.v[0] = 99usize as _;
             unsafe { on_host_event(&mut event) };
             assert_eq!(event.v[0] as usize, 99);
-            assert_eq!(event.v[1] as usize, 100);
+            assert!(event.v[1].is_null());
             assert!(pump_one(&inner));
             assert_eq!(log.stats().lines, 1);
             assert_eq!(ui.selections.load(Ordering::Acquire), 1);
@@ -1218,7 +1211,7 @@ mod native {
         }
 
         #[test]
-        fn event11_posts_show_for_an_empty_queue_and_failed_bind_is_detected() {
+        fn repeated_create_events_defer_one_dock_and_return_no_layout_slots() {
             let _test_guard = test_lock();
             let ui = Arc::new(FakeUi::default());
             let inner = test_owner(Box::new(ui.clone()), Box::new(|| Ok(true)));
@@ -1230,10 +1223,17 @@ mod native {
 
             let mut event = Data::zeroed(EVENT_CREATE_VIEW, 0);
             event.v[0] = 99usize as _;
-            unsafe { on_host_event(&mut event) };
-            assert_eq!(event.v[1] as usize, 100);
+            for _ in 0..7 {
+                event.v[1] = 100usize as _;
+                unsafe { on_host_event(&mut event) };
+                assert!(event.v[1].is_null());
+            }
+            assert_eq!(ui.creations.load(Ordering::Acquire), 0);
             assert_eq!(log.stats().pending, 0);
             assert!(pump_one(&inner));
+            unsafe { on_host_event(&mut event) };
+            assert!(!pump_one(&inner));
+            assert_eq!(ui.creations.load(Ordering::Acquire), 1);
             assert!(ui.visible.load(Ordering::Acquire));
             assert!(log.stats().visible);
             assert!(shutdown(&inner).is_ok());

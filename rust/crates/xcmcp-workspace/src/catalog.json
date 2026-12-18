@@ -1920,7 +1920,7 @@
   },
   {
     "name": "xcide_build",
-    "description": "build",
+    "description": "在隔离 IDE 中编译磁盘工程。检查失败即返回错误；成功需零错误和本次生成的目标架构 EXE。",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {

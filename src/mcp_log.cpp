@@ -38,7 +38,7 @@ std::atomic<bool> g_postPending{false};
 std::atomic<bool> g_visible{false};
 std::atomic<int> g_rows{0};
 HWND g_mainHwnd = nullptr; // Cached on the UI thread while the IDE window is alive.
-bool g_showPane = false; // UI thread only: show after the host registers the pane.
+HWINDOW g_pendingFrame = nullptr; // UI thread only, until the first posted flush.
 std::atomic<unsigned long long> g_exchanges{0};
 std::atomic<unsigned long long> g_lines{0};
 std::atomic<unsigned long long> g_dropped{0};
@@ -100,15 +100,14 @@ void schedule() {
     }
 }
 
+void createPane(HWINDOW main);
+
 void flushOnUi() {
     g_postPending = false;
     if (g_closing) return;
+    if (g_pendingFrame) createPane(std::exchange(g_pendingFrame, nullptr));
     HELE edit = g_edit.load();
     if (!edit) return;
-    if (g_showPane && g_pane.load()) {
-        XPane_ShowPane(g_pane.load(), FALSE); // Do not steal the active editor tab.
-        g_showPane = false;
-    }
     std::deque<std::string> lines;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -156,15 +155,16 @@ int CALLBACK onWindowMessage(UINT message, WPARAM, LPARAM, BOOL* handled) {
     return 1;
 }
 
-void createPane(xi::Data& event) {
+void createPane(HWINDOW main) {
     if (g_pane.load() || g_closing) return;
-    HWINDOW main = event.get(0) ? (HWINDOW)event.get(0) : (HWINDOW)xi::g_hMainFrame;
-    if (!main) return;
     try {
         HELE pane = XPane_Create(L"MCP 输出", 620, 220, main);
         if (!pane) return;
         HELE edit = XEdit_Create(0, 0, 600, 180, pane);
-        if (!edit) return;
+        if (!edit) {
+            XEle_Destroy(pane);
+            return;
+        }
         XEdit_EnableMultiLine(edit, TRUE);
         XEdit_EnableReadOnly(edit, TRUE);
         XEdit_EnableAutoWrap(edit, TRUE);
@@ -172,14 +172,18 @@ void createPane(xi::Data& event) {
         XWidget_LayoutItem_SetHeight(edit, layout_size_weight, 1);
         XPane_SetView(pane, edit);
         XWidget_SetID(pane, kPaneId);
+        constexpr int paneType = 42, alignBottom = 3;
+        HELE dest = XC_GetObjectByID(main, xi::PANE_OUTPUT_DEBUG);
+        bool merged = dest && XC_IsHELE(dest) && XC_GetObjectType(dest) == paneType &&
+                      XFrameWnd_MergePane(main, dest, pane);
+        if (!merged && !XFrameWnd_AddPane(main, nullptr, pane, alignBottom)) {
+            XEle_Destroy(pane);
+            return;
+        }
+        XPane_ShowPane(pane, FALSE);
+        XWnd_AdjustLayout(main);
         g_edit = edit;
         g_pane = pane;
-        g_showPane = true;
-        // Current x64 Data ABI: v[0] is hMainFrame, v[1] is arrayPanes[0].
-        // Writing v[0] corrupts the host window handle (verified in isolation).
-        event.put(1, pane);
-        XWnd_RegEventC(main, XWM_WINDPROC, (void*)&onWindowMessage);
-        flushOnUi();
     } catch (...) {
         g_pane = nullptr;
         g_edit = nullptr;
@@ -187,7 +191,18 @@ void createPane(xi::Data& event) {
 }
 
 int onPlugEvent(xi::Data* event) {
-    if (event && event->type == xi::EVENT_CREATE_VIEW) createPane(*event);
+    if (!event || event->type != xi::EVENT_CREATE_VIEW) return 0;
+    // Returning a pane in v[1] lets the IDE restore every saved copy. Return
+    // an empty list and dock once after the frame has restored its own panes.
+    event->put(1, nullptr);
+    if (g_closing || g_pendingFrame || g_pane.load()) return 0;
+    HWINDOW main = event->get(0) ? event->get(0) : (HWINDOW)xi::g_hMainFrame;
+    if (!main || !XWnd_RegEventC(main, XWM_WINDPROC, (void*)&onWindowMessage)) return 0;
+    g_pendingFrame = main;
+    if (!XC_PostMessage(main, kFlushMessage, 0, 0)) {
+        g_pendingFrame = nullptr;
+        XWnd_RemoveEventC(main, XWM_WINDPROC, (void*)&onWindowMessage);
+    }
     return 0; // Do not intercept the IDE's or other plugins' view creation.
 }
 
@@ -222,6 +237,7 @@ void shutdown() {
     // internally resolves the already-destroyed handle via XWnd_GetHWND and
     // its error hook shows a modal box. The host destroys the window anyway.
     g_mainHwnd = nullptr;
+    g_pendingFrame = nullptr;
     g_edit = nullptr;
     g_pane = nullptr;
     g_postPending = false;

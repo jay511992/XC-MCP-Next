@@ -44,7 +44,7 @@
 
 ## 进程、超时与清理
 
-- `xcide_build` 返回 `compiler.output` 原始诊断；CRLF 换行不应出现在解析出的 `message` 末尾。成功还要核对新 EXE 和目标架构；单有“编译完成”或 `xc_build` 投递成功都不够。
+- `xcide_build` 在新开的私有 IDE 中检查启动和重编译输出。启动检查失败就直接返回诊断，不再投递重编译。后续清屏或零错误汇总不能抵消本轮错误。查看 `diagnostics` 定位问题，`compiler.output` 保留原文，解析出的 `message` 不含行尾 CRLF。成功还要核对零错误汇总、新 EXE 和目标架构；单有“编译完成”或 `xc_build` 投递成功都不够。
 - `xcide_runtime_run/test` 的 `timeout` 默认为 30 秒，范围 0.1–1200 秒。它是子进程启动后的总等待预算。交互步骤通常默认 5 秒，可在场景里指定 `0 < timeout <= 120`；等待窗口和适配器握手共享同一步预算，不为握手再计一次时间。`wait` 若不设步骤超时，则按 `seconds` 等待，仍受总截止时间限制。
 - 调试文本 `debug_output` 最多保留 4 MiB UTF-8。运行中超限、交互超时或断言失败，返回 `ok:false`；仍在运行的本次子进程树由 Job 回收。已经建立报告时，在 `output/run-*/report.json` 核对 `error`、`steps`、`terminated`、`exit_code`；参数无效或进程未成功启动不保证有报告。
 - `xcide_ide_start.directory` 必须是新目录；返回 `directory` 是后续 `instance` 参数。默认 `idle_timeout` 为 1800 秒（10–86400）。`xcide_ide_list` 默认只列本宿主在默认根目录下持有的实例；启动时用了自定义目录，列举时传对应的 `root`。

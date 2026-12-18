@@ -57,13 +57,14 @@
   },
   {
     "name": "xc_build",
+    "description": "仅向当前 IDE 投递 F7。ok 表示已投递，compiled 为 null。验证编译结果请用 xcide_build。",
     "inputSchema": {
       "type": "object"
     }
   },
   {
     "name": "xc_menu_cmd",
-    "description": "compile|recompile|compile_all",
+    "description": "向当前 IDE 投递 compile、recompile 或 compile_all。ok 只确认投递。",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -83,7 +84,7 @@
   },
   {
     "name": "xc_get_output",
-    "description": "调试输出窗格",
+    "description": "读取调试输出。checkFailed 表示完整窗格有代码检查或解析错误，truncated 表示正文被截短。ok 只确认读取。",
     "inputSchema": {
       "type": "object",
       "properties": {

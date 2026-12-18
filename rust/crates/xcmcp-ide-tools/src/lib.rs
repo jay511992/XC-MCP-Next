@@ -474,7 +474,7 @@ impl LiveTools {
         });
         if result.sent {
             value["note"] = Value::String(
-                "ok/status 只表示快捷键已投递，不代表编译成功。必须用 xc_get_output 看输出里出现『错误列表』还是『跳过编译』。源码未更改时 IDE 可能跳过编译；强制重建可用 xc_menu_cmd recompile。".into(),
+                "仅投递 F7，编译结果待确认。xc_get_output 的 checkFailed 为 true 时检查失败；需要验证编译结果请用 xcide_build。".into(),
             );
         } else {
             value["error"] = Value::String("主窗口句柄无效，无法投递编译快捷键".into());
@@ -559,6 +559,8 @@ impl LiveTools {
             "ok": true,
             "length": text.length,
             "rows": text.rows,
+            "checkFailed": xcmcp_core::code_check_failed(&text.text),
+            "truncated": body.len() != text.text.len(),
             "text": body,
             "cleared": false
         });
@@ -597,7 +599,7 @@ impl LiveTools {
             "compile" => {
                 host.post_key_command(KeyCommand::Build, context)?;
                 Ok(
-                    json!({"ok":true,"command":"compile","key":"F7","channel":"PostMessage WM_KEYDOWN/UP","note":"已投递，编译异步进行；用 xc_get_output 读结果"}),
+                    json!({"ok":true,"command":"compile","key":"F7","channel":"PostMessage WM_KEYDOWN/UP","note":"仅投递编译命令。用 xc_get_output 查看检查错误；需要验证编译结果请用 xcide_build。"}),
                 )
             }
             "recompile" | "compile_all" => {
@@ -608,7 +610,7 @@ impl LiveTools {
                 };
                 host.send_menu_command(menu, context)?;
                 Ok(
-                    json!({"ok":true,"command":command,"key":"","channel":"XE_MENU_SELECT","menu_id":id,"note":"已投递，编译异步进行；用 xc_get_output 读结果"}),
+                    json!({"ok":true,"command":command,"key":"","channel":"XE_MENU_SELECT","menu_id":id,"note":"仅投递编译命令。用 xc_get_output 查看检查错误；需要验证编译结果请用 xcide_build。"}),
                 )
             }
             _ => Ok(business_error(&format!(

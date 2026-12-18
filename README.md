@@ -46,7 +46,7 @@
 
 1. 保存工程并关闭要更新的 IDE。
 2. 将发行包中的 `plug_xcmcp.dll` 复制到 `<IDE>/data/plug/plug_xcmcp.dll`；旧版本备份放在插件目录外。
-3. 重启 IDE，在 Rust 版的「MCP 输出」标签或 C++ 版的输出窗格查找 MCP 地址，单实例通常为 `http://127.0.0.1:18766/mcp`。
+3. 重启 IDE，在 Rust 版的「MCP 输出」标签或 C++ 版的输出窗格查找 MCP 地址，单实例通常为 `http://127.0.0.1:18766/mcp`。即使旧布局保存了多个「MCP 输出」，重启后也只显示一个，无需重置布局。
 4. 在客户端添加下面的 HTTP 配置，地址替换为实际输出地址。
 5. 调用 `tools/list` 和 `xc_status`，确认有 92 个工具、版本为 `1.4.0`、`workspaceBackend` 与安装版本一致（`native C++` 或 `native Rust`）。
 
@@ -194,7 +194,9 @@
 {"name":"xc_get_dialogs","arguments":{"maxChars":16000}}
 ```
 
-`xc_get_output` 读取输出窗格；`xc_get_dialogs` 读取当前连接 IDE 的可见提示框，不自动确认或关闭。应同时检查弹窗结果的 `ok`、`complete`、`dialogs` 和 `errors`；`count:0` 不能单独证明读取成功。正文读取、辅助窗口过滤和版本限制见 [弹窗接口](doc/DIALOGS.md)。
+`xc_get_output.ok` 只表示读取成功。`checkFailed:true` 表示当前完整窗格含代码检查或解析错误，即使 `truncated:true`、返回的末尾几行看不到错误也能识别。`checkFailed:false` 不代表编译完成。要确认磁盘工程能否编译，请用 `xcide_build`。
+
+`xc_get_dialogs` 读取当前连接 IDE 的可见提示框，不自动确认或关闭。应同时检查弹窗结果的 `ok`、`complete`、`dialogs` 和 `errors`；`count:0` 不能单独证明读取成功。正文读取、辅助窗口过滤和版本限制见 [弹窗接口](doc/DIALOGS.md)。
 
 ### 后台运行与交互测试
 
@@ -224,6 +226,8 @@
 私有实例只接受本 DLL 创建且仍持有的会话目录；不接管其他宿主留下的实例。默认空闲 1800 秒后关闭，可通过 `idle_timeout` 调整。
 
 ## 后台编译的具体行为
+
+`xcide_build` 会检查工程打开时和重新编译时的完整输出。只要本轮出现代码检查失败、解析错误或非零错误汇总，就返回 `ok:false`、`compiler.compiled:false`、`exe:null`。即使后面出现“编译完成”或“错误(0)”，也请按 `diagnostics` 中的文件、行列和消息修正代码。成功还需要核对新生成的 EXE 及其架构。
 
 `xcide_build` 在临时目录准备专属 IDE 副本，链接所需安装资源并加载原生插件，在独立 Windows 桌面启动。IDE 即使主动显示主窗口或弹窗，也位于该私有桌面；插件不切换用户输入桌面，不发送全局键鼠输入。结束后关闭专属 IDE 并清理副本；宿主 IDE 继续提供服务。
 

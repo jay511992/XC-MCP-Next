@@ -11,6 +11,27 @@ use std::time::Instant;
 /// workspace tools. Kept as text so core has no serializer dependency.
 pub const LIVE_TOOL_CATALOG_JSON: &str = include_str!("live_catalog.json");
 
+/// The IDE uses different wording for startup checks and explicit builds.
+/// Neither a location nor an error-count footer is guaranteed to follow.
+pub fn code_check_failed(output: &str) -> bool {
+    output.lines().any(|line| {
+        let line =
+            line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '🐞' | '🐛' | '*'));
+        [
+            "检查代码失败",
+            "代码检查失败",
+            "解析代码失败",
+            "代码解析失败",
+            "检查错误:",
+            "检查错误：",
+            "解析错误:",
+            "解析错误：",
+        ]
+        .iter()
+        .any(|marker| line.starts_with(marker))
+    })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RetrySafety {
     SafeToRetry,

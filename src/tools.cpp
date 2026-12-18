@@ -249,10 +249,10 @@ js::Value list() {
          "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"start\",\"stop\",\"status\"]}}}"},
         {"xc_ide_log", "写一行到 IDE 面板",
          "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}"},
-        {"xc_build", "", "{\"type\":\"object\"}"},
-        {"xc_menu_cmd", "compile|recompile|compile_all",
+        {"xc_build", "仅向当前 IDE 投递 F7。ok 表示已投递，compiled 为 null。验证编译结果请用 xcide_build。", "{\"type\":\"object\"}"},
+        {"xc_menu_cmd", "向当前 IDE 投递 compile、recompile 或 compile_all。ok 只确认投递。",
          "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"enum\":[\"compile\",\"recompile\",\"compile_all\"]},\"menu_id\":{\"type\":\"integer\"}}}"},
-        {"xc_get_output", "调试输出窗格",
+        {"xc_get_output", "读取调试输出。checkFailed 表示完整窗格有代码检查或解析错误，truncated 表示正文被截短。ok 只确认读取。",
          "{\"type\":\"object\",\"properties\":{\"tailLines\":{\"type\":\"integer\"},\"clear\":{\"type\":\"boolean\"},\"maxChars\":{\"type\":\"integer\"}}}"},
         {"xc_get_dialogs", "当前错误提示弹窗;只读,无历史",
          "{\"type\":\"object\",\"properties\":{\"maxChars\":{\"type\":\"integer\",\"default\":16000,\"minimum\":128,\"maximum\":65536}},\"additionalProperties\":false}"},
@@ -488,6 +488,8 @@ static std::string doGetOutput(const js::Value& args) {
     if (got < 0) got = 0;
     wbuf.resize((size_t)got);
     std::string text = w2u(wbuf.c_str());
+    const auto fullSize = text.size();
+    const bool checkFailed = codeCheckFailed(text);
 
     // 从尾部反向扫描取末 N 行，不再分配整份行起点数组。
     if (tailLines > 0 && text.size()) {
@@ -504,12 +506,16 @@ static std::string doGetOutput(const js::Value& args) {
         if (cut) text.erase(0, cut);
     }
     if (maxChars > 0 && (int)text.size() > maxChars) {
-        text.erase(0, text.size() - (size_t)maxChars);
+        size_t start = text.size() - (size_t)maxChars;
+        while (start < text.size() && (text[start] & 0xc0) == 0x80) ++start;
+        text.erase(0, start);
     }
     js::Value v = js::Value::obj();
     putBool(v, "ok", true);
     putInt(v, "length", len);
     putInt(v, "rows", XEdit_GetRowCount(h));
+    putBool(v, "checkFailed", checkFailed);
+    putBool(v, "truncated", text.size() != fullSize);
     v.set("text", std::move(text));
     putBool(v, "cleared", false);
     if (clear) putStr(v, "clearNote", "已禁用输出窗格清空：XEdit_SetText 会脏写磁盘");
@@ -1350,9 +1356,7 @@ static std::string doBuild(const js::Value& args) {
     if (!sent) {
         putStr(v, "error", "主窗口句柄无效，无法投递编译快捷键");
     } else {
-        putStr(v, "note", "ok/status 只表示快捷键已投递，不代表编译成功。"
-                         "必须用 xc_get_output 看输出里出现『错误列表』还是『跳过编译』。"
-                         "源码未更改时 IDE 可能跳过编译；强制重建可用 xc_menu_cmd recompile。");
+        putStr(v, "note", "仅投递 F7，编译结果待确认。xc_get_output 的 checkFailed 为 true 时检查失败；需要验证编译结果请用 xcide_build。");
     }
     return v.dump();
 }
@@ -1390,7 +1394,7 @@ static std::string doMenuCmd(const js::Value& args) {
     putStr(v, "key", key);
     putStr(v, "channel", key.empty() ? "XE_MENU_SELECT" : "PostMessage WM_KEYDOWN/UP");
     if (key.empty()) putInt(v, "menu_id", menuId);
-    if (ok) putStr(v, "note", "已投递，编译异步进行；用 xc_get_output 读结果");
+    if (ok) putStr(v, "note", "仅投递编译命令。用 xc_get_output 查看检查错误；需要验证编译结果请用 xcide_build。");
     return v.dump();
 }
 

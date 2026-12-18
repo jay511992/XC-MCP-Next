@@ -632,7 +632,7 @@ J parseCompiler(const std::string &output) {
             line.pop_back();
         lines.push_back(line);
     }
-    std::regex xc("(解析|检查)错误:\\s*(.+?)\\(([0-9]+)\\),\\s*列\\(([0-9]+)-([0-9]+)\\)"),
+    std::regex xc("(解析|检查)错误(?::|：)\\s*(.+?)\\(([0-9]+)\\),\\s*列\\(([0-9]+)-([0-9]+)\\)"),
         cpp("^\\s*(.*?)\\s*:\\s*(fatal "
             "error|error|warning|致命错误|错误|警告)\\s+([A-Z]+[0-9]+)\\s*:\\s*(.*)$");
     int errors = 0, warnings = 0;
@@ -660,11 +660,14 @@ J parseCompiler(const std::string &output) {
     std::regex total("错误列表:\\s*(?:共有\\(([0-9]+)\\)个错误|错误\\(([0-9]+)\\))");
     int reported = -1;
     for (std::sregex_iterator i(output.begin(), output.end(), total), end; i != end; ++i)
-        reported = std::stoi((*i)[1].matched ? (*i)[1].str() : (*i)[2].str());
+        reported = std::max(reported, std::stoi((*i)[1].matched ? (*i)[1].str() : (*i)[2].str()));
     errors = std::max(errors, reported);
-    bool compiled = std::regex_search(output, std::regex("编译完成,\\s*耗时")),
+    if (tools::codeCheckFailed(output))
+        errors = std::max(errors, 1);
+    bool completed = std::regex_search(output, std::regex("编译完成,\\s*耗时")),
          skipped = output.find("跳过编译") != std::string::npos,
-         failed = output.find("编译失败") != std::string::npos || errors > 0;
+         failed = output.find("编译失败") != std::string::npos || errors > 0,
+         compiled = completed && !failed && !skipped;
     r.set("compiled", compiled);
     r.set("skipped", skipped);
     r.set("failed", failed);
@@ -673,9 +676,31 @@ J parseCompiler(const std::string &output) {
     r.set("diagnostics_available", true);
     r.set("diagnostics", diagnostics);
     r.set("output", output);
-    r.set("terminal", compiled || failed || skipped);
-    r.set("ok", compiled && !skipped && !failed && reported == 0);
+    r.set("terminal", completed || failed || skipped);
+    r.set("ok", compiled && reported == 0);
     return r;
+}
+std::string compilerOutput(PrivateIde &ide) {
+    J args = object();
+    args.set("tailLines", 0);
+    args.set("maxChars", 1000000);
+    auto output = ide.invoke("xc_get_output", args);
+    auto text = str(output, "text");
+    require(get(output, "text").isStr() && !flag(output, "truncated") &&
+                (!text.empty() || !number(output, "length")),
+            "Incomplete compiler output; cannot verify build");
+    return text;
+}
+void updateCompiler(J &compiler, const std::string &text) {
+    // Allow a failure to gain details, but not to disappear on a pane reset.
+    auto snapshot = parseCompiler(text);
+    if (flag(compiler, "failed")) {
+        bool appended = text.rfind(str(compiler, "output"), 0) == 0;
+        bool moreDetails = get(snapshot, "diagnostics").items().size() > get(compiler, "diagnostics").items().size();
+        if (!flag(snapshot, "failed") || !(appended || moreDetails))
+            return;
+    }
+    compiler = std::move(snapshot);
 }
 fs::path expectedExecutable(const Project &project) {
     auto vc = project.root.find("vc");
@@ -728,42 +753,45 @@ J build(Context &c) {
         std::string previous;
         bool ready = false;
         while (GetTickCount64() < until) {
-            auto output = ide->invoke("xc_get_output");
-            auto text = str(output, "text");
+            auto text = compilerOutput(*ide);
             if (text != previous) {
+                updateCompiler(compiler, text);
                 previous = text;
                 stable = GetTickCount64();
             }
             auto parsing = ide->invoke("xc_parse_status");
-            if (text.find("错误列表:") != std::string::npos && !flag(parsing, "parsing") &&
+            if ((text.find("错误列表:") != std::string::npos || flag(compiler, "failed")) &&
+                !flag(parsing, "parsing") &&
                 GetTickCount64() - stable > 1200) {
                 ready = true;
                 break;
             }
             Sleep(100);
         }
-        require(ready, "Private IDE initial parsing timed out");
-        J command = object();
-        command.set("command", std::string("recompile"));
-        ide->invoke("xc_menu_cmd", command);
+        // The startup check belongs to this fresh private IDE and this project.
+        const bool initialFailure = flag(compiler, "failed");
+        if (!initialFailure) {
+            require(ready, "Private IDE initial parsing timed out");
+            compiler = object();
+            J command = object();
+            command.set("command", std::string("recompile"));
+            ide->invoke("xc_menu_cmd", command);
+        }
         auto deadline = GetTickCount64() + (ULONGLONG)number(c.args, "timeout", 240) * 1000;
         auto artifactStable = GetTickCount64(), outputStable = GetTickCount64();
         auto stamp = before;
         std::string last;
-        while (GetTickCount64() < deadline) {
+        while (!initialFailure && GetTickCount64() < deadline) {
             ide->child->pump(100);
             require(!ide->child->exited, "Compiler IDE exited");
-            J args = object();
-            args.set("maxChars", 1000000);
-            auto output = ide->invoke("xc_get_output", args);
-            auto text = str(output, "text");
-            if (text == previous)
-                continue;
+            auto text = compilerOutput(*ide);
+            if (text.rfind(previous, 0) == 0)
+                text.erase(0, previous.size());
             if (text != last) {
+                updateCompiler(compiler, text);
                 last = text;
                 outputStable = GetTickCount64();
             }
-            compiler = parseCompiler(text);
             if (flag(compiler, "terminal") && !flag(compiler, "ok") && GetTickCount64() - outputStable > 700)
                 break;
             if (fs::exists(expected)) {
@@ -772,7 +800,8 @@ J build(Context &c) {
                     stamp = current;
                     artifactStable = GetTickCount64();
                 }
-                if (current != before && GetTickCount64() - artifactStable > 2000 && flag(compiler, "ok")) {
+                if (current != before && GetTickCount64() - artifactStable > 2000 &&
+                    GetTickCount64() - outputStable > 700 && flag(compiler, "ok")) {
                     auto pe = inspectPE(expected);
                     require(str(pe, "architecture") ==
                                 (project.root.find("vc")->attr("platform") == "x64" ? "AMD64" : "x86"),

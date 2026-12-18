@@ -16,6 +16,8 @@ DONE = "⏱*编译完成, 耗时: 12ms\n"
 ZERO = "----- 🐞错误列表: 错误(0)-----\n"
 SUCCESS = DONE + ZERO
 DIAGNOSTIC = "main.xc(7): 错误 C1234: bad token\n"
+CHECK_ERROR = ("检查代码失败\r\n----- 🐞错误列表: -----\r\n"
+               "🐛检查错误: E:\\app\\regression_host_game.xc(452), 列(154-166)\r\n未定义:minimize_box\r\n")
 
 
 class BuildResultTests(unittest.TestCase):
@@ -81,6 +83,36 @@ class BuildResultTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "长度非零但读取为空"):
                 xcbuild._compile_result(client, "xc_build", {}, 1)
             self.assertEqual([entry.args[0] for entry in call.call_args_list], ["xc_get_output"])
+
+    def test_startup_check_failure_is_not_discarded_as_old_output(self):
+        client = mock.Mock()
+        client.output.return_value = CHECK_ERROR + SUCCESS
+        result, raw = xcbuild._compile_result(client, "xc_build", {}, 4)
+        client.call.assert_not_called()
+        self.assertEqual(raw, CHECK_ERROR + SUCCESS)
+        self.assertTrue(result["failed"])
+        self.assertFalse(result["ok"] or result["compiled"])
+        self.assertEqual(result["errorCount"], 1)
+        self.assertEqual(result["errors"], [{"kind": "check", "file": r"E:\app\regression_host_game.xc",
+                                             "line": 452, "col1": 154, "col2": 166, "message": "未定义:minimize_box"}])
+        client.output.return_value = "错误列表: 共有(2)个错误"
+        result, _ = xcbuild._compile_result(client, "xc_build", {}, 4)
+        client.call.assert_not_called()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["errorCount"], 2)
+
+    def test_check_failure_survives_missing_or_misleading_footer(self):
+        for text in (CHECK_ERROR, "🐞*代码检查失败, main.xc(2)", "检查错误：未定义:minimize_box",
+                     "解析代码失败\n" + SUCCESS, "错误列表: 错误(1)\n" + SUCCESS):
+            with self.subTest(text=text):
+                result, _, _ = self.run_case(False, ["", text])
+                self.assertTrue(result["failed"])
+                self.assertFalse(result["ok"] or result["compiled"] or result.get("timedOut"))
+                self.assertEqual(result["errorCount"], 1)
+        result, _, _ = self.run_case(True, ["", "检查代码失败", CHECK_ERROR + SUCCESS])
+        self.assertEqual(result["errors"][0]["line"], 452)
+        self.assertFalse(result["ok"])
+        self.assertTrue(xcbuild.parse_output("C:\\检查代码失败\\a.cpp(2): 警告 C1234: test\n" + SUCCESS)["ok"])
 
     def test_old_and_partial_output_cannot_succeed(self):
         for run in (False, True):
@@ -156,6 +188,10 @@ class BuildResultTests(unittest.TestCase):
             result, _, _ = self.run_case(False, ["", "x" * 257 + SUCCESS])
         self.assertFalse(result["ok"])
         self.assertIn("上限", result["error"])
+        client = xcbuild.IdeClient(target=mock.Mock())
+        with mock.patch.object(client, "call", return_value={"ok": True, "text": SUCCESS, "truncated": True}):
+            with self.assertRaisesRegex(ValueError, "上限"):
+                client.output()
 
     def test_first_replacement_does_not_discard_repeated_error_diagnostics(self):
         result, _, _ = self.run_case(False, ["old\n" + DIAGNOSTIC, "new\n" + DIAGNOSTIC + SUCCESS])

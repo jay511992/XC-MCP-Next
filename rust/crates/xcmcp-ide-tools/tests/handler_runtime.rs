@@ -502,7 +502,7 @@ fn typed_status_parse_reset_build_goto_and_runtime_responses_keep_cpp_fields() {
             "hwnd": 0x3333,
             "mainFrameIsWindow": true,
             "compiled": null,
-            "note": "ok/status 只表示快捷键已投递，不代表编译成功。必须用 xc_get_output 看输出里出现『错误列表』还是『跳过编译』。源码未更改时 IDE 可能跳过编译；强制重建可用 xc_menu_cmd recompile。"
+            "note": "仅投递 F7，编译结果待确认。xc_get_output 的 checkFailed 为 true 时检查失败；需要验证编译结果请用 xcide_build。"
         })
     );
     assert_eq!(
@@ -806,7 +806,7 @@ fn project_and_menu_tools_use_typed_dispatcher_calls() {
             "key": "",
             "channel": "XE_MENU_SELECT",
             "menu_id": 0x174,
-            "note": "已投递，编译异步进行；用 xc_get_output 读结果"
+            "note": "仅投递编译命令。用 xc_get_output 查看检查错误；需要验证编译结果请用 xcide_build。"
         })
     );
     assert_eq!(
@@ -836,7 +836,28 @@ fn output_tail_keeps_the_cpp_tail_semantics() {
     assert_eq!(result["ok"], true);
     assert_eq!(result["text"], "second\nthird\n");
     assert_eq!(result["length"], 19);
+    assert_eq!(result["checkFailed"], false);
+    assert_eq!(result["truncated"], true);
     assert_eq!(result["cleared"], false);
+}
+
+#[test]
+fn output_keeps_check_failure_even_if_only_the_zero_summary_is_visible() {
+    let host = Arc::new(FakeHost::new("demo"));
+    *host.output_text.lock().unwrap() = format!(
+        "🐞*检查代码失败\n{}编译完成, 耗时 12ms\n错误列表: 错误(0)",
+        "progress\n".repeat(250)
+    );
+    let result = call_json(
+        &LiveTools::with_host(host),
+        "xc_get_output",
+        r#"{"tailLines":1}"#,
+        &Cancellation::default(),
+    );
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["text"], "错误列表: 错误(0)");
+    assert_eq!(result["truncated"], true);
+    assert_eq!(result["checkFailed"], true);
 }
 
 #[test]
